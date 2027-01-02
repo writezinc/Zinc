@@ -1,0 +1,7 @@
+pub fn Shared [] int [
+    = 42
+]
+
+struct Shared [
+    int hidden
+]

@@ -1,0 +1,8 @@
+fn main [] int [
+    bytes data = bytes.alloc 2
+    ptr char view = bytes.ptr data
+    ptr char alias = view
+    alias[1] = 122
+    bytes.free data
+    = 0
+]

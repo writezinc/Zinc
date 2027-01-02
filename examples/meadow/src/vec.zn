@@ -1,0 +1,40 @@
+# Small vector type shared by the terrain, clouds, figures and camera.
+use 'zinc-math' as m
+
+pub struct V [
+    pub float x
+    pub float y
+    pub float z
+]
+
+pub fn of [float x, float y, float z] V [ = V [x, y, z] ]
+pub fn plus [V a, V b] V [ = V [a.x add b.x, a.y add b.y, a.z add b.z] ]
+pub fn minus [V a, V b] V [ = V [a.x sub b.x, a.y sub b.y, a.z sub b.z] ]
+pub fn scale [V a, float s] V [ = V [a.x mul s, a.y mul s, a.z mul s] ]
+pub fn dot [V a, V b] float [ = a.x mul b.x add a.y mul b.y add a.z mul b.z ]
+pub fn cross [V a, V b] V [
+    = V [a.y mul b.z sub a.z mul b.y, a.z mul b.x sub a.x mul b.z, a.x mul b.y sub a.y mul b.x]
+]
+pub fn len [V a] float [ = m.sqrt [a.x mul a.x add a.y mul a.y add a.z mul a.z] ]
+pub fn unit [V a] V [
+    float l = len a
+    if [l lt 0.000000001] [ = V [0.0, 1.0, 0.0] ]
+    = V [a.x div l, a.y div l, a.z div l]
+]
+pub fn mix [V a, V b, float t] V [
+    = V [a.x add [b.x sub a.x] mul t, a.y add [b.y sub a.y] mul t, a.z add [b.z sub a.z] mul t]
+]
+pub fn along [V a, V d, float t] V [ = V [a.x add d.x mul t, a.y add d.y mul t, a.z add d.z mul t] ]
+pub fn times [V a, V b] V [ = V [a.x mul b.x, a.y mul b.y, a.z mul b.z] ]
+
+pub fn sat [float x] float [
+    if [x lt 0.0] [ = 0.0 ]
+    if [x gt 1.0] [ = 1.0 ]
+    = x
+]
+
+# Hermite ramp from 0 at a to 1 at b. b may be below a.
+pub fn ramp [float a, float b, float x] float [
+    float t = sat [[x sub a] div [b sub a]]
+    = t mul t mul [3.0 sub 2.0 mul t]
+]

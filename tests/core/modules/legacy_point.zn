@@ -1,0 +1,7 @@
+struct Point [
+    int x
+]
+
+fn make_point [] Point [
+    = Point [42]
+]

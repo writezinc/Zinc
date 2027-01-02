@@ -1,0 +1,9 @@
+pub use './selective.zn' only [add, Point]
+
+struct Point [
+    int secret
+]
+
+fn add [int n] int [
+    = n add 100
+]

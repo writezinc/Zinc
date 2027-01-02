@@ -1,0 +1,183 @@
+# From summed light to a finished frame: glow, exposure, curve, vignette, grain.
+use './vec.zn' as v
+use './noise.zn' as n
+use './shots.zn' as look
+use './team.zn' as team
+use './gl.zn' as gl
+use 'zinc-math' as m
+
+ptr float glow = null
+ptr float swap = null
+ptr int done = null
+ptr int curve = null
+int area = 0
+
+# Filmic shoulder and toe, display encoded, tabulated over a log scale.
+fn shape [float x] float [
+    float y = x mul [2.51 mul x add 0.03] div [x mul [2.43 mul x add 0.59] add 0.14]
+    = m.pow [v.sat y], 0.4545
+]
+
+fn clamp [float x] int [
+    int i = x as int
+    if [i lt 0] [ = 0 ]
+    if [i gt 255] [ = 255 ]
+    = i
+]
+
+# Blur a quarter-size copy with repeated box passes.
+fn soften [int w, int h, int r] int [
+    int pass = 0
+    float k = 1.0 div [[r mul 2 add 1] as float]
+    while [pass lt 3] [
+        int c = 0
+        while [c lt 3] [
+            int y = 0
+            while [y lt h] [
+                float s = 0.0
+                int x = 0 sub r
+                while [x lt w] [
+                    int i = m.clamp_int [x add r], 0, [w sub 1]
+                    int o = m.clamp_int [x sub r sub 1], 0, [w sub 1]
+                    if [x le 0] [
+                        s = 0.0
+                        int q = 0 sub r
+                        while [q le r] [
+                            s = s add glow[[y mul w add m.clamp_int [x add q], 0, [w sub 1]] mul 3 add c]
+                            q = q add 1
+                        ]
+                    ] else [ s = s add glow[[y mul w add i] mul 3 add c] sub glow[[y mul w add o] mul 3 add c] ]
+                    if [x ge 0] [ swap[[y mul w add x] mul 3 add c] = s mul k ]
+                    x = x add 1
+                ]
+                y = y add 1
+            ]
+            int x2 = 0
+            while [x2 lt w] [
+                float s2 = 0.0
+                int q2 = 0 sub r
+                while [q2 le r] [
+                    s2 = s2 add swap[[[m.clamp_int q2, 0, [h sub 1]] mul w add x2] mul 3 add c]
+                    q2 = q2 add 1
+                ]
+                int y2 = 0
+                while [y2 lt h] [
+                    glow[[y2 mul w add x2] mul 3 add c] = s2 mul k
+                    int i2 = m.clamp_int [y2 add r add 1], 0, [h sub 1]
+                    int o2 = m.clamp_int [y2 sub r], 0, [h sub 1]
+                    s2 = s2 add swap[[i2 mul w add x2] mul 3 add c] sub swap[[o2 mul w add x2] mul 3 add c]
+                    y2 = y2 add 1
+                ]
+                x2 = x2 add 1
+            ]
+            c = c add 1
+        ]
+        pass = pass add 1
+    ]
+    = 1
+]
+
+pub fn develop [ptr int light, int w, int h, int frame, str path] int [
+    int qw = w div 4
+    int qh = h div 4
+    if [not done] [
+        glow = sys.alloc [qw mul qh mul 3]
+        swap = sys.alloc [qw mul qh mul 3]
+        done = team.shared [w mul h]
+    ]
+    int y = 0
+    while [y lt qh] [
+        int x = 0
+        while [x lt qw] [
+            int c = 0
+            while [c lt 3] [
+                float s = 0.0
+                int b = 0
+                while [b lt 4] [
+                    int a = 0
+                    while [a lt 4] [
+                        float f = gl.wide light[[[y mul 4 add b] mul w add x mul 4 add a] mul 4 add c]
+                        if [f gt 6.0] [ f = 6.0 ]
+                        s = s add f
+                        a = a add 1
+                    ]
+                    b = b add 1
+                ]
+                glow[[y mul qw add x] mul 3 add c] = s mul 0.0625
+                c = c add 1
+            ]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    soften qw, qh, [qw div 60]
+    if [team.split [] ge 0] [
+        int row = team.claim []
+        while [row lt h] [
+            int o = [h sub 1 sub row] mul w
+            int gy = m.clamp_int [[h sub 1 sub row] div 4], 0, [qh sub 1]
+            float fy = [[row as float] mul 2.0 div [h as float]] sub 1.0
+            float gv = [[[h sub 1 sub row] as float] sub 1.5] mul 0.25
+            if [gv lt 0.0] [ gv = 0.0 ]
+            int v0 = m.clamp_int [gv as int], 0, [qh sub 2]
+            float vf = v.sat [gv sub [v0 as float]]
+            int x = 0
+            while [x lt w] [
+                float fx = [[x as float] mul 2.0 div [w as float]] sub 1.0
+                float shade = 1.0 sub 0.13 mul [fx mul fx add 0.5 mul fy mul fy]
+                float gu = [[x as float] sub 1.5] mul 0.25
+                if [gu lt 0.0] [ gu = 0.0 ]
+                int u0 = m.clamp_int [gu as int], 0, [qw sub 2]
+                float uf = v.sat [gu sub [u0 as float]]
+                int g = [v0 mul qw add u0] mul 3
+                arr c = [0.0, 0.0, 0.0]
+                int i = 0
+                while [i lt 3] [
+                    float a = glow[g add i] add [glow[g add 3 add i] sub glow[g add i]] mul uf
+                    float b = glow[g add qw mul 3 add i] add [glow[g add qw mul 3 add 3 add i] sub glow[g add qw mul 3 add i]] mul uf
+                    float s = gl.wide light[[o add x] mul 4 add i]
+                    c[i] = [s mul 0.92 add 0.08 mul [a add [b sub a] mul vf]] mul look.exposure mul shade
+                    i = i add 1
+                ]
+                # Colour strength: below 1 calms the image, above 1 pushes it.
+                float mean = c[0] mul 0.25 add c[1] mul 0.62 add c[2] mul 0.13
+                float r = m.max 0.0, [mean add [c[0] sub mean] mul look.vivid]
+                float gr = m.max 0.0, [mean add [c[1] sub mean] mul look.vivid]
+                float bl = m.max 0.0, [mean add [c[2] sub mean] mul look.vivid]
+                float speck = [[n.chance x, row, frame] add [n.chance row, x, [frame add 99]] sub 1.0]
+                float y1 = [shape r] mul 255.0
+                float y2 = [shape gr] mul 255.0
+                float y3 = [shape bl] mul 255.0
+                float grain = speck mul 3.2
+                int p1 = clamp [y1 add grain add 0.5]
+                int p2 = clamp [y2 add grain add 0.5]
+                int p3 = clamp [y3 add grain add 0.5]
+                done[row mul w add x] = p1 bor [p2 shl 8] bor [p3 shl 16]
+                x = x add 1
+            ]
+            row = team.claim []
+        ]
+        team.leave []
+    ]
+    team.join []
+    bytes body = bytes.alloc [w mul h mul 3]
+    int k = 0
+    while [k lt w mul h] [
+        int p = done[k]
+        bytes.set body, [k mul 3], [p band 255]
+        bytes.set body, [k mul 3 add 1], [[p shr 8] band 255]
+        bytes.set body, [k mul 3 add 2], [[p shr 16] band 255]
+        k = k add 1
+    ]
+    str title = str.concat 'P6 ', [int.str w]
+    title = str.concat title, ' '
+    title = str.concat title, [int.str h]
+    title = str.concat title, ' 255 '
+    bytes head = bytes.from_str title
+    bytes file = bytes.concat head, body
+    int ok = fs.write_bytes path, file
+    bytes.free head
+    bytes.free body
+    bytes.free file
+    = ok
+]

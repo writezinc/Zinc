@@ -1,0 +1,65 @@
+# A list that owns its strings and its tail: built, searched, edited and freed.
+struct Node [
+    # sbc:own
+    str name
+    int score
+    # sbc:own
+    ptr Node next
+]
+
+fn push [ptr Node head, str name, int score] ptr Node [
+    ptr Node node = sys.alloc 1
+    node.name = str.slice name, 0, [str.len name]
+    node.score = score
+    node.next = head
+    = node
+]
+
+fn total [ptr Node head] int [
+    int sum = 0
+    ptr Node p = head
+    while [p] [
+        sum = sum add [p.score add [str.len p.name]]
+        p = p.next
+    ]
+    = sum
+]
+
+fn rename [ptr Node node, str name] int [
+    str fresh = str.concat name, '!'
+    sys.free node.name
+    node.name = fresh
+    = 0
+]
+
+fn destroy [ptr Node item] int [
+    while [item] [
+        ptr Node next = item.next
+        sys.free item.name
+        sys.free item
+        item = next
+    ]
+    = 0
+]
+
+fn main [] int [
+    ptr Node head = null
+    int i = 0
+    while [i lt 20] [
+        str label = int.str i
+        head = push head, label, i
+        sys.free label
+        i = i add 1
+    ]
+    io.print int.str total head
+    rename head, 'top'
+    rename head, 'again'
+    # Drop the second node.
+    ptr Node second = head.next
+    head.next = second.next
+    sys.free second.name
+    sys.free second
+    io.print int.str total head
+    destroy head
+    = 0
+]

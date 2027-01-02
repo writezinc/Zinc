@@ -1,0 +1,3 @@
+enum Status [ Idle, Ready ]
+generic T [int, Status] fn identity [T value] T [ = value ]
+fn main [] int [ = identity 1 ]

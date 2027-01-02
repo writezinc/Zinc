@@ -1,0 +1,292 @@
+# System V AMD64 bridge. The ordinary native backend never invokes a linker.
+bool g_native_cc = false
+bool g_native_ld = false
+str g_native_link_args = ''
+bool g_native_network = false
+
+fn native_cc_call [bytes code, str symbol] int [
+    native_byte code, 232
+    native_reloc g_native_code_len, 4, [0 sub 4], symbol
+    = native_i32 code, 0
+]
+
+fn native_cc_alloc [bytes code, str out, int width, str old] int [
+    if [width le 0] [ = native_reject 'invalid allocation width' ]
+    # count, width, old pointer
+    native_emit_bytes code, '137|199|190'
+    native_i32 code, width
+    if [str.eq old, ''] [ native_emit_bytes code, '49|210' ]
+    else [
+        native_load_pointer code, old, 0
+        native_emit_bytes code, '72|137|194'
+    ]
+    str allocator = 'zn_alloc'
+    if [g_scg_mixed] [ allocator = 'zinc_scg_alloc' ]
+    native_cc_call code, allocator
+    = native_store_rax code, out
+]
+
+fn native_cc_symbol [str name] str [
+    str external = map_get g_extern_cnames, name
+    if [not str.eq external, ''] [
+        if [g_native_dynamic and not g_native_runtime] [
+            # No input object or shared library scanner in this mode.
+            str supported = 'mkstemp\nclose\nrename\nunlink\nmemcmp\nmemcpy\nmemset\nstrlen\nstrcmp\nputs\nabs\nsqrt\nfmod\n'
+            if [not list_has_line supported, external] [
+                native_reject str.concat 'use native-ld or native-cc for external function: ', external
+                = ''
+            ]
+        ]
+        int p = 0
+        while [p lt str.len external] [
+            int c = str.at external, p
+            if [not is_alpha c and not is_digit c and c ne 95] [
+                native_reject 'invalid C symbol'
+                = ''
+            ]
+            p = p add 1
+        ]
+        = external
+    ]
+    if [str.eq name, 'str.concat'] [ = 'zn_str_concat' ]
+    if [str.eq name, 'str.slice'] [ = 'zn_str_slice' ]
+    if [str.eq name, 'str.starts'] [ = 'zn_str_starts' ]
+    if [str.eq name, 'str.trim'] [ = 'zn_str_trim' ]
+    if [str.eq name, 'str.chr'] [ = 'zn_str_chr' ]
+    if [str.eq name, 'str.len'] [ = 'zn_str_len' ]
+    if [str.eq name, 'str.at'] [ = 'zn_str_at' ]
+    if [str.eq name, 'str.eq'] [ = 'zn_str_eq' ]
+    if [str.eq name, 'int.str'] [ = 'zn_int_str' ]
+    if [str.eq name, 'float.str'] [ = 'zn_float_str' ]
+    if [str.eq name, 'io.read_line'] [ = 'zn_io_read_line' ]
+    if [str.eq name, 'bytes.alloc'] [ = 'zn_bytes_alloc' ]
+    if [str.eq name, 'bytes.free'] [ = 'zn_bytes_free' ]
+    if [str.eq name, 'bytes.from_str'] [ = 'zn_bytes_from_str' ]
+    if [str.eq name, 'bytes.to_str'] [ = 'zn_bytes_to_str' ]
+    if [str.eq name, 'bytes.concat'] [ = 'zn_bytes_concat' ]
+    if [str.eq name, 'bytes.slice'] [ = 'zn_bytes_slice' ]
+    if [str.eq name, 'bytes.len'] [ = 'zn_bytes_len' ]
+    if [str.eq name, 'bytes.set'] [ = 'zn_bytes_set' ]
+    if [str.eq name, 'bytes.at'] [ = 'zn_bytes_at' ]
+    if [str.eq name, 'bytes.ptr'] [ = 'zn_bytes_ptr' ]
+    if [str.eq name, 'bytes.eq'] [ = 'zn_bytes_eq' ]
+    if [str.eq name, 'fs.read_bytes'] [ = 'zn_fs_read_bytes' ]
+    if [str.eq name, 'fs.read_text'] [ = 'zn_fs_read_text' ]
+    if [str.eq name, 'fs.write_bytes'] [ = 'zn_fs_write_bytes' ]
+    if [str.eq name, 'fs.write_text'] [ = 'zn_fs_write_text' ]
+    if [str.eq name, 'fs.cwd'] [ = 'zn_fs_cwd' ]
+    if [str.eq name, 'fs.list'] [ = 'zn_fs_list' ]
+    if [str.eq name, 'fs.copy'] [ = 'zn_fs_copy' ]
+    if [str.eq name, 'process.env'] [ = 'zn_process_env' ]
+    if [str.eq name, 'process.exec'] [ = 'zn_process_exec' ]
+    if [str.eq name, 'process.spawn'] [ = 'zn_process_spawn' ]
+    if [str.eq name, 'process.wait'] [ = 'zn_process_wait' ]
+    if [str.eq name, 'net.call'] [
+        g_native_network = true
+        = 'zinc_net_call'
+    ]
+    if [str.eq name, 'path.join'] [ = 'zn_path_join' ]
+    if [str.eq name, 'path.basename'] [ = 'zn_path_basename' ]
+    if [str.eq name, 'path.dirname'] [ = 'zn_path_dirname' ]
+    if [str.eq name, 'path.ext'] [ = 'zn_path_ext' ]
+    if [str.eq name, 'path.normalize'] [ = 'zn_path_normalize' ]
+    if [str.eq name, 'io.read_text'] [ = 'zn_fs_read_text' ]
+    if [str.eq name, 'io.write_text'] [ = 'zn_fs_write_text' ]
+    = ''
+]
+
+# Integer and SSE registers have independent counters. Spill the excess in
+# source order to a temporary aligned outgoing area below the current frame.
+fn native_cc_invoke [bytes code, str out, str ret, str symbol, str name, int count, str args] int [
+    str abi = map_get g_extern_abis, name
+    int end = 0
+    while [end lt str.len abi and str.at abi, end ne 62] [ end = end add 1 ]
+    str params = str.slice abi, 0, end
+    int gp = 0
+    int fp = 0
+    int spilled = 0
+    int i = 0
+    while [i lt count] [
+        str typ = ir_arg_type args, i
+        native_load_value code, typ, ir_arg_value args, i
+        if [str.eq typ, 'float' and fp lt 8] [
+            native_emit_bytes code, '102|72|15|110'
+            native_byte code, [192 add [fp mul 8]]
+            fp = fp add 1
+        ] else [
+            if [str.eq [extern_abi_at params, i], 'i64'] [ native_emit_bytes code, '72|99|192' ]
+            if [not str.eq typ, 'float' and gp lt 6] [
+                if [gp lt 4] [ native_move_rax_to_arg code, gp ]
+                else [ native_move_rax_to_high_arg code, gp ]
+                gp = gp add 1
+            ] else [
+                native_store_rax code, str.concat '$cc:', int.str spilled
+                spilled = spilled add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    int pushed = 0
+    if [spilled mod 2] [ native_emit_bytes code, '72|131|236|8' pushed = 8 ]
+    while [spilled gt 0] [
+        spilled = spilled sub 1
+        str saved = str.concat '$cc:', int.str spilled
+        int offset = native_slot_offset native_slot_get saved
+        native_emit_bytes code, '255|180|36'
+        native_i32 code, [offset add pushed]
+        pushed = pushed add 8
+    ]
+    # These checked operations share the standalone buffer layout.
+    if [str.eq name, 'bytes.at'] [ = native_lower_bytes_at code, out ]
+    if [str.eq name, 'bytes.set'] [ = native_lower_bytes_set code, out ]
+    if [str.eq name, 'bytes.len'] [ = native_lower_bytes_len code, out ]
+    int intrinsic = 0
+    if [g_native_runtime] [ intrinsic = native_runtime_intrinsic code, symbol ]
+    if [not intrinsic] [
+        # SysV variadic calls pass the XMM argument count in AL.
+        if [fp] [
+            native_byte code, 184
+            native_i32 code, fp
+        ] else [ native_emit_bytes code, '49|192' ]
+        native_cc_call code, symbol
+    ]
+    if [pushed] [ native_emit_bytes code, '72|129|196' native_i32 code, pushed ]
+    if [str.eq ret, 'float'] [ native_emit_bytes code, '102|72|15|126|192' ]
+    = native_store_rax code, out
+]
+
+# Only the internal native-runtime module has access to these operations.
+# RDI, RSI and RDX already carry the first three Linux syscall arguments.
+# Return raw negative errno values so Zinc can retry interrupted calls.
+fn native_runtime_intrinsic [bytes code, str symbol] int [
+    if [str.eq symbol, 'rt_copy'] [
+        # The ranges are disjoint and count is nonnegative.
+        = native_emit_bytes code, '137|209|243|164|49|192'
+    ]
+    if [str.eq symbol, 'rt_equal'] [
+        = native_emit_bytes code, '137|209|184|1|0|0|0|133|201|116|5|243|166|15|148|192'
+    ]
+    if [str.eq symbol, 'rt_load8'] [ = native_emit_bytes code, '137|246|15|182|4|55' ]
+    if [str.eq symbol, 'rt_store8'] [ = native_emit_bytes code, '137|246|136|20|55|137|208' ]
+    if [str.eq symbol, 'rt_offset'] [ = native_emit_bytes code, '137|246|72|141|4|55' ]
+    int number = 0 sub 1
+    if [str.eq symbol, 'rt_read'] [ number = 0 ]
+    if [str.eq symbol, 'rt_write'] [ number = 1 ]
+    if [str.eq symbol, 'rt_open'] [ number = 2 ]
+    if [str.eq symbol, 'rt_close'] [ number = 3 ]
+    if [str.eq symbol, 'rt_seek'] [ number = 8 ]
+    if [str.eq symbol, 'rt_wait'] [
+        # wait4(pid, status, 0, NULL). Argument four uses R10.
+        native_emit_bytes code, '49|210|69|49|210'
+        number = 61
+    ]
+    if [str.eq symbol, 'rt_getcwd'] [ number = 79 ]
+    if [str.eq symbol, 'rt_getdents'] [ number = 217 ]
+    if [str.eq symbol, 'rt_exit'] [ number = 231 ]
+    if [number lt 0] [ = 0 ]
+    native_byte code, 184
+    native_i32 code, number
+    native_emit_bytes code, '15|5'
+    if [number eq 8] [
+        # Unsigned compare rejects both negative errors and file positions
+        # exceeding INT_MAX before the 64-bit result can be truncated.
+        native_emit_bytes code, '72|61|255|255|255|127|118|5|184|255|255|255|255'
+    ]
+    = 1
+]
+
+fn native_cc_temp [] str [
+    str path = str.slice '/tmp/zn-XXXXXX', 0, 14
+    int fd = mkstemp path
+    if [fd lt 0] [ = null ]
+    if [close fd ne 0] [
+        unlink path
+        = null
+    ]
+    = path
+]
+
+# GNU ld needs the glibc startup files normally selected by GCC.
+fn native_crt_directory [] str [
+    str override = process.env 'ZINC_CRT_DIR'
+    if [override and str.len override] [ = override ]
+    if [fs.exists '/usr/lib/x86_64-linux-gnu/crt1.o'] [ = '/usr/lib/x86_64-linux-gnu' ]
+    if [fs.exists '/usr/lib64/crt1.o'] [ = '/usr/lib64' ]
+    = '/usr/lib'
+]
+
+fn native_ld_args [str root, str object, str crt] str [
+    str args = '-m\nelf_x86_64\n-dynamic-linker\n/lib64/ld-linux-x86-64.so.2\n-z\nnoexecstack\n-z\nrelro\n-z\nnow\n'
+    args = str.concat args, crt
+    args = str.concat args, '/crt1.o\n'
+    args = str.concat args, crt
+    args = str.concat args, '/crti.o\n'
+    args = str.concat args, object
+    args = str.concat args, '\n'
+    args = str.concat args, root
+    args = str.concat args, '/build/zinc-native.o'
+    if [g_native_network] [
+        args = str.concat args, '\n'
+        args = str.concat args, root
+        args = str.concat args, '/build/zinc-net.o\n-lcurl\n-lcrypto\n-lpthread'
+    ]
+    = str.concat args, '\n-o\n'
+]
+
+fn native_cc_link [str output, bytes code, bytes data] int [
+    str root = process.env 'ZINC_ROOT'
+    if [not root] [ root = '.' ]
+    if [g_native_windows] [ = win_write output, code, data ]
+    if [g_native_dynamic] [ = dynamic_write output, code, data, root ]
+    if [g_native_emit_object] [ = native_module_object output, code, data ]
+    str linker = process.env 'ZINC_CC'
+    if [not linker] [ linker = 'gcc' ]
+    str crt = ''
+    if [g_native_ld] [
+        linker = process.env 'ZINC_LD'
+        if [not linker] [ linker = 'ld' ]
+        crt = native_crt_directory []
+        if [not fs.exists str.concat root, '/build/zinc-native.o'] [ = native_reject 'missing runtime object. Run make native-runtime' ]
+        if [g_native_network and not fs.exists str.concat root, '/build/zinc-net.o'] [ = native_reject 'missing network object. Run make native-network-runtime' ]
+    ]
+    str object = native_cc_temp []
+    if [not object] [ = native_reject 'could not create temporary object' ]
+    int ok = 0
+    if [native_module_object object, code, data] [
+        str args = ''
+        if [g_native_ld] [ args = native_ld_args root, object, crt ]
+        else [
+            args = str.concat '-no-pie\n', object
+            if [g_native_network] [
+                args = str.concat args, '\n-O2\n'
+                args = str.concat args, root
+                args = str.concat args, '/runtime/zinc_net.c\n-lcurl\n-lcrypto\n-pthread'
+            ]
+            args = str.concat args, '\n'
+            args = str.concat args, root
+            args = str.concat args, '/build/zinc-core.o\n-o\n'
+        ]
+        args = str.concat args, output
+        int i = 0
+        int start = 0
+        while [i lt str.len g_link_libs] [
+            if [str.at g_link_libs, i eq 10] [
+                args = str.concat args, '\n-l'
+                args = str.concat args, str.slice g_link_libs, start, i
+                start = i add 1
+            ]
+            i = i add 1
+        ]
+        args = str.concat args, g_native_link_args
+        args = str.concat args, '\n-lm'
+        if [g_native_ld] [
+            args = str.concat args, '\n-lc\n'
+            args = str.concat args, crt
+            args = str.concat args, '/crtn.o'
+        ]
+        ok = process.exec linker, args eq 0
+    ]
+    unlink object
+    if [not ok] [ = native_reject 'native C link failed' ]
+    = ok
+]

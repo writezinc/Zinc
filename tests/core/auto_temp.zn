@@ -1,0 +1,118 @@
+# Written with no temp and no sys.free: every way a string can leave a loop.
+# core_language.sh runs it with automatic temp blocks and with ZINC_AUTO_TEMP=0.
+struct Entry [
+    str name
+    int n
+]
+str last = ''
+# Long arrays are copied out by the runtime; short ones by the compiler.
+struct Shelf [
+    int id
+    arr str 300 labels
+]
+
+fn fill_long [ptr Shelf blank, ptr Shelf kept] int [
+    int i = 0
+    while [i lt 2] [
+        Shelf one = blank[0]
+        int j = 0
+        while [j lt 300] [
+            one.labels[j] = str.concat 'l', int.str j
+            j = j add 1
+        ]
+        kept[0] = one
+        i = i add 1
+    ]
+    = 0
+]
+
+fn remember [str s] int [
+    last = s
+    = 0
+]
+
+fn find [int wanted] str [
+    int i = 0
+    while [i lt 100] [
+        int j = 0
+        while [j lt 10] [
+            str k = str.concat 'k-', int.str [i mul 10 add j]
+            if [i mul 10 add j eq wanted] [ = k ]
+            if [j eq 7 and [i mul 10 add 9] lt wanted] [ break ]
+            j = j add 1
+        ]
+        i = i add 1
+    ]
+    = 'none'
+]
+
+fn scribble [] int [
+    int i = 0
+    while [i lt 2000] [
+        str junk = str.concat 'XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX', int.str i
+        i = i add 1
+    ]
+    = 0
+]
+
+fn check [str got, str want] int [
+    if [str.eq got, want] [ = 0 ]
+    io.print str.concat 'wrong: ', got
+    = 1
+]
+
+fn main [] int [
+    int bad = 0
+    int round = 0
+    while [round lt 200] [
+        str built = ''
+        arr names = ['', '', '']
+        Entry entry = Entry ['', 0]
+        str kept = ''
+        int i = 0
+        while [i lt 20] [
+            i = i add 1
+            if [i eq 3] [ continue ]
+            str s = str.concat 'v', int.str i
+            built = str.concat built, s
+            names[i mod 3] = str.concat 'n', s
+            entry.name = str.concat 'e', s
+            remember str.concat 'g', s
+            if [i gt 15 and round gt 0] [
+                kept = s
+                break
+            ]
+        ]
+        str found = find [round add 3]
+        scribble []
+        bad = bad add check found, str.concat 'k-', int.str [round add 3]
+        if [round eq 0] [
+            bad = bad add check built, 'v1v2v4v5v6v7v8v9v10v11v12v13v14v15v16v17v18v19v20'
+            bad = bad add check entry.name, 'ev20'
+            bad = bad add check last, 'gv20'
+        ] else [
+            bad = bad add check built, 'v1v2v4v5v6v7v8v9v10v11v12v13v14v15v16'
+            bad = bad add check kept, 'v16'
+            bad = bad add check entry.name, 'ev16'
+            bad = bad add check last, 'gv16'
+        ]
+        round = round add 1
+    ]
+    ptr Shelf blank = sys.alloc 1
+    ptr Shelf kept_shelf = sys.alloc 1
+    int slot = 0
+    while [slot lt 300] [
+        blank[0].labels[slot] = ''
+        slot = slot add 1
+    ]
+    fill_long blank, kept_shelf
+    scribble []
+    str low = kept_shelf[0].labels[0]
+    str middle = kept_shelf[0].labels[150]
+    str high = kept_shelf[0].labels[299]
+    bad = bad add check low, 'l0'
+    bad = bad add check middle, 'l150'
+    bad = bad add check high, 'l299'
+    io.print 'auto temp: [bad] wrong'
+    = bad
+]

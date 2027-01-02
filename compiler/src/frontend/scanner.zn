@@ -1,0 +1,640 @@
+fn parse_block_ir [int unused] int [
+    str block_locals = g_locals
+    str block_addrs = g_local_addrs
+    expect_kind 'lb'
+    skip_nl 0
+    while [not str.eq g_kind, 'rb' and not str.eq g_kind, 'eof' and g_fatal_error eq 0] [
+        parse_stmt_ir 0
+        skip_nl 0
+    ]
+    if [g_fatal_error eq 0] [ expect_kind 'rb' ]
+    g_locals = block_locals
+    g_local_addrs = block_addrs
+    = 0
+]
+
+fn skip_block [int unused] int [
+    expect_kind 'lb'
+    int depth = 1
+    while [depth gt 0 and not str.eq g_kind, 'eof' and g_fatal_error eq 0] [
+        if [str.eq g_kind, 'lb'] [ depth = depth add 1 ]
+        if [str.eq g_kind, 'rb'] [ depth = depth sub 1 ]
+        next_tok 0
+    ]
+    = 0
+]
+
+# True when the next character after the current word, spaces aside, is `[`.
+fn bracket_follows [] int [
+    int i = g_pos
+    int n = bytes.len g_src_bytes
+    while [i lt n and [bytes.at g_src_bytes, i eq 32 or bytes.at g_src_bytes, i eq 9]] [ i = i add 1 ]
+    if [i ge n] [ = 0 ]
+    = bytes.at g_src_bytes, i eq 91
+]
+
+# Whether the current token can be part of making a string: the name after the
+# dot in a builtin that returns one, or a literal with a value in brackets.
+# Saying yes too often only costs a few runtime declarations.
+fn token_may_make_strings [str before] bool [
+    if [str.eq before, 'dot' and str.eq g_kind, 'id'] [
+        str n = g_text
+        if [str.eq n, 'concat' or str.eq n, 'slice' or str.eq n, 'trim' or str.eq n, 'chr' or str.eq n, 'str' or str.eq n, 'to_str'] [ = true ]
+        if [str.eq n, 'read_line' or str.eq n, 'read_text' or str.eq n, 'cwd' or str.eq n, 'list'] [ = true ]
+        if [str.eq n, 'join' or str.eq n, 'dirname' or str.eq n, 'basename' or str.eq n, 'ext' or str.eq n, 'normalize'] [ = true ]
+    ]
+    if [not str.eq g_kind, 'str'] [ = false ]
+    int i = 0
+    int n2 = str.len g_text
+    while [i lt n2] [
+        if [str.at g_text, i eq 91] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn prescan_struct_names [str source] int [
+    reset source
+    int depth = 0
+    str before = ''
+    while [not str.eq g_kind, 'eof' and g_fatal_error eq 0] [
+        if [token_may_make_strings before] [ g_makes_strings = true ]
+        before = g_kind
+        if [str.eq g_kind, 'id' and str.eq g_text, 'temp' and bracket_follows []] [ g_uses_temp = true ]
+        if [depth eq 0 and str.eq g_kind, 'id' and str.eq g_text, 'struct'] [
+            next_tok 0
+            if [not str.eq g_kind, 'id'] [
+                fatal 'struct expects a name'
+                = 0
+            ]
+            str source_name = g_text
+            if [enum_type source_name] [ = fatal 'enum and struct names must be distinct' ]
+            str name = module_struct_symbol g_tok_file, source_name
+            g_module_struct_owners = map_put g_module_struct_owners, name, g_tok_file
+            str existing = map_get g_struct_counts, name
+            if [str.eq existing, ''] [
+                g_struct_counts = map_put g_struct_counts, name, '0'
+                str key = int.str g_struct_name_count
+                g_struct_names = map_put g_struct_names, key, name
+                g_struct_name_count = g_struct_name_count add 1
+            ]
+            if [not str.eq g_tok_file, g_module_entry_path] [
+                str module_type_key = module_struct_key g_tok_file, source_name
+                g_module_structs = map_put g_module_structs, module_type_key, name
+            ]
+            next_tok 0
+            continue
+        ]
+        if [str.eq g_kind, 'lb'] [ depth = depth add 1 ]
+        else [
+            if [str.eq g_kind, 'rb' and depth gt 0] [ depth = depth sub 1 ]
+        ]
+        next_tok 0
+    ]
+    = 0
+]
+
+fn type_contains_struct_by_value [str typ, str target, str trail] int [
+    if [str.starts typ, 'ptr '] [ = 0 ]
+    if [str.starts typ, 'arr '] [
+        str elem = array_elem_type typ
+        = type_contains_struct_by_value elem, target, trail
+    ]
+    if [str.eq typ, target] [ = 1 ]
+    if [not is_struct_type typ] [ = 0 ]
+    str visited = map_get trail, typ
+    if [not str.eq visited, ''] [ = 0 ]
+    str next_trail = map_put trail, typ, '1'
+    int i = 0
+    str field = struct_field_name typ, i
+    while [not str.eq field, ''] [
+        str field_type = struct_field_type typ, field
+        if [type_contains_struct_by_value field_type, target, next_trail] [ = 1 ]
+        i = i add 1
+        field = struct_field_name typ, i
+    ]
+    = 0
+]
+
+fn validate_struct_layouts [int unused] int [
+    int i = 0
+    while [i lt g_struct_name_count] [
+        str key = int.str i
+        str name = map_get g_struct_names, key
+        int field_index = 0
+        str field = struct_field_name name, field_index
+        while [not str.eq field, ''] [
+            str field_type = struct_field_type name, field
+            if [type_contains_struct_by_value field_type, name, ''] [
+                str msg = 'infinite by-value struct layout involving '
+                msg = str.concat msg, name
+                fail_prev msg
+                = 0
+            ]
+            field_index = field_index add 1
+            field = struct_field_name name, field_index
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn module_import_name_is_public [str path, str name] int [
+    str explicit_exports = map_get g_module_explicit_exports, path
+    if [str.eq explicit_exports, ''] [ = 1 ]
+    str key = module_struct_key path, name
+    str public_symbol = fn_index_get 5, key
+    if [not str.eq public_symbol, ''] [ = 1 ]
+    public_symbol = map_get g_module_public_globals, key
+    if [not str.eq public_symbol, ''] [ = 1 ]
+    public_symbol = map_get g_module_public_structs, key
+    if [not str.eq public_symbol, ''] [ = 1 ]
+    = 0
+]
+
+fn module_import_function_symbol [str path, str name] str [
+    str key = module_struct_key path, name
+    str explicit_exports = map_get g_module_explicit_exports, path
+    if [not str.eq explicit_exports, ''] [ = fn_index_get 5, key ]
+    = fn_index_get 4, key
+]
+
+fn module_import_struct_symbol [str path, str name] str [
+    str key = module_struct_key path, name
+    str explicit_exports = map_get g_module_explicit_exports, path
+    if [not str.eq explicit_exports, ''] [ = map_get g_module_public_structs, key ]
+    = map_get g_module_structs, key
+]
+
+fn module_import_global_symbol [str path, str name] str [
+    str key = module_struct_key path, name
+    str explicit_exports = map_get g_module_explicit_exports, path
+    if [not str.eq explicit_exports, ''] [ = map_get g_module_public_globals, key ]
+    str symbol = module_global_symbol path, name
+    str typ = map_get g_globals, symbol
+    if [str.eq typ, ''] [ = '' ]
+    = symbol
+]
+
+fn prepare_selective_import_types [int unused] int [
+    int edge = 0
+    while [edge lt g_module_import_count] [
+        str edge_key = int.str edge
+        str path = map_get g_module_import_children, edge_key
+        str selection = map_get g_module_import_selections, edge_key
+        if [not str.eq selection, '*'] [
+            int index = 0
+            str selected = selection_name_at selection, index
+            while [not str.eq selected, ''] [
+                str symbol = module_import_struct_symbol path, selected
+                if [not str.eq symbol, ''] [
+                    str rename_key = str.concat edge_key, '#'
+                    rename_key = str.concat rename_key, selected
+                    str local_name = map_get g_module_import_renames, rename_key
+                    if [str.eq local_name, ''] [ local_name = selected ]
+                    register_unqualified_module_struct path, local_name, symbol
+                ]
+                index = index add 1
+                selected = selection_name_at selection, index
+            ]
+        ]
+        edge = edge add 1
+    ]
+    = 0
+]
+
+fn resolve_one_import_name [str path, str name, str local_name] int [
+    str key = module_struct_key path, name
+    str fn_symbol = module_import_function_symbol path, name
+    str global_symbol = module_import_global_symbol path, name
+    str struct_symbol = module_import_struct_symbol path, name
+    int found = 0
+
+    if [not str.eq fn_symbol, ''] [
+        found = 1
+        register_unqualified_module_function path, local_name, fn_symbol
+    ]
+    if [not str.eq global_symbol, ''] [
+        found = 1
+        register_unqualified_module_global path, local_name, global_symbol
+    ]
+    if [not str.eq struct_symbol, ''] [
+        found = 1
+        register_unqualified_module_struct path, local_name, struct_symbol
+    ]
+    if [not found] [
+        str hidden_fn = fn_index_get 4, key
+        str hidden_struct = map_get g_module_structs, key
+        str hidden_global = module_global_symbol path, name
+        str hidden_global_type = map_get g_globals, hidden_global
+        if [not str.eq hidden_fn, '' or not str.eq hidden_struct, '' or not str.eq hidden_global_type, ''] [
+            str private_msg = str.concat 'private imported name: ', name
+            fatal private_msg
+            = 0
+        ]
+        str msg = str.concat 'unknown imported name: ', name
+        fatal msg
+        = 0
+    ]
+    = 1
+]
+
+fn resolve_module_reexport_globals [int unused] int [
+    int edge = g_module_import_count sub 1
+    while [edge ge 0] [
+        str edge_key = int.str edge
+        str parent = map_get g_module_import_reexport_parents, edge_key
+        if [not str.eq parent, ''] [
+            str child = map_get g_module_import_children, edge_key
+            str selection = map_get g_module_import_selections, edge_key
+            int index = 0
+            str name = selection_name_at selection, index
+            while [not str.eq name, ''] [
+                str child_key = module_struct_key child, name
+                str global_symbol = map_get g_module_public_globals, child_key
+                if [not str.eq global_symbol, ''] [
+                    str rename_key = str.concat edge_key, '#'
+                    rename_key = str.concat rename_key, name
+                    str export_name = map_get g_module_import_renames, rename_key
+                    if [str.eq export_name, ''] [ export_name = name ]
+                    str parent_key = module_struct_key parent, export_name
+                    str old_global_symbol = map_get g_module_public_globals, parent_key
+                    if [not str.eq old_global_symbol, '' and not str.eq old_global_symbol, global_symbol] [
+                        str duplicate_global = str.concat 'duplicate facade global export: ', export_name
+                        fatal duplicate_global
+                    ]
+                    else [
+                        g_module_public_globals = map_put g_module_public_globals, parent_key, global_symbol
+                        g_module_reexport_global_names = append_module_name g_module_reexport_global_names, parent, export_name
+                    ]
+                ]
+                index = index add 1
+                name = selection_name_at selection, index
+            ]
+        ]
+        edge = edge sub 1
+    ]
+    = 0
+]
+
+fn resolve_module_import_edges [int unused] int [
+    int edge = 0
+    while [edge lt g_module_import_count and g_fatal_error eq 0] [
+        str edge_key = int.str edge
+        str path = map_get g_module_import_children, edge_key
+        str selection = map_get g_module_import_selections, edge_key
+        if [str.eq selection, '*'] [
+            str names = map_get g_module_global_names, path
+            int index = 0
+            str name = selection_name_at names, index
+            str symbol = ''
+            while [not str.eq name, ''] [
+                symbol = module_import_global_symbol path, name
+                if [not str.eq symbol, ''] [ register_unqualified_module_global path, name, symbol ]
+                index = index add 1
+                name = selection_name_at names, index
+            ]
+            names = map_get g_module_reexport_global_names, path
+            index = 0
+            name = selection_name_at names, index
+            while [not str.eq name, ''] [
+                str reexport_key = module_struct_key path, name
+                symbol = map_get g_module_public_globals, reexport_key
+                if [module_import_name_is_public path, name] [ register_unqualified_module_global path, name, symbol ]
+                index = index add 1
+                name = selection_name_at names, index
+            ]
+        ]
+        else [
+            int index = 0
+            str name = selection_name_at selection, index
+            while [not str.eq name, '' and g_fatal_error eq 0] [
+                str rename_key = str.concat edge_key, '#'
+                rename_key = str.concat rename_key, name
+                str local_name = map_get g_module_import_renames, rename_key
+                if [str.eq local_name, ''] [ local_name = name ]
+                resolve_one_import_name path, name, local_name
+                index = index add 1
+                name = selection_name_at selection, index
+            ]
+        ]
+        edge = edge add 1
+    ]
+    = 0
+]
+
+fn scan_struct [int unused] int [
+    expect_id 'struct'
+    str name = module_struct_symbol g_tok_file, g_text
+    if [g_decl_public] [
+        str public_key = module_struct_key g_tok_file, g_text
+        g_module_public_structs = map_put g_module_public_structs, public_key, name
+    ]
+    str already_defined = map_get g_struct_defined, name
+    if [not str.eq already_defined, ''] [
+        str smsg = str.concat 'duplicate struct: ', name
+        fail smsg
+    ]
+    g_struct_defined = map_put g_struct_defined, name, '1'
+    next_tok 0
+    expect_kind 'lb'
+    skip_nl 0
+    int index = 0
+    while [not str.eq g_kind, 'rb' and not str.eq g_kind, 'eof' and g_fatal_error eq 0] [
+        int field_public = 0
+        str field_file = g_tok_file
+        int field_line = g_tok_line
+        if [str.eq g_kind, 'id' and str.eq g_text, 'pub'] [
+            field_public = 1
+            next_tok 0
+        ]
+        str typ = parse_type 0
+        if [str.eq typ, 'arr'] [ fail 'array struct fields require an explicit element type and length' ]
+        if [not str.eq g_kind, 'id'] [
+            fatal 'struct field expects a name'
+            = 0
+        ]
+        str field = g_text
+        str key = struct_key name, field
+        str existing_field = map_get g_struct_types, key
+        if [not str.eq existing_field, ''] [
+            str fmsg = str.concat 'duplicate struct field: ', field
+            fail fmsg
+        ]
+        next_tok 0
+        if [str.eq [sbc_pragma_above field_file, field_line], 'own'] [ sbc_own_field name, index, typ, field ]
+        g_struct_indices = map_put g_struct_indices, key, int.str index
+        g_struct_types = map_put g_struct_types, key, typ
+        if [field_public] [
+            str public_key = str.concat name, '@'
+            public_key = str.concat public_key, field
+            g_module_public_struct_fields = map_put g_module_public_struct_fields, public_key, '1'
+        ]
+        str ikey = struct_index_key name, index
+        g_struct_field_names = map_put g_struct_field_names, ikey, field
+        index = index add 1
+        skip_nl 0
+    ]
+    if [g_fatal_error eq 0] [ expect_kind 'rb' ]
+    g_struct_counts = map_put g_struct_counts, name, int.str index
+    = 0
+]
+
+fn scan_function [int unused] int [
+    expect_id 'fn'
+    if [str.eq g_kind, 'lb'] [ = fatal 'a global function pointer is not supported yet; keep it in a struct' ]
+    str source_name = g_text
+    str name = module_function_symbol g_tok_file, source_name
+    str existing_fn = fn_index_get 1, name
+    if [not str.eq existing_fn, ''] [
+        str dmsg = str.concat 'duplicate function: ', name
+        fail dmsg
+    ]
+    next_tok 0
+    expect_kind 'lb'
+    int argc = 0
+    str param_names = ''
+    while [not str.eq g_kind, 'rb' and g_fatal_error eq 0] [
+        str typ = parse_type 0
+        if [str.eq typ, 'arr'] [ fail 'array parameters require an explicit element type and length' ]
+        if [not str.eq g_kind, 'id'] [
+            fatal 'function parameter expects a name'
+            = 0
+        ]
+        str pname = g_text
+        str seen_param = map_get param_names, pname
+        if [not str.eq seen_param, ''] [
+            str pmsg = str.concat 'duplicate parameter: ', pname
+            fail pmsg
+        ]
+        param_names = map_put param_names, pname, '1'
+        next_tok 0
+        str pkey = fn_param_key name, argc
+        fn_index_put 3, pkey, typ
+        argc = argc add 1
+        if [str.eq g_kind, 'comma'] [ next_tok 0 ]
+        else [ break ]
+    ]
+    if [g_fatal_error] [ = 0 ]
+    expect_kind 'rb'
+    str ret = 'int'
+    if [str.eq g_kind, 'id'] [
+        ret = parse_type 0
+        if [str.eq ret, 'arr'] [ fail 'array return types require an explicit element type and length' ]
+    ]
+    fn_index_put 1, name, ret
+    fn_index_put 2, name, int.str argc
+    skip_block 0
+    = 0
+]
+
+# extern fn Name [type param, ...] ret
+# Declares a C function. 'long' is for 64-bit C long parameters and results. An int
+# passed to one is widened; a result is an int unless a long wants it.
+fn extern_abi_of [str typ] str [
+    if [str.eq typ, 'long'] [ = 'i64' ]
+    if [str.eq typ, 'float'] [ = 'double' ]
+    if [str.eq typ, 'f32'] [ = 'float' ]
+    if [str.eq typ, 'int' or str.eq typ, 'char' or str.eq typ, 'bool'] [ = 'i32' ]
+    = 'ptr'
+]
+
+fn scan_extern_type [int unused] str [
+    if [str.eq g_kind, 'id' and str.eq g_text, 'long'] [
+        next_tok 0
+        = 'long'
+    ]
+    = parse_type 0
+]
+
+fn scan_extern [int unused] int [
+    int extern_line = g_tok_line
+    expect_id 'extern'
+    expect_id 'fn'
+    str cname = g_text
+    str declaration_file = g_tok_file
+    str name = module_function_symbol g_tok_file, cname
+    str existing_fn = fn_index_get 1, name
+    if [not str.eq existing_fn, ''] [
+        str dmsg = str.concat 'duplicate function: ', name
+        fail dmsg
+    ]
+    next_tok 0
+    expect_kind 'lb'
+    int argc = 0
+    str abi = ''
+    while [not str.eq g_kind, 'rb' and g_fatal_error eq 0] [
+        str typ = scan_extern_type 0
+        if [is_aggregate_type typ] [ fail 'extern functions take scalars and pointers, not structs or arrays' ]
+        if [str.eq g_kind, 'id'] [ next_tok 0 ]
+        str pkey = fn_param_key name, argc
+        fn_index_put 3, pkey, typ
+        if [argc gt 0] [ abi = str.concat abi, ',' ]
+        abi = str.concat abi, extern_abi_of typ
+        argc = argc add 1
+        if [str.eq g_kind, 'comma'] [ next_tok 0 ]
+        else [ break ]
+    ]
+    if [g_fatal_error] [ = 0 ]
+    expect_kind 'rb'
+    str ret = 'int'
+    if [str.eq g_kind, 'id'] [ ret = scan_extern_type 0 ]
+    if [is_aggregate_type ret] [ fail 'extern functions return scalars or pointers' ]
+    abi = str.concat abi, '>'
+    abi = str.concat abi, extern_abi_of ret
+    # See widen_extern_result: a long result is an int until a long wants it.
+    str zret = ret
+    if [str.eq ret, 'long'] [ zret = 'int' ]
+    fn_index_put 1, name, zret
+    fn_index_put 2, name, int.str argc
+    if [g_native_windows] [
+        str dll = map_get g_win_dlls, module_key declaration_file
+        if [str.len dll] [ g_win_bindings = map_put g_win_bindings, name, dll ]
+    ]
+    g_extern_cnames = map_put g_extern_cnames, name, cname
+    g_extern_abis = map_put g_extern_abis, name, abi
+    if [g_sbc] [ sbc_extern_declared name, declaration_file, extern_line ]
+    g_extern_names = str.concat g_extern_names, name
+    g_extern_names = str.concat g_extern_names, str.chr 10
+    = 0
+]
+
+# link 'name' asks the driver to link the C library libname.
+fn scan_link [int unused] int [
+    expect_id 'link'
+    if [not str.eq g_kind, 'str'] [
+        fatal 'link expects a library name in quotes'
+        = 0
+    ]
+    str lib = g_text
+    if [g_native_windows] [
+        win_link g_tok_file, lib
+        next_tok 0
+        = 0
+    ]
+    if [not list_has_line g_link_libs, lib] [
+        g_link_libs = str.concat g_link_libs, lib
+        g_link_libs = str.concat g_link_libs, str.chr 10
+    ]
+    next_tok 0
+    = 0
+]
+
+fn list_has_line [str list, str item] int [
+    int n = str.len list
+    int start = 0
+    int i = 0
+    while [i lt n] [
+        if [str.at list, i eq 10] [
+            str line = str.slice list, start, i
+            if [str.eq line, item] [ = 1 ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn scan_global [int unused] int [
+    str global_file = g_tok_file
+    int global_line = g_tok_line
+    str typ = parse_type 0
+    if [not str.eq g_kind, 'id'] [
+        fatal 'global declaration expects a name'
+        = 0
+    ]
+    str source_name = g_text
+    str name = module_global_symbol g_tok_file, source_name
+    g_module_global_names = append_module_name g_module_global_names, g_tok_file, source_name
+    str existing_global = map_get g_globals, name
+    if [not str.eq existing_global, ''] [
+        str dmsg = str.concat 'duplicate global: ', name
+        fail dmsg
+    ]
+    if [str.eq typ, 'arr'] [ fail 'global arrays require an explicit element type and length' ]
+    next_tok 0
+    expect_kind 'assign'
+    if [str.eq [sbc_pragma_above global_file, global_line], 'own'] [ sbc_own_global name, typ, [str.eq g_kind, 'id' and str.eq g_text, 'null'] ]
+    g_globals = map_put g_globals, name, typ
+    if [g_decl_public] [
+        str public_key = module_struct_key g_tok_file, source_name
+        g_module_public_globals = map_put g_module_public_globals, public_key, name
+    ]
+    while [not str.eq g_kind, 'nl' and not str.eq g_kind, 'eof' and g_fatal_error eq 0] [ next_tok 0 ]
+    = 0
+]
+
+fn scan_top [str source] int [
+    g_globals = map_new []
+    g_extern_cnames = map_new []
+    g_extern_abis = map_new []
+    g_extern_names = ''
+    g_link_libs = ''
+    g_struct_counts = map_new []
+    g_struct_indices = map_new []
+    g_struct_types = map_new []
+    g_struct_field_names = map_new []
+    g_struct_defined = map_new []
+    g_struct_names = map_new []
+    g_struct_name_count = 0
+    g_decl_public = 0
+    g_module_struct_owners = map_new []
+    g_module_public_struct_fields = map_new []
+
+    prescan_struct_names source
+    if [g_fatal_error] [ = 0 ]
+    prepare_selective_import_types 0
+    if [g_fatal_error] [ = 0 ]
+    reset source
+    skip_nl 0
+    while [not str.eq g_kind, 'eof' and g_fatal_error eq 0] [
+        if [str.eq g_kind, 'id' and str.eq g_text, 'pub'] [
+            next_tok 0
+            g_decl_public = 1
+            if [str.eq g_kind, 'id' and str.eq g_text, 'fn'] [ scan_function 0 ]
+            else [
+                if [str.eq g_kind, 'id' and str.eq g_text, 'extern'] [ scan_extern 0 ]
+                else [
+                    if [str.eq g_kind, 'id' and str.eq g_text, 'struct'] [ scan_struct 0 ]
+                    else [
+                        if [str.eq g_kind, 'id' and is_type_start g_text] [ scan_global 0 ]
+                        else [
+                            if [str.eq g_kind, 'id' and str.eq g_text, 'use'] [
+                                while [not str.eq g_kind, 'nl' and not str.eq g_kind, 'eof'] [ next_tok 0 ]
+                            ]
+                            else [ fatal 'pub applies to functions, structs, globals, and imports' ]
+                        ]
+                    ]
+                ]
+            ]
+            g_decl_public = 0
+        ]
+        else [
+            if [str.eq g_kind, 'id' and str.eq g_text, 'use'] [
+                next_tok 0
+                while [not str.eq g_kind, 'nl' and not str.eq g_kind, 'eof'] [ next_tok 0 ]
+            ]
+            else [
+                if [str.eq g_kind, 'id' and str.eq g_text, 'struct'] [ scan_struct 0 ]
+                else [
+                    if [str.eq g_kind, 'id' and str.eq g_text, 'fn'] [ scan_function 0 ]
+                    else [
+                        if [str.eq g_kind, 'id' and str.eq g_text, 'extern'] [ scan_extern 0 ]
+                        else [
+                            if [str.eq g_kind, 'id' and str.eq g_text, 'link'] [ scan_link 0 ]
+                            else [
+                                if [str.eq g_kind, 'id' and is_type_start g_text] [ scan_global 0 ]
+                                else [ = fatal 'unsupported top level item' ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        skip_nl 0
+    ]
+    if [g_fatal_error eq 0] [ validate_struct_layouts 0 ]
+    if [g_fatal_error eq 0] [ resolve_module_reexport_globals 0 ]
+    if [g_fatal_error eq 0] [ resolve_module_import_edges 0 ]
+    = 0
+]

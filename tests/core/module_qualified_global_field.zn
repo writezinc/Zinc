@@ -1,0 +1,9 @@
+use './modules/shape.zn' as shape
+
+fn main [] int [
+    if [shape.origin.x ne 13] [ = 1 ]
+    if [shape.origin.y ne 29] [ = 2 ]
+    shape.origin.x = 31
+    if [shape.origin.x ne 31] [ = 3 ]
+    = 0
+]

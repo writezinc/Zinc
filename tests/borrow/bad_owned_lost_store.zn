@@ -1,0 +1,28 @@
+# expect: not set again
+# A store that may replace another path's block, which is then not checked.
+struct Node [
+    # sbc:own
+    str name
+    # sbc:own
+    ptr Node next
+]
+# sbc:own
+ptr Node g = null
+fn mk [] ptr Node [
+    ptr Node n = sys.alloc 1
+    n.name = str.slice 'abc', 0, 3
+    = n
+]
+fn move_next [ptr Node a, ptr Node b] int [
+    sys.free a.next.name
+    b.next = null
+    io.print a.next.name
+    = 0
+]
+fn main [] int [
+    ptr Node x = mk []
+    x.next = mk []
+    ptr Node y = mk []
+    move_next x, y
+    = 0
+]

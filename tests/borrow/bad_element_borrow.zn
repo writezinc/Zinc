@@ -1,0 +1,19 @@
+# expect: may already have been released
+use io
+struct Item [
+    # sbc:own
+    str name
+]
+fn drop [ptr Item items, int i] int [
+    sys.free items[i].name
+    items[i].name = null
+    = 0
+]
+fn main [int argc, ptr str argv] int [
+    ptr Item items = sys.alloc 4
+    items[0].name = str.concat 'n', 'x'
+    str held = items[0].name
+    drop items, argc sub 1
+    io.print held
+    = 0
+]

@@ -1,0 +1,125 @@
+# Maths for the engine core. Nothing here needs libm, so the core can run without an OS.
+pub float pi = 3.14159265358979
+pub float tau = 6.28318530717959
+
+pub fn floor_int [float x] int [
+    int i = x as int
+    float f = i
+    if [f gt x] [ = i sub 1 ]
+    = i
+]
+
+pub fn ceil_int [float x] int [
+    int i = x as int
+    float f = i
+    if [f lt x] [ = i add 1 ]
+    = i
+]
+
+pub fn abs [float x] float [
+    if [x lt 0.0] [ = 0.0 sub x ]
+    = x
+]
+
+pub fn min [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+
+pub fn max [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+
+pub fn min_int [int a, int b] int [
+    if [a lt b] [ = a ]
+    = b
+]
+
+pub fn max_int [int a, int b] int [
+    if [a gt b] [ = a ]
+    = b
+]
+
+# Wrap an angle to [0, tau).
+pub fn wrap [float a] float [
+    int turns = floor_int [a div tau]
+    = a sub tau mul turns
+]
+
+# Signed difference a - b in [-pi, pi).
+pub fn turn [float a, float b] float [
+    float d = wrap [a sub b add pi]
+    = d sub pi
+]
+
+pub fn sin [float angle] float [
+    float x = [turn angle, 0.0]
+    if [x gt pi div 2.0] [ x = pi sub x ]
+    if [x lt 0.0 sub pi div 2.0] [ x = 0.0 sub pi sub x ]
+    float s = x mul x
+    = x mul [1.0 sub s div 6.0 mul [1.0 sub s div 20.0 mul [1.0 sub s div 42.0 mul [1.0 sub s div 72.0 mul [1.0 sub s div 110.0]]]]]
+]
+
+pub fn cos [float angle] float [ = sin [angle add pi div 2.0] ]
+
+pub fn sqrt [float x] float [
+    if [x le 0.0] [ = 0.0 ]
+    # Scale into [1, 4) so a few Newton steps are enough for any size.
+    float scale = 1.0
+    while [x ge 4.0] [
+        x = x div 4.0
+        scale = scale mul 2.0
+    ]
+    while [x lt 1.0] [
+        x = x mul 4.0
+        scale = scale div 2.0
+    ]
+    float g = 1.5
+    int i = 0
+    while [i lt 5] [
+        g = [g add x div g] mul 0.5
+        i = i add 1
+    ]
+    = g mul scale
+]
+
+pub fn atan2 [float y, float x] float [
+    float ax = abs x
+    float ay = abs y
+    if [ax eq 0.0 and ay eq 0.0] [ = 0.0 ]
+    float t = [min ax, ay] div [max ax, ay]
+    t = t div [1.0 add sqrt [1.0 add t mul t]]
+    float s = t mul t
+    float a = 2.0 mul t mul [1.0 sub s mul [1.0 div 3.0 sub s mul [0.2 sub s mul [1.0 div 7.0 sub s mul [1.0 div 9.0 sub s div 11.0]]]]]
+    if [ay gt ax] [ a = pi div 2.0 sub a ]
+    if [x lt 0.0] [ a = pi sub a ]
+    if [y lt 0.0] [ = 0.0 sub a ]
+    = a
+]
+
+# ---- Random numbers (xorshift32). The same seed and input always replay the same game. ----
+int state = 2463534
+
+pub fn seed [int value] int [
+    state = value
+    if [state eq 0] [ state = 2463534 ]
+    = 0
+]
+
+# 0 to 255.
+pub fn rnd [] int [
+    int x = state
+    x = x bxor [x shl 13]
+    x = x bxor [[x shr 17] band 32767]
+    x = x bxor [x shl 5]
+    state = x
+    = [x shr 9] band 255
+]
+
+# rnd minus rnd: -255 to 255, mostly near zero.
+pub fn spread [] int [
+    int a = rnd []
+    int b = rnd []
+    = a sub b
+]

@@ -1,0 +1,11 @@
+# expect: 'p' may already have been released
+fn release [ptr int p] int [
+    sys.free p
+    = 0
+]
+fn main [] int [
+    ptr int p = sys.alloc 1
+    release p
+    p[0] = 1
+    = 0
+]

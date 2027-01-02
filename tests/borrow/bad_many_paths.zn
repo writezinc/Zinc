@@ -1,0 +1,336 @@
+# expect: was released or moved out and not set again before this call
+struct Node [
+    # sbc:own
+    str name
+    int n
+    # sbc:own
+    ptr Node next
+]
+struct Holder [
+    # sbc:own
+    ptr Node first
+    # sbc:own
+    str tag
+    ptr Node look
+]
+# sbc:own
+ptr Node g_list = null
+# sbc:own
+str g_name = null
+str g_plain = null
+ptr Node g_seen = null
+int g_seed = 0
+fn flip [] bool [
+    g_seed = g_seed mul 75 add 74 mod 65537
+    = g_seed mod 7 lt 3
+]
+# sbc:new
+extern fn strdup [str text] str
+fn s_make [] str [ = strdup 'madex' ]
+fn s_copy [str s] str [
+    if [s] [ = strdup s ]
+    = null
+]
+fn s_print [str s] int [
+    if [s] [ io.print s ]
+    = 0
+]
+fn mk [] ptr Node [
+    ptr Node node = sys.alloc 1
+    node.name = s_make []
+    = node
+]
+fn n_walk [ptr Node p, int depth] int [
+    if [not p] [ = 0 ]
+    s_print p.name
+    if [depth gt 3] [ = 0 ]
+    = n_walk p.next, [depth add 1]
+]
+fn n_drop [ptr Node item] int [
+    while [item] [
+        ptr Node next = item.next
+        sys.free item.name
+        sys.free item
+        item = next
+    ]
+    = 0
+]
+fn n_rename [ptr Node p] int [
+    if [p] [
+        str fresh = s_make []
+        sys.free p.name
+        p.name = fresh
+    ]
+    = 0
+]
+fn n_clear [ptr Node p] int [
+    if [p] [
+        sys.free p.name
+        p.name = null
+    ]
+    = 0
+]
+fn n_set [ptr Node p, str s] int [
+    if [p] [
+        sys.free p.name
+        p.name = s_copy s
+    ]
+    = 0
+]
+fn n_copy_set [ptr Node p, str s] int [
+    str fresh = s_copy s
+    if [p] [
+        sys.free p.name
+        p.name = fresh
+    ]
+    else [ sys.free fresh ]
+    = 0
+]
+fn n_give [ptr Node p, str s] int [
+    if [p] [ p.name = s ]
+    = 0
+]
+fn n_push [ptr Node p] int [
+    if [p] [
+        p.next = g_list
+        g_list = p
+    ]
+    = 0
+]
+fn n_pop [] ptr Node [
+    ptr Node top = g_list
+    if [top] [
+        g_list = top.next
+        top.next = null
+    ]
+    = top
+]
+fn g_drop [] int [
+    ptr Node all = g_list
+    g_list = null
+    = n_drop all
+]
+fn g_rename [] int [
+    sys.free g_name
+    g_name = s_make []
+    = 0
+]
+fn n_cut [ptr Node p] int [
+    if [p] [
+        ptr Node rest = p.next
+        p.next = null
+        n_drop rest
+    ]
+    = 0
+]
+fn n_unlink [ptr Node p] int [
+    if [p] [
+        ptr Node dead = p.next
+        if [dead] [
+            p.next = dead.next
+            sys.free dead.name
+            sys.free dead
+        ]
+    ]
+    = 0
+]
+fn n_name [ptr Node p] str [
+    if [p] [ = p.name ]
+    = null
+]
+fn n_second [ptr Node p] ptr Node [
+    if [p] [ = p.next ]
+    = null
+]
+fn n_last [ptr Node p] ptr Node [
+    ptr Node at = p
+    int steps = 0
+    while [at and steps lt 5] [
+        if [not at.next] [ = at ]
+        at = at.next
+        steps = steps add 1
+    ]
+    = at
+]
+fn n_free_one [ptr Node p] int [
+    if [p] [
+        sys.free p.name
+        sys.free p
+    ]
+    = 0
+]
+fn n_free_shallow [ptr Node p] int [
+    sys.free p
+    = 0
+]
+fn n_link [ptr Node under, ptr Node item] int [
+    if [under] [ under.next = item ]
+    = 0
+]
+fn n_append [ptr Node head, ptr Node item] int [
+    ptr Node at = n_last head
+    if [at] [ at.next = item ]
+    = 0
+]
+fn n_insert [ptr Node at, ptr Node item] int [
+    if [at] [ if [item] [
+        item.next = at.next
+        at.next = item
+    ] ]
+    = 0
+]
+fn n_keep [ptr Node p] int [
+    g_seen = p
+    = 0
+]
+fn s_keep [str s] int [
+    g_plain = s
+    = 0
+]
+fn h_two [ptr Node a, str s] int [
+    n_clear a
+    = s_print s
+]
+fn h_pair [ptr Node a, ptr Node b] int [
+    if [a] [
+        sys.free a.name
+        a.name = null
+    ]
+    if [b] [ s_print b.name ]
+    = 0
+]
+
+struct Row [
+    # sbc:own
+    str text
+    # sbc:own
+    ptr Node node
+]
+fn r_take [ptr Row r, int i] int [
+    sys.free r[i].text
+    r[i].text = null
+    = 0
+]
+fn r_drop_node [ptr Row r, int i] int [
+    sys.free r[i].node
+    r[i].node = null
+    = 0
+]
+fn r_show [ptr Row r, int i, str s] int [
+    sys.free r[i].text
+    r[i].text = null
+    = s_print s
+]
+fn r_first [ptr Row r, int i, str s] int [
+    s_print s
+    sys.free r[i].text
+    r[i].text = null
+    = 0
+]
+fn r_text [ptr Row r, int i] str [ = r[i].text ]
+fn r_node [ptr Row r, int i] ptr Node [ = r[i].node ]
+fn r_put [ptr Row r, int i, str s] int [
+    r[i].text = s
+    = 0
+]
+fn body [] int [
+    ptr Row rows = sys.alloc 3
+    int ix = g_seed mod 3
+    int iy = 0
+    rows[0].text = null
+    rows[0].node = null
+    rows[1].text = null
+    rows[1].node = mk []
+    rows[2].text = s_make []
+    rows[2].node = null
+    ptr Node a = null
+    ptr Node b = mk []
+    ptr Node c = null
+    str s = s_make []
+    str t = 'lit'
+    ptr Holder h = sys.alloc 1
+    if [flip []] [
+        s_print s
+        int k2 = 0
+        while [k2 lt 3] [
+            k2 = k2 add 1
+            if [b] [ if [not b.next] [ b.next = mk [] ] ]
+            ptr Node q3 = a
+            if [b] [ if [b.next] [ sys.free b.next.name ] ]
+            g_name = s
+            if [b] [ if [b.next] [ b.next.name = s_make [] ] ]
+            if [q3] [ s_print q3.name ]
+            n_walk a, 0
+            t = rows[2].text
+        ]
+    ]
+    else [
+        s = rows[0].text
+        int k7 = 0
+        while [k7 lt 3] [
+            k7 = k7 add 1
+            if [flip []] [ break ]
+            s = s_make []
+            h.first = c
+            if [a] [ a.next = null ]
+        ]
+        n_walk g_list, 0
+    ]
+    if [a] [ a.next = mk [] ]
+    ptr Node y12 = n_second a
+    if [y12] [ y12.next = c ]
+    if [a] [
+        ptr Node w12 = a.next
+        if [w12] [
+            ptr Node v12 = w12.next
+            w12.next = null
+            n_free_one v12
+        ]
+    ]
+    n_walk c, 0
+    temp [
+        if [c] [ if [a] [ c.name = a.name ] ]
+    ]
+    rows[2].node = mk []
+    s_print t
+    if [flip []] [
+        sys.free rows[0].text
+        rows[0].text = null
+        sys.free rows[ix].node
+        rows[ix].node = null
+    ]
+    else [
+        ptr Node v18 = a
+        if [v18] [
+            ptr Node d18 = v18.next
+            if [d18] [
+                v18.next = d18.next
+                n_free_one d18
+            ]
+        ]
+        if [flip []] [ = 0 ]
+    ]
+    temp [
+        temp [
+            if [flip []] [ = 0 ]
+        ]
+        ptr Node y19 = n_last c
+        if [y19] [ y19.next = a ]
+        int k20 = 0
+        while [k20 lt 3] [
+            k20 = k20 add 1
+            ptr Row v21 = rows
+            t = v21.text
+            sys.free rows[2].text
+            rows[2].text = null
+            s_print t
+        ]
+    ]
+    = 0
+]
+fn main [] int [
+    str line = io.read_line []
+    g_seed = str.at line, 0
+    body []
+    = 0
+]

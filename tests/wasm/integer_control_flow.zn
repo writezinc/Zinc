@@ -1,0 +1,15 @@
+fn sum_to [int n] int [
+    int total = 0
+    int i = 0
+    while [i le n] [
+        total = total add i
+        i = i add 1
+    ]
+    = total
+]
+
+fn main [] int [
+    int total = sum_to 10
+    if [total eq 55] [ = 0 ]
+    = 1
+]

@@ -1,0 +1,17 @@
+# Statements after a return, break or continue never run but must still compile.
+fn pick [] int [
+    = 1
+    = 2
+    while [1] [ break ]
+]
+
+fn main [] int [
+    int n = 0
+    while [n lt 3] [
+        n = n add 1
+        continue
+        break
+    ]
+    if [n ne 3] [ = 1 ]
+    = pick [] sub 1
+]

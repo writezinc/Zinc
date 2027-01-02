@@ -1,0 +1,9 @@
+# expect: 'p' may already have been released
+fn run [bool flag] int [
+    ptr int p = sys.alloc 1
+    ptr int q = p
+    if [flag] [ sys.free q ]
+    p[0] = 2
+    = 0
+]
+fn main [] int [ = run true ]

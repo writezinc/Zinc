@@ -1,0 +1,9 @@
+# expect: 'at' may already have been released
+# sbc:borrow
+extern fn strchr [ptr char s, int c] ptr char
+fn main [] int [
+    str s = str.concat 'ab', 'c'
+    ptr char at = strchr s as ptr char, 98
+    sys.free s
+    = at[0] as int
+]

@@ -1,0 +1,302 @@
+# Compatibility OpenGL entry points, contexts and matrices. The scene uses the
+# fixed-function pipeline only: no shader source, every colour comes from Zinc.
+link 'GL'
+link 'X11'
+use 'zinc-math' as m
+
+# sbc:handle
+extern fn XOpenDisplay [ptr char name] ptr char
+# sbc:borrow
+extern fn XDefaultScreen [ptr char d] int
+# sbc:borrow
+extern fn XRootWindow [ptr char d, int screen] long
+# sbc:borrow
+extern fn XCreateWindow [ptr char d, long parent, int x, int y, int w, int h, int border, int depth, int kind, ptr char visual, long mask, ptr int attributes] long
+# sbc:borrow
+extern fn XCreateColormap [ptr char d, long w, ptr char visual, int alloc] long
+# sbc:borrow
+extern fn XSync [ptr char d, int discard] int
+# sbc:new
+extern fn glXChooseVisual [ptr char d, int screen, ptr int attributes] ptr int
+# sbc:handle
+extern fn glXCreateContext [ptr char d, ptr int visual, ptr char share, int direct] ptr char
+# sbc:borrow
+extern fn glXMakeCurrent [ptr char d, long window, ptr char context] int
+extern fn glXDestroyContext [ptr char d, ptr char context] int
+extern fn glGetString [int property] str
+
+pub extern fn glGetError [] int
+pub extern fn glFinish [] int
+pub extern fn glEnable [int cap] int
+pub extern fn glDisable [int cap] int
+pub extern fn glViewport [int x, int y, int w, int h] int
+pub extern fn glClear [int mask] int
+pub extern fn glDepthMask [int on] int
+pub extern fn glDepthFunc [int how] int
+pub extern fn glDepthRange [float near, float far] int
+pub extern fn glColorMask [int r, int g, int b, int a] int
+pub extern fn glBlendFunc [int source, int destination] int
+pub extern fn glMatrixMode [int which] int
+pub extern fn glLoadIdentity [] int
+# sbc:borrow
+pub extern fn glLoadMatrixd [ptr float matrix] int
+# sbc:borrow
+pub extern fn glMultMatrixd [ptr float matrix] int
+pub extern fn glPushMatrix [] int
+pub extern fn glPopMatrix [] int
+pub extern fn glBegin [int mode] int
+pub extern fn glEnd [] int
+pub extern fn glColor4d [float r, float g, float b, float a] int
+pub extern fn glSecondaryColor3d [float r, float g, float b] int
+pub extern fn glTexCoord2d [float u, float v] int
+pub extern fn glVertex2d [float x, float y] int
+pub extern fn glVertex3d [float x, float y, float z] int
+# sbc:borrow
+pub extern fn glGenTextures [int count, ptr int ids] int
+# sbc:borrow
+pub extern fn glDeleteTextures [int count, ptr int ids] int
+pub extern fn glBindTexture [int target, int id] int
+pub extern fn glActiveTexture [int unit] int
+pub extern fn glTexParameteri [int target, int key, int value] int
+# sbc:borrow
+pub extern fn glTexParameteriv [int target, int key, ptr int values] int
+pub extern fn glTexEnvi [int target, int key, int value] int
+pub extern fn glTexGeni [int axis, int key, int value] int
+# sbc:borrow
+pub extern fn glTexGendv [int axis, int key, ptr float plane] int
+# sbc:borrow
+pub extern fn glTexImage2D [int target, int level, int internal, int w, int h, int border, int format, int kind, ptr int data] int
+# sbc:borrow
+pub extern fn glTexSubImage2D [int target, int level, int x, int y, int w, int h, int format, int kind, ptr int data] int
+# sbc:borrow
+pub extern fn glGetTexImage [int target, int level, int format, int kind, ptr int data] int
+pub extern fn glGenerateMipmap [int target] int
+# sbc:borrow
+pub extern fn glGenFramebuffers [int count, ptr int ids] int
+pub extern fn glBindFramebuffer [int target, int id] int
+pub extern fn glFramebufferTexture2D [int target, int slot, int kind, int id, int level] int
+# sbc:borrow
+pub extern fn glGenRenderbuffers [int count, ptr int ids] int
+pub extern fn glBindRenderbuffer [int target, int id] int
+pub extern fn glRenderbufferStorageMultisample [int target, int samples, int format, int w, int h] int
+pub extern fn glFramebufferRenderbuffer [int target, int slot, int kind, int id] int
+pub extern fn glCheckFramebufferStatus [int target] int
+pub extern fn glBlitFramebuffer [int a, int b, int c, int d, int e, int f, int g, int h, int mask, int filter] int
+pub extern fn glDrawBuffer [int which] int
+pub extern fn glReadBuffer [int which] int
+pub extern fn glReadPixels [int x, int y, int w, int h, int format, int kind, long offset] int
+pub extern fn glPixelStorei [int key, int value] int
+# sbc:borrow
+pub extern fn glGenBuffers [int count, ptr int ids] int
+# sbc:borrow
+pub extern fn glDeleteBuffers [int count, ptr int ids] int
+pub extern fn glBindBuffer [int target, int id] int
+# sbc:borrow
+pub extern fn glBufferData [int target, long size, ptr int data, int usage] int
+# sbc:borrow
+pub extern fn glBufferSubData [int target, long offset, long size, ptr int data] int
+# sbc:borrow
+pub extern fn glGetBufferSubData [int target, long offset, long size, ptr int data] int
+pub extern fn glVertexPointer [int size, int kind, int stride, long offset] int
+pub extern fn glColorPointer [int size, int kind, int stride, long offset] int
+pub extern fn glSecondaryColorPointer [int size, int kind, int stride, long offset] int
+pub extern fn glTexCoordPointer [int size, int kind, int stride, long offset] int
+pub extern fn glEnableClientState [int which] int
+pub extern fn glDisableClientState [int which] int
+pub extern fn glDrawArrays [int mode, int first, int count] int
+pub extern fn glDrawElements [int mode, int count, int kind, long offset] int
+pub extern fn glClampColor [int target, int clamp] int
+pub extern fn glFogi [int key, int value] int
+# sbc:borrow
+pub extern fn glFogfv [int key, ptr int values] int
+pub extern fn glHint [int target, int mode] int
+
+ptr char display = null
+int window = 0
+ptr char context = null
+ptr float scratch = null
+ptr int one = null
+
+fn start [ptr int visual] int [
+    context = glXCreateContext display, visual, null, 1
+    if [not context] [ = 0 ]
+    if [not glXMakeCurrent display, window, context] [ = 0 ]
+    scratch = sys.alloc 16
+    one = sys.alloc 4
+    # Linear light above 1 has to survive the vertex and fragment stages.
+    glClampColor 35098, 0
+    glClampColor 35099, 0
+    glClampColor 35100, 0
+    glPixelStorei 3333, 4
+    glHint 3156, 4354
+    = 1
+]
+
+# Render without mapping a window. Drawing goes to framebuffer objects.
+pub fn offscreen [] int [
+    display = XOpenDisplay null
+    if [not display] [
+        io.print 'meadow: no X display. OpenGL needs one, even for exports.'
+        = 0
+    ]
+    int screen = XDefaultScreen display
+    ptr int want = sys.alloc 8
+    want[0] = 4
+    want[1] = 5
+    want[2] = 0
+    ptr int visual = glXChooseVisual display, screen, want
+    sys.free want
+    if [not visual] [ = 0 ]
+    int root = XRootWindow display, screen
+    # XVisualInfo starts with the Visual pointer. Read it as two halves.
+    ptr int attributes = sys.alloc 32
+    int i = 0
+    while [i lt 32] [
+        attributes[i] = 0
+        i = i add 1
+    ]
+    ptr ptr char visuals = visual as ptr ptr char
+    int map = XCreateColormap display, root, visuals[0], 0
+    # XSetWindowAttributes.colormap is at byte 96, border_pixel at 24.
+    attributes[24] = map
+    window = XCreateWindow display, root, 0, 0, 16, 16, 0, visual[5], 1, visuals[0], [8 bor 8192], attributes
+    sys.free attributes
+    if [not window] [ = 0 ]
+    = start visual
+]
+
+pub fn renderer [] str [ = glGetString 7937 ]
+
+pub fn finish [] int [
+    if [not context] [ = 0 ]
+    glXMakeCurrent display, 0, null
+    # sbc:trust
+    glXDestroyContext display, context
+    context = null
+    = 1
+]
+
+pub fn check [str where] int [
+    int e = glGetError []
+    if [e ne 0] [ io.print 'OpenGL error [e] in [where]' ]
+    = e
+]
+
+# IEEE single bits of a Zinc float, for entry points that take float pointers.
+pub fn single [float x] int [
+    scratch[0] = x
+    ptr int raw = scratch as ptr int
+    int hi = raw[1]
+    int e = [[hi shr 20] band 2047] sub 896
+    if [e le 0] [ = 0 ]
+    int body = [[hi band 1048575] shl 3] bor [[raw[0] shr 29] band 7]
+    int result = [e shl 23] bor body
+    if [hi lt 0] [ = result bor [1 shl 31] ]
+    = result
+]
+
+# The Zinc float behind IEEE single bits.
+pub fn wide [int bits] float [
+    int e = [bits shr 23] band 255
+    if [e eq 0] [ = 0.0 ]
+    float x = [[[bits band 8388607] bor 8388608] as float] mul 0.00000011920928955078125
+    while [e gt 127] [
+        x = x mul 2.0
+        e = e sub 1
+    ]
+    while [e lt 127] [
+        x = x mul 0.5
+        e = e add 1
+    ]
+    if [bits lt 0] [ = 0.0 sub x ]
+    = x
+]
+
+pub fn texture [] int [
+    glGenTextures 1, one
+    = one[0]
+]
+pub fn buffer [] int [
+    glGenBuffers 1, one
+    = one[0]
+]
+pub fn drop_buffer [int id] int [
+    one[0] = id
+    = glDeleteBuffers 1, one
+]
+pub fn framebuffer [] int [
+    glGenFramebuffers 1, one
+    = one[0]
+]
+pub fn renderbuffer [] int [
+    glGenRenderbuffers 1, one
+    = one[0]
+]
+
+# filter: 9728 nearest, 9729 linear, 9987 trilinear. wrap: 33071 edge, 10497 repeat.
+pub fn sampling [int id, int minify, int magnify, int wrap_s, int wrap_t] int [
+    glBindTexture 3553, id
+    glTexParameteri 3553, 10241, minify
+    glTexParameteri 3553, 10240, magnify
+    glTexParameteri 3553, 10242, wrap_s
+    = glTexParameteri 3553, 10243, wrap_t
+]
+
+pub fn fog [float density, float r, float g, float b] int [
+    glFogi 2917, 2048
+    one[0] = single density
+    glFogfv 2914, one
+    one[0] = single r
+    one[1] = single g
+    one[2] = single b
+    one[3] = 0
+    = glFogfv 2918, one
+]
+
+pub fn quad [] int [
+    glBegin 7
+    glTexCoord2d 0.0, 0.0
+    glVertex2d [0.0 sub 1.0], [0.0 sub 1.0]
+    glTexCoord2d 1.0, 0.0
+    glVertex2d 1.0, [0.0 sub 1.0]
+    glTexCoord2d 1.0, 1.0
+    glVertex2d 1.0, 1.0
+    glTexCoord2d 0.0, 1.0
+    glVertex2d [0.0 sub 1.0], 1.0
+    = glEnd []
+]
+
+pub fn flat_view [] int [
+    glMatrixMode 5889
+    glLoadIdentity []
+    glMatrixMode 5888
+    = glLoadIdentity []
+]
+
+# ---- Column-major 4 x 4 matrices -----------------------------------------
+pub fn matrix [] ptr float [
+    ptr float a = sys.alloc 16
+    int i = 0
+    while [i lt 16] [
+        a[i] = 0.0
+        i = i add 1
+    ]
+    a[0] = 1.0
+    a[5] = 1.0
+    a[10] = 1.0
+    a[15] = 1.0
+    = a
+]
+
+pub fn product [ptr float out, ptr float a, ptr float b] int [
+    int c = 0
+    while [c lt 4] [
+        int r = 0
+        while [r lt 4] [
+            out[c mul 4 add r] = a[r] mul b[c mul 4] add a[r add 4] mul b[c mul 4 add 1] add a[r add 8] mul b[c mul 4 add 2] add a[r add 12] mul b[c mul 4 add 3]
+            r = r add 1
+        ]
+        c = c add 1
+    ]
+    = 0
+]

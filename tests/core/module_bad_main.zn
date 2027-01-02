@@ -1,0 +1,5 @@
+use './modules/bad_type.zn'
+
+fn main [] int [
+    = broken []
+]

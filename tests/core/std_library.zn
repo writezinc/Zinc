@@ -1,0 +1,138 @@
+use io
+use 'std/list' [Mob] as mobs
+use 'std/list' [str] as names
+use 'std/list' [int] as ints
+use 'std/map' [int] as counts
+use 'std/map' [str] as labels
+use 'std/intmap' [ptr Mob] as by_id
+use 'std/binary' as binary
+
+struct Mob [
+    str name
+    int hp
+]
+
+fn build_name [int i] str [
+    = 'mob-[i]'
+]
+
+fn main [] int [
+    ptr mobs.List herd = mobs.new []
+    ptr names.List seen = names.new []
+    ptr counts.Map tally = counts.new []
+    ptr labels.Map tags = labels.new []
+    ptr by_id.Map ids = by_id.new []
+
+    int i = 0
+    while [i lt 5000] [
+        str name = build_name i
+        mobs.push herd, Mob [name, i]
+        names.push seen, 'n[i]'
+        int which = i mod 100
+        str key = 'k[which]'
+        counts.set tally, key, [[counts.get tally, key, 0] add 1]
+        labels.set tags, 'tag[i]', 'value-[i]'
+        i = i add 1
+    ]
+    i = 0
+    while [i lt 1000] [
+        str junk = 'junk-[i]'
+        if [str.len junk eq 0] [ io.print junk ]
+        i = i add 1
+    ]
+
+    io.print herd.len
+    Mob m = mobs.get herd, 1234
+    io.print m.name
+    io.print names.get seen, 4999
+    io.print counts.get tally, 'k42', 0
+    io.print tally.len
+    io.print labels.get tags, 'tag77', 'none'
+    io.print labels.get tags, 'nothing', 'none'
+
+    ptr Mob first = mobs.at herd, 0
+    first.hp = 99
+    m = mobs.get herd, 0
+    io.print m.hp
+    mobs.remove herd, 0
+    m = mobs.get herd, 0
+    io.print m.name
+    mobs.swap_remove herd, 0
+    m = mobs.get herd, 0
+    io.print m.name
+    mobs.insert herd, 1, Mob ['new', 1]
+    m = mobs.get herd, 1
+    io.print m.name
+    m = mobs.pop herd
+    io.print m.name
+    io.print herd.len
+
+    io.print labels.remove tags, 'tag77'
+    io.print labels.has tags, 'tag77'
+    int used = 0
+    int at = labels.next tags, 0
+    while [at ge 0] [
+        used = used add 1
+        at = labels.next tags, [at add 1]
+    ]
+    io.print used
+
+    ptr Mob cow = sys.alloc 1
+    cow[0] = Mob ['cow', 10]
+    long big = 5000000000
+    by_id.set ids, big, cow
+    by_id.set ids, [0 sub 7], cow
+    ptr Mob found = by_id.get ids, big, null
+    io.print found.name
+    io.print by_id.has ids, 12
+    long n = 0
+    while [n lt 2000] [
+        by_id.set ids, [n mul 16], cow
+        n = n add 1
+    ]
+    io.print ids.len
+
+    ints.List empty = ints.List [null, 0, 0]
+    io.print empty.len
+
+    ptr binary.Writer w = binary.writer []
+    binary.put_u8 w, 200
+    binary.put_i16 w, [0 sub 2]
+    binary.put_i32 w, 123456789
+    binary.put_i32_le w, [0 sub 5]
+    binary.put_i64 w, [0 sub 1234567890123]
+    binary.put_f32 w, 1.5
+    binary.put_f64 w, [0.0 sub 2.25]
+    binary.put_utf w, 'hello'
+    io.print binary.save w, 'std-library.bin'
+    binary.free w
+
+    ptr binary.Reader r = binary.open 'std-library.bin'
+    io.print binary.u8 r
+    io.print binary.i16 r
+    io.print binary.i32 r
+    io.print binary.i32_le r
+    long back = binary.i64 r
+    io.print back
+    float f = [binary.f32 r] as float
+    io.print f
+    io.print binary.f64 r
+    io.print binary.utf r
+    io.print r.failed
+    io.print binary.remaining r
+    io.print binary.i32 r
+    io.print r.failed
+    binary.close r
+    ptr binary.Reader none = binary.open 'missing.bin'
+    if [none eq null] [ io.print 'no file' ]
+
+    mobs.free herd
+    names.free seen
+    counts.free tally
+    labels.free tags
+    by_id.free ids
+    sys.free cow
+    # Out of range: stops the program.
+    io.print ints.get ints.new [], 0
+    = 0
+]

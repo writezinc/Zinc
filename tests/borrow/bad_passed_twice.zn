@@ -1,0 +1,9 @@
+# expect: both releases 'p', which is also passed
+fn both [ptr int a, ptr int b] int [
+    sys.free a
+    = b[0]
+]
+fn main [] int [
+    ptr int p = sys.alloc 1
+    = both p, p
+]

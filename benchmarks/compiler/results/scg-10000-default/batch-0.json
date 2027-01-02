@@ -1,0 +1,340 @@
+{
+  "environment": {
+    "platform": "Linux-6.18.63-3-lts-x86_64-with-glibc2.44",
+    "machine": "x86_64",
+    "cpu_count": 12,
+    "compilers": {
+      "zinc-scg": "build/zincc"
+    },
+    "workload": "scalar-call-chain-v2",
+    "scg_native_batch_size": 0,
+    "notes": "Warm process/page caches; fresh output each build. RSS is maximum of individual measured processes, not concurrent tree memory. SCG compile_link includes linker."
+  },
+  "complete": true,
+  "samples": [
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 0,
+      "profile": "default",
+      "trial": 0,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 17204.234163,
+          "peak_rss_kib": 225408,
+          "cpu_ms": 17116.129
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 0,
+        "llvm_owned_generated": 10000,
+        "actual_eligibility_percent": 0.0,
+        "mode": "mixed-or-llvm",
+        "native_objects": 0,
+        "main_owner": "llvm",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1125848,
+      "runtime_ms": 1.591204
+    },
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 50,
+      "profile": "default",
+      "trial": 0,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 10521.303271,
+          "peak_rss_kib": 265080,
+          "cpu_ms": 10478.135999999999
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 5000,
+        "llvm_owned_generated": 5000,
+        "actual_eligibility_percent": 50.0,
+        "mode": "mixed-or-llvm",
+        "native_objects": 5000,
+        "main_owner": "llvm",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1285592,
+      "runtime_ms": 1.741206
+    },
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 90,
+      "profile": "default",
+      "trial": 0,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 8693.277832,
+          "peak_rss_kib": 463860,
+          "cpu_ms": 8647.010999999999
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 9000,
+        "llvm_owned_generated": 1000,
+        "actual_eligibility_percent": 90.0,
+        "mode": "mixed-or-llvm",
+        "native_objects": 9000,
+        "main_owner": "llvm",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1412568,
+      "runtime_ms": 2.540315
+    },
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 100,
+      "profile": "default",
+      "trial": 0,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 5540.684024,
+          "peak_rss_kib": 128856,
+          "cpu_ms": 5516.7029999999995
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 10000,
+        "llvm_owned_generated": 0,
+        "actual_eligibility_percent": 100.0,
+        "mode": "native-only",
+        "native_objects": 0,
+        "main_owner": "native",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1010169,
+      "runtime_ms": 1.613069
+    },
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 50,
+      "profile": "default",
+      "trial": 1,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 11476.054032,
+          "peak_rss_kib": 265204,
+          "cpu_ms": 11425.1
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 5000,
+        "llvm_owned_generated": 5000,
+        "actual_eligibility_percent": 50.0,
+        "mode": "mixed-or-llvm",
+        "native_objects": 5000,
+        "main_owner": "llvm",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1285592,
+      "runtime_ms": 2.431541
+    },
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 90,
+      "profile": "default",
+      "trial": 1,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 6410.03122,
+          "peak_rss_kib": 463684,
+          "cpu_ms": 6383.09
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 9000,
+        "llvm_owned_generated": 1000,
+        "actual_eligibility_percent": 90.0,
+        "mode": "mixed-or-llvm",
+        "native_objects": 9000,
+        "main_owner": "llvm",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1412568,
+      "runtime_ms": 2.296448
+    },
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 100,
+      "profile": "default",
+      "trial": 1,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 4813.123936,
+          "peak_rss_kib": 129156,
+          "cpu_ms": 4804.724
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 10000,
+        "llvm_owned_generated": 0,
+        "actual_eligibility_percent": 100.0,
+        "mode": "native-only",
+        "native_objects": 0,
+        "main_owner": "native",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1010169,
+      "runtime_ms": 1.503705
+    },
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 0,
+      "profile": "default",
+      "trial": 1,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 15381.736667,
+          "peak_rss_kib": 225644,
+          "cpu_ms": 15338.433
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 0,
+        "llvm_owned_generated": 10000,
+        "actual_eligibility_percent": 0.0,
+        "mode": "mixed-or-llvm",
+        "native_objects": 0,
+        "main_owner": "llvm",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1125848,
+      "runtime_ms": 1.498529
+    },
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 90,
+      "profile": "default",
+      "trial": 2,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 5969.905214,
+          "peak_rss_kib": 463708,
+          "cpu_ms": 5953.533
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 9000,
+        "llvm_owned_generated": 1000,
+        "actual_eligibility_percent": 90.0,
+        "mode": "mixed-or-llvm",
+        "native_objects": 9000,
+        "main_owner": "llvm",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1412568,
+      "runtime_ms": 2.370466
+    },
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 100,
+      "profile": "default",
+      "trial": 2,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 4779.023576,
+          "peak_rss_kib": 129012,
+          "cpu_ms": 4766.311
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 10000,
+        "llvm_owned_generated": 0,
+        "actual_eligibility_percent": 100.0,
+        "mode": "native-only",
+        "native_objects": 0,
+        "main_owner": "native",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1010169,
+      "runtime_ms": 1.887789
+    },
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 0,
+      "profile": "default",
+      "trial": 2,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 15205.912625,
+          "peak_rss_kib": 225408,
+          "cpu_ms": 15153.560000000001
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 0,
+        "llvm_owned_generated": 10000,
+        "actual_eligibility_percent": 0.0,
+        "mode": "mixed-or-llvm",
+        "native_objects": 0,
+        "main_owner": "llvm",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1125848,
+      "runtime_ms": 1.498334
+    },
+    {
+      "mode": "zinc-scg",
+      "functions": 10000,
+      "eligibility_requested": 50,
+      "profile": "default",
+      "trial": 2,
+      "status": "ok",
+      "phases": {
+        "compile_link": {
+          "wall_ms": 8941.698702,
+          "peak_rss_kib": 265024,
+          "cpu_ms": 8917.265000000001
+        }
+      },
+      "scg_ownership": {
+        "generated_functions": 10000,
+        "native_candidates": 5000,
+        "llvm_owned_generated": 5000,
+        "actual_eligibility_percent": 50.0,
+        "mode": "mixed-or-llvm",
+        "native_objects": 5000,
+        "main_owner": "llvm",
+        "native_batch_size": 0
+      },
+      "executable_bytes": 1285592,
+      "runtime_ms": 2.220382
+    }
+  ]
+}

@@ -1,0 +1,4163 @@
+use fs
+use path
+use process
+use io
+use bytes
+
+str g_pkg_active = ''
+str g_pkg_seen = ''
+str g_pkg_names = ''
+str g_pkg_root_names = ''
+str g_pkg_lock_entries = ''
+str g_pkg_prepare_seen = ''
+str g_pkg_tree_seen = ''
+str g_pkg_lock_root = ''
+int g_cache_hash_a = 0
+int g_cache_hash_b = 0
+str g_cache_result = ''
+# --borrow MODE, or '' to leave the mode to ZINC_SBC and zinc.toml.
+str g_borrow = ''
+# -g: a debug build, with array indexes checked and debug information.
+int g_debug_build = 0
+# --profile: the program samples itself and reports by function.
+int g_profile_build = 0
+
+fn windows_host [] int [
+    = str.eq [process.env 'OS'], 'Windows_NT'
+]
+
+fn compiler_program [] str [
+    if [windows_host []] [
+        if [str.eq [process.env 'ZINC_NATIVE_HOST'], '1'] [ = 'build/zincc-native.exe' ]
+        = 'build/zincc.exe'
+    ]
+    # bin/zincc only forwards to the compiler: going there directly saves a shell.
+    if [process.env 'ZINC_ROOT' and not process.env 'ZINC_NATIVE_HOST' and fs.exists 'build/zincc'] [ = 'build/zincc' ]
+    = 'bin/zincc'
+]
+
+fn borrow_mode_valid [str mode] int [
+    = str.eq mode, 'off' or str.eq mode, 'warn' or str.eq mode, 'strict'
+]
+
+# The compiler's arguments, with --borrow in front when it was given.
+fn compiler_args [str args] str [
+    if [g_debug_build] [ args = str.concat '--debug\n', args ]
+    if [g_profile_build] [ args = str.concat '--profile\n', args ]
+    if [str.eq g_borrow, ''] [ = args ]
+    str flag = str.concat '--borrow=', g_borrow
+    = str.concat [str.concat flag, '\n'], args
+]
+
+fn package_cwd [] str [
+    if [windows_host []] [
+        str original = process.env 'ZINC_INVOKE_CWD'
+        if [original] [ = path.normalize original ]
+    ]
+    = path.normalize fs.cwd []
+]
+
+fn package_path_absolute [str p] int [
+    if [str.starts p, '/'] [ = 1 ]
+    if [windows_host [] and str.len p gt 0 and str.at p, 0 eq 92] [ = 1 ]
+    if [windows_host [] and str.len p ge 3] [
+        if [str.at p, 1 eq 58 and [str.at p, 2 eq 47 or str.at p, 2 eq 92]] [ = 1 ]
+    ]
+    = 0
+]
+
+# Zinc's IR uses i64 allocation sizes; wasm32 libc uses i32 size_t. Rewrite
+# only emitted declaration/instruction lines to explicit runtime ABI shims.
+# Global string constants (including text resembling LLVM calls) stay intact.
+fn wasi_has_argv [str source] int [
+    str needle = 'define i32 @main(i32'
+    int i = 0
+    while [i lt str.len source] [
+        if [i eq 0 or str.at source, [i sub 1] eq 10] [
+            if [str.eq [str.slice source, i, [i add str.len needle]], needle] [ = 1 ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn wasi_runtime_ir [str source] str [
+    bytes input = bytes.from_str source
+    int n = bytes.len input
+    bytes output = bytes.alloc [n mul 3 add 64]
+    int i = 0
+    int used = 0
+    int line_start = 1
+    int eligible = 0
+    while [i lt n] [
+        if [line_start] [
+            eligible = str.eq [str.slice source, i, [i add 12]], 'declare ptr '
+            if [str.eq [str.slice source, i, [i add 3]], '  %'] [ eligible = 1 ]
+            line_start = 0
+        ]
+        str replacement = ''
+        int consumed = 0
+        if [eligible and bytes.at input, i eq 64] [
+            if [str.eq [str.slice source, i, [i add 8]], '@malloc('] [
+                replacement = '@zinc_wasi_malloc_64('
+                consumed = 8
+            ]
+            else [
+                if [str.eq [str.slice source, i, [i add 9]], '@realloc('] [
+                    replacement = '@zinc_wasi_realloc_64('
+                    consumed = 9
+                ]
+            ]
+        ]
+        if [consumed] [
+            int j = 0
+            while [j lt str.len replacement] [
+                bytes.set output, used, [str.at replacement, j]
+                used = used add 1
+                j = j add 1
+            ]
+            i = i add consumed
+        ]
+        else [
+            int c = bytes.at input, i
+            bytes.set output, used, c
+            if [c eq 10] [ line_start = 1 ]
+            used = used add 1
+            i = i add 1
+        ]
+    ]
+    bytes result = bytes.slice output, 0, used
+    str text = bytes.to_str result
+    bytes.free result
+    bytes.free output
+    bytes.free input
+    = text
+]
+
+fn package_map_put [str table, str key, str value] str [
+    str out = str.concat table, key
+    out = str.concat out, '='
+    out = str.concat out, value
+    = str.concat out, str.chr 10
+]
+
+fn package_map_key_eq [bytes table, int start, int stop, str key] int [
+    int key_len = str.len key
+    if [stop sub start ne key_len] [ = 0 ]
+    int i = 0
+    while [i lt key_len] [
+        int pos = start add i
+        if [bytes.at table, pos ne str.at key, i] [ = 0 ]
+        i = i add 1
+    ]
+    = 1
+]
+
+fn package_map_get [str table, str key] str [
+    bytes data = bytes.from_str table
+    int n = bytes.len data
+    int end = n
+    if [end gt 0] [
+        int last = end sub 1
+        if [bytes.at data, last eq 10] [ end = last ]
+    ]
+    while [end gt 0] [
+        int start = end
+        while [start gt 0] [
+            int previous = start sub 1
+            if [bytes.at data, previous eq 10] [ break ]
+            start = previous
+        ]
+        int separator = start
+        while [separator lt end and bytes.at data, separator ne 61] [
+            separator = separator add 1
+        ]
+        if [separator lt end and package_map_key_eq data, start, separator, key] [
+            int value_start = separator add 1
+            str value = str.slice table, value_start, end
+            bytes.free data
+            = value
+        ]
+        if [start eq 0] [ break ]
+        end = start sub 1
+    ]
+    bytes.free data
+    = ''
+]
+
+fn print_usage [] int [
+    io.print 'Zinc 0.1.0-alpha'
+    io.print 'usage: zinc input.zn (-o output) (--link-arg ARG)... (--backend auto|scg|native|native-windows|native-dynamic|native-ld|native-cc|native-object) (--scg-batch-size 2..64) (--emit-llvm path|--emit-wasm-object path|--wasi) (-O0|-O1|-O2|-O3|--release|--quick) (-g) (--profile) (--native) (--borrow off|warn|strict)'
+    io.print '       zinc help | --help | -h'
+    io.print '       zinc check (PROJECT_DIR) (--locked) (--offline)'
+    io.print '       zinc install (PROJECT_DIR) (--locked) (--offline)'
+    io.print '       zinc add PACKAGE_NAME (optional PROJECT_DIR), for a package that ships with Zinc'
+    io.print '       zinc add PACKAGE_NAME --path RELATIVE_PATH (optional PROJECT_DIR)'
+    io.print '       zinc add PACKAGE_NAME --git URL --tag TAG (optional PROJECT_DIR)'
+    io.print '       zinc remove PACKAGE_NAME (optional PROJECT_DIR)'
+    io.print '       zinc tree (optional PROJECT_DIR)'
+    io.print '       zinc clean (optional PROJECT_DIR)'
+    io.print '       zinc build (PROJECT_DIR) (-o OUTPUT) (--link-arg ARG)... (--locked) (--offline) (--backend auto|scg|native|native-windows|native-dynamic|native-ld|native-cc) (--scg-batch-size 2..64) (-O0|-O1|-O2|-O3|--release|--quick) (-g) (--profile) (--native) (--borrow off|warn|strict)'
+    io.print '       zinc run (PROJECT_DIR) (--link-arg ARG)... (--locked) (--offline) (--timeout SECONDS) (--backend auto|scg|native|native-dynamic|native-ld|native-cc) (--scg-batch-size 2..64) (-O0|-O1|-O2|-O3|--release|--quick) (-g) (--profile) (--native) (--borrow off|warn|strict)'
+    io.print '       --backend native-windows emits a Windows x64 console executable for source files and package builds.'
+    io.print '       --backend native-dynamic uses the built-in linker after make native-shared-runtime.'
+    io.print '       --backend native-ld uses GNU ld after make native-runtime.'
+    io.print '       --backend native-cc links native code with GCC and the Zinc C runtime.'
+    io.print '       --backend native emits a standalone Linux x86-64 ELF. --native tunes LLVM for the host CPU.'
+    io.print '       -g makes a debug build for gdb or lldb; an array index out of range stops the program and names the line.'
+    io.print '       --profile prints, when the program exits, where its CPU time went (Linux and macOS).'
+    io.print '       --borrow checks memory safety (experimental); zinc.toml can also set it, as borrow under its build heading.'
+    io.print '       zinc lsp (language server for editors, needs Node.js)'
+    io.print '       zinc fmt (--check) (--stdout) FILE... (after make formatter)'
+    io.print '       zinc build (PROJECT_DIR) (-o OUTPUT) (--link-arg ARG)... (--locked) (--offline) (--backend auto|scg) (--scg-batch-size 2..64) (-O0|-O1|-O2|-O3|--release|--quick) (-g) (--profile) (--native) (--borrow off|warn|strict)'
+    io.print '       zinc run (PROJECT_DIR) (--link-arg ARG)... (--locked) (--offline) (--timeout SECONDS) (--backend auto|scg) (--scg-batch-size 2..64) (-O0|-O1|-O2|-O3|--release|--quick) (-g) (--profile) (--native) (--borrow off|warn|strict)'
+    io.print '       zinc fmt (--check) (--stdout) FILE...'
+    = 0
+]
+
+fn usage [] int [
+    print_usage []
+    = 2
+]
+
+fn print_version [] int [
+    io.print 'Zinc 0.1.0-alpha'
+    = 0
+]
+
+fn package_text_contains [str text, str wanted] int [
+    int n = str.len text
+    int m = str.len wanted
+    if [m eq 0] [ = 1 ]
+    int i = 0
+    while [i add m le n] [
+        int candidate_end = i add m
+        str candidate = str.slice text, i, candidate_end
+        if [str.eq candidate, wanted] [ = 1 ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Large packages such as zinc-discord emit multi-megabyte IR. Scan bytes
+# once and only allocate strings for actual '; zinc-link: name' directives.
+fn source_link_args [str file] str [
+    bytes data = fs.read_bytes file
+    if [not data] [ = '' ]
+    str marker = '; zinc-link: '
+    int width = str.len marker
+    str out = ''
+    int n = bytes.len data
+    int start = 0
+    while [start lt n] [
+        int end = start
+        while [end lt n and bytes.at data, end ne 10] [ end = end add 1 ]
+        int name = start add width
+        if [end gt name and package_map_key_eq data, start, name, marker] [
+            bytes part = bytes.slice data, name, end
+            str lib = bytes.to_str part
+            bytes.free part
+            if [not str.eq lib, 'c'] [
+                if [not str.eq out, ''] [ out = str.concat out, str.chr 10 ]
+                if [str.eq lib, 'zinc_udp' and not windows_host []] [
+                    out = str.concat out, 'runtime/zinc_udp.c'
+                ] else [ if [str.eq lib, 'zinc_thread' and not windows_host []] [
+                    out = str.concat out, 'runtime/zinc_thread.c'
+                    out = str.concat out, str.chr 10
+                    out = str.concat out, '-pthread'
+                ] else [
+                    out = str.concat out, str.concat '-l', lib
+                ] ]
+            ]
+            sys.free lib
+        ]
+        start = end add 1
+    ]
+    bytes.free data
+    = out
+]
+
+# Inspect instruction lines, not declarations or quoted global string constants.
+fn source_uses_network_runtime [str file] int [
+    bytes data = fs.read_bytes file
+    if [not data] [ = 0 ]
+    int n = bytes.len data
+    str wanted = 'call ptr @zinc_net_call('
+    int width = str.len wanted
+    int start = 0
+    while [start lt n] [
+        int end = start
+        while [end lt n and bytes.at data, end ne 10] [ end = end add 1 ]
+        int first = start
+        while [first lt end and bytes.at data, first eq 32] [ first = first add 1 ]
+        if [first lt end and bytes.at data, first eq 37] [
+            int i = first
+            while [i add width le end] [
+                if [bytes.at data, i eq 99 and package_map_key_eq data, i, [i add width], wanted] [
+                    bytes.free data
+                    = 1
+                ]
+                i = i add 1
+            ]
+        ]
+        start = end add 1
+    ]
+    bytes.free data
+    = 0
+]
+
+fn package_text_ends_with [str text, str suffix] int [
+    int n = str.len text
+    int m = str.len suffix
+    if [m gt n] [ = 0 ]
+    int start = n sub m
+    str ending = str.slice text, start, n
+    = str.eq ending, suffix
+]
+
+fn package_value [str text] str [
+    str clean = str.trim text
+    int n = str.len clean
+    int end = n sub 1
+    if [n ge 2 and str.at clean, 0 eq 34 and str.at clean, end eq 34] [
+        = str.slice clean, 1, end
+    ]
+    = ''
+]
+
+fn package_manifest_field [str root, str wanted_key] str [
+    str manifest = path.join root, 'zinc.toml'
+    str text = fs.read_text manifest
+    str section = ''
+    int n = str.len text
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at text, i eq 10] [
+            str line = str.trim str.slice text, start, i
+            start = i add 1
+            int line_n = str.len line
+            int last = line_n sub 1
+            if [line_n ge 2 and str.at line, 0 eq 91 and str.at line, last eq 93] [
+                section = str.slice line, 1, last
+            ]
+            else [
+                if [str.eq section, 'package'] [
+                    str key = package_line_key line
+                    if [str.eq key, wanted_key] [ = package_value package_line_value line ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = ''
+]
+
+fn package_valid_name [str name] int [
+    int n = str.len name
+    if [n eq 0] [ = 0 ]
+    int i = 0
+    while [i lt n] [
+        int c = str.at name, i
+        int letter = c ge 97 and c le 122
+        int digit = c ge 48 and c le 57
+        if [not letter and not digit] [
+            if [c ne 45 or i eq 0] [ = 0 ]
+        ]
+        if [i eq 0 and not letter] [ = 0 ]
+        i = i add 1
+    ]
+    = 1
+]
+
+fn package_dependency_manifest_line [str name, str local_path, str version] str [
+    str line = name
+    line = str.concat line, ' = { path = "'
+    line = str.concat line, local_path
+    line = str.concat line, '", version = "^'
+    line = str.concat line, version
+    = str.concat line, '" }'
+]
+
+fn package_manifest_add_dependency [str text, str name, str dependency_line] str [
+    str output = ''
+    str section = ''
+    int n = str.len text
+    int start = 0
+    int i = 0
+    int inserted = 0
+    while [i le n] [
+        if [i eq n or str.at text, i eq 10] [
+            str raw_line = str.slice text, start, i
+            str line = str.trim raw_line
+            start = i add 1
+            int line_n = str.len line
+            int last = line_n sub 1
+            if [line_n ge 2 and str.at line, 0 eq 91 and str.at line, last eq 93] [
+                if [str.eq section, 'dependencies' and not inserted] [
+                    if [not package_text_ends_with output, str.chr 10] [ output = str.concat output, str.chr 10 ]
+                    output = str.concat output, dependency_line
+                    output = str.concat output, str.chr 10
+                    inserted = 1
+                ]
+                section = str.slice line, 1, last
+            ]
+            else [
+                if [str.eq section, 'dependencies' and not str.eq line, '' and str.at line, 0 ne 35] [
+                    str dependency_key = package_line_key line
+                    if [str.eq dependency_key, name] [ = '@duplicate@' ]
+                ]
+            ]
+            output = str.concat output, raw_line
+            if [i lt n] [ output = str.concat output, str.chr 10 ]
+        ]
+        i = i add 1
+    ]
+    if [not inserted] [
+        if [not package_text_ends_with output, str.chr 10] [ output = str.concat output, str.chr 10 ]
+        if [not str.eq section, 'dependencies'] [
+            output = str.concat output, '[dependencies]'
+            output = str.concat output, str.chr 10
+        ]
+        output = str.concat output, dependency_line
+        output = str.concat output, str.chr 10
+    ]
+    = output
+]
+
+fn package_manifest_remove_dependency [str text, str name] str [
+    str output = ''
+    str section = ''
+    int n = str.len text
+    int start = 0
+    int i = 0
+    int removed = 0
+    while [i le n] [
+        if [i eq n or str.at text, i eq 10] [
+            str raw_line = str.slice text, start, i
+            str line = str.trim raw_line
+            start = i add 1
+            int line_n = str.len line
+            int last = line_n sub 1
+            int is_section = line_n ge 2 and str.at line, 0 eq 91 and str.at line, last eq 93
+            int is_dependency = 0
+            if [not is_section and str.eq section, 'dependencies' and not str.eq line, '' and str.at line, 0 ne 35] [
+                str key = package_line_key line
+                if [str.eq key, name] [ is_dependency = 1 ]
+            ]
+            if [is_section] [ section = str.slice line, 1, last ]
+            if [is_dependency] [ removed = 1 ]
+            else [
+                output = str.concat output, raw_line
+                if [i lt n] [ output = str.concat output, str.chr 10 ]
+            ]
+        ]
+        i = i add 1
+    ]
+    if [not removed] [ = '@missing@' ]
+    = output
+]
+
+fn package_manifest_write [str manifest, str updated] int [
+    str temporary = str.concat manifest, '.tmp'
+    if [fs.exists temporary] [
+        io.print 'error: temporary manifest already exists: [temporary]'
+        = 1
+    ]
+    if [fs.write_text temporary, updated eq 0] [
+        io.print 'error: cannot write temporary manifest: [temporary]'
+        = 1
+    ]
+    if [fs.rename temporary, manifest eq 0] [
+        fs.remove temporary
+        io.print 'error: cannot replace manifest: [manifest]'
+        = 1
+    ]
+    = 0
+]
+
+fn package_add_local_dependency [int argc, ptr str argv] int [
+    if [argc lt 5 or argc gt 6] [ = usage [] ]
+    str name = argv[2]
+    if [not package_valid_name name] [
+        io.print 'error: invalid dependency name: [name]'
+        = 2
+    ]
+    if [not str.eq argv[3], '--path'] [ = usage [] ]
+    str local_path = argv[4]
+    if [str.eq local_path, '' or package_path_absolute local_path or [windows_host [] and package_text_contains local_path, ':']] [
+        io.print 'error: --path must be a non-empty path relative to the project root'
+        = 2
+    ]
+    if [package_text_contains local_path, '"' or package_text_contains local_path, str.chr 10] [
+        io.print 'error: --path cannot contain quotes or newlines'
+        = 2
+    ]
+    str root = package_cwd []
+    if [argc eq 6] [
+        root = argv[5]
+        if [not package_path_absolute root] [ root = path.join package_cwd [], root ]
+    ]
+    root = package_path_normalize root
+    str manifest = path.join root, 'zinc.toml'
+    if [not fs.exists manifest] [
+        io.print 'error: zinc.toml not found in [root]'
+        = 1
+    ]
+    str dependency_root = package_path_normalize path.join root, local_path
+    str dependency_manifest = path.join dependency_root, 'zinc.toml'
+    if [not fs.exists dependency_manifest] [
+        io.print 'error: dependency manifest not found: [dependency_manifest]'
+        = 1
+    ]
+    str dependency_name = package_manifest_field dependency_root, 'name'
+    str dependency_version = package_manifest_field dependency_root, 'version'
+    if [not str.eq name, dependency_name] [
+        io.print 'error: dependency key [name] does not match package.name [dependency_name]'
+        = 1
+    ]
+    if [not package_valid_version dependency_version] [
+        io.print 'error: dependency has an invalid package version: [dependency_version]'
+        = 1
+    ]
+    str original = fs.read_text manifest
+    if [str.eq original, ''] [
+        io.print 'error: zinc.toml is empty or unreadable'
+        = 1
+    ]
+    str dependency_line = package_dependency_manifest_line name, local_path, dependency_version
+    str updated = package_manifest_add_dependency original, name, dependency_line
+    if [str.eq updated, '@duplicate@'] [
+        io.print 'error: dependency already exists: [name]'
+        = 1
+    ]
+    if [package_manifest_write manifest, updated ne 0] [ = 1 ]
+    io.print 'added local dependency [name] from [local_path]'
+    = 0
+]
+
+fn package_add_bundled_dependency [int argc, ptr str argv] int [
+    if [argc lt 3 or argc gt 4] [ = usage [] ]
+    str name = argv[2]
+    if [not package_valid_name name] [
+        io.print 'error: invalid dependency name: [name]'
+        = 2
+    ]
+    str root = package_cwd []
+    if [argc eq 4] [
+        root = argv[3]
+        if [not package_path_absolute root] [ root = path.join package_cwd [], root ]
+    ]
+    root = package_path_normalize root
+    str manifest = path.join root, 'zinc.toml'
+    if [not fs.exists manifest] [
+        io.print 'error: zinc.toml not found in [root]'
+        = 1
+    ]
+    str dependency_root = package_bundled_root name
+    if [str.eq dependency_root, '' or not fs.exists [path.join dependency_root, 'zinc.toml']] [
+        io.print 'error: Zinc has no bundled package named [name]; use --path or --git'
+        = 1
+    ]
+    str version = package_manifest_field dependency_root, 'version'
+    if [not package_valid_version version] [
+        io.print 'error: dependency has an invalid package version: [version]'
+        = 1
+    ]
+    str original = fs.read_text manifest
+    if [str.eq original, ''] [
+        io.print 'error: zinc.toml is empty or unreadable'
+        = 1
+    ]
+    str bundled_path = str.concat 'zinc:', name
+    str dependency_line = package_dependency_manifest_line name, bundled_path, version
+    str updated = package_manifest_add_dependency original, name, dependency_line
+    if [str.eq updated, '@duplicate@'] [
+        io.print 'error: dependency already exists: [name]'
+        = 1
+    ]
+    if [package_manifest_write manifest, updated ne 0] [ = 1 ]
+    io.print 'added bundled dependency [name] [version]'
+    = 0
+]
+
+fn package_add_git_dependency [int argc, ptr str argv] int [
+    if [argc lt 7 or argc gt 8] [ = usage [] ]
+    str name = argv[2]
+    if [not package_valid_name name] [
+        io.print 'error: invalid dependency name: [name]'
+        = 2
+    ]
+    if [not str.eq argv[3], '--git' or not str.eq argv[5], '--tag'] [ = usage [] ]
+    str git_url = argv[4]
+    str tag = argv[6]
+    if [not package_git_url_supported git_url] [
+        io.print 'error: unsupported Git URL: [git_url]'
+        = 2
+    ]
+    if [package_text_contains git_url, '"' or package_text_contains git_url, str.chr 92 or package_text_contains git_url, str.chr 10 or package_text_contains git_url, str.chr 13 or str.eq tag, '' or package_text_contains tag, '"' or package_text_contains tag, str.chr 92 or package_text_contains tag, str.chr 10 or package_text_contains tag, str.chr 13] [
+        io.print 'error: Git URL and tag cannot contain quotes or newlines'
+        = 2
+    ]
+    str version = package_git_version tag
+    if [not package_valid_version version] [
+        io.print 'error: --tag must be a semantic version tag, optionally prefixed with v'
+        = 2
+    ]
+    str root = package_cwd []
+    if [argc eq 8] [
+        root = argv[7]
+        if [not package_path_absolute root] [ root = path.join package_cwd [], root ]
+    ]
+    root = package_path_normalize root
+    str manifest = path.join root, 'zinc.toml'
+    if [not fs.exists manifest] [
+        io.print 'error: zinc.toml not found in [root]'
+        = 1
+    ]
+    str original = fs.read_text manifest
+    if [str.eq original, ''] [
+        io.print 'error: zinc.toml is empty or unreadable'
+        = 1
+    ]
+    str dependency_line = name
+    dependency_line = str.concat dependency_line, ' = { git = "'
+    dependency_line = str.concat dependency_line, git_url
+    dependency_line = str.concat dependency_line, '", tag = "'
+    dependency_line = str.concat dependency_line, tag
+    dependency_line = str.concat dependency_line, '", version = "^'
+    dependency_line = str.concat dependency_line, version
+    dependency_line = str.concat dependency_line, '" }'
+    str updated = package_manifest_add_dependency original, name, dependency_line
+    if [str.eq updated, '@duplicate@'] [
+        io.print 'error: dependency already exists: [name]'
+        = 1
+    ]
+    if [package_manifest_write manifest, updated ne 0] [ = 1 ]
+    io.print 'added Git dependency [name] at tag [tag]'
+    = 0
+]
+
+fn package_remove_dependency [int argc, ptr str argv] int [
+    if [argc lt 3 or argc gt 4] [ = usage [] ]
+    str name = argv[2]
+    if [not package_valid_name name] [
+        io.print 'error: invalid dependency name: [name]'
+        = 2
+    ]
+    str root = package_cwd []
+    if [argc eq 4] [
+        root = argv[3]
+        if [not package_path_absolute root] [ root = path.join package_cwd [], root ]
+    ]
+    root = package_path_normalize root
+    str manifest = path.join root, 'zinc.toml'
+    if [not fs.exists manifest] [
+        io.print 'error: zinc.toml not found in [root]'
+        = 1
+    ]
+    str original = fs.read_text manifest
+    if [str.eq original, ''] [
+        io.print 'error: zinc.toml is empty or unreadable'
+        = 1
+    ]
+    str updated = package_manifest_remove_dependency original, name
+    if [str.eq updated, '@missing@'] [
+        io.print 'error: dependency not found: [name]'
+        = 1
+    ]
+    if [package_manifest_write manifest, updated ne 0] [ = 1 ]
+    io.print 'removed dependency [name]; run zinc install to refresh the lockfile'
+    = 0
+]
+
+fn package_valid_version [str version] int [
+    int n = str.len version
+    int dots = 0
+    int digits = 0
+    int first_digit = 0
+    int i = 0
+    while [i lt n] [
+        int c = str.at version, i
+        if [c ge 48 and c le 57] [
+            if [digits eq 0] [ first_digit = c ]
+            else [ if [first_digit eq 48] [ = 0 ] ]
+            digits = digits add 1
+        ]
+        else [
+            if [c eq 46 and digits gt 0 and dots lt 2] [
+                dots = dots add 1
+                digits = 0
+                first_digit = 0
+            ]
+            else [ = 0 ]
+        ]
+        i = i add 1
+    ]
+    if [dots eq 2 and digits gt 0] [ = 1 ]
+    = 0
+]
+
+fn package_line_key [str line] str [
+    int n = str.len line
+    int i = 0
+    while [i lt n and str.at line, i ne 61] [ i = i add 1 ]
+    if [i ge n] [ = '' ]
+    = str.trim str.slice line, 0, i
+]
+
+fn package_line_value [str line] str [
+    int n = str.len line
+    int i = 0
+    while [i lt n and str.at line, i ne 61] [ i = i add 1 ]
+    if [i ge n] [ = '' ]
+    int start = i add 1
+    str raw = str.slice line, start, n
+    = str.trim raw
+]
+
+fn package_dependency_path [str value] str [
+    int n = str.len value
+    int i = 0
+    while [i lt n] [
+        int key_end = i add 7
+        if [key_end le n] [
+            str key = str.slice value, i, key_end
+            if [str.eq key, 'path = '] [
+                int start = i add 7
+                if [start ge n or str.at value, start ne 34] [ = '' ]
+                start = start add 1
+                int end = start
+                while [end lt n and str.at value, end ne 34] [ end = end add 1 ]
+                if [end ge n] [ = '' ]
+                = str.slice value, start, end
+            ]
+        ]
+        i = i add 1
+    ]
+    = ''
+]
+
+fn package_dependency_git [str value] str [
+    = package_inline_field value, 'git'
+]
+
+fn package_dependency_tag [str value] str [
+    = package_inline_field value, 'tag'
+]
+
+fn package_git_url_supported [str url] int [
+    if [str.starts url, 'https://'] [ = 1 ]
+    if [str.starts url, 'ssh://'] [ = 1 ]
+    if [str.starts url, 'file://'] [ = 1 ]
+    if [str.starts url, 'git@'] [ = 1 ]
+    = 0
+]
+
+fn package_git_exec [str args] int [
+    if [windows_host []] [
+        str windows_args = '-NoProfile\n-ExecutionPolicy\nBypass\n-File\ntools/git-windows.ps1'
+        if [not str.eq args, ''] [
+            windows_args = str.concat windows_args, str.chr 10
+            windows_args = str.concat windows_args, args
+        ]
+        = process.exec 'powershell.exe', windows_args
+    ]
+    str env = '/usr/bin/env'
+    if [not fs.exists env] [ env = '/bin/env' ]
+    if [not fs.exists env] [
+        str prefix = process.env 'PREFIX'
+        if [prefix] [ env = path.join prefix, 'bin/env' ]
+    ]
+    if [not fs.exists env] [
+        io.print 'error: package install requires env to isolate Git configuration'
+        = 127
+    ]
+    str safe_args = '-u\nGIT_CONFIG_COUNT\n-u\nGIT_CONFIG_PARAMETERS\n-u\nGIT_SSH\n-u\nGIT_ASKPASS\n-u\nSSH_ASKPASS\n-u\nGIT_EXEC_PATH\nGIT_CONFIG_GLOBAL=/dev/null\nGIT_CONFIG_SYSTEM=/dev/null\nGIT_CONFIG_NOSYSTEM=1\nGIT_TERMINAL_PROMPT=0\nGIT_SSH_COMMAND=ssh -F /dev/null\ngit\n'
+    if [str.eq [process.env 'ZINC_GITHUB_AUTH'], '1'] [
+        # Keep Git config isolated and use only the explicitly selected GitHub helper.
+        safe_args = str.concat safe_args, '-c\ncredential.https://github.com.helper=!gh auth git-credential\n'
+    ]
+    safe_args = str.concat safe_args, args
+    = process.exec env, safe_args
+]
+
+fn package_git_version [str tag] str [
+    if [str.starts tag, 'v'] [ = str.slice tag, 1, str.len tag ]
+    = tag
+]
+
+# `zinc:NAME` names a package shipped in the packages/ folder of this Zinc.
+fn package_bundled_root [str name] str [
+    str zinc_root = process.env 'ZINC_ROOT'
+    if [not zinc_root or not package_valid_name name] [ = '' ]
+    str packages_dir = path.join zinc_root, 'packages'
+    = package_path_normalize path.join packages_dir, name
+]
+
+fn package_dependency_checkout [str root, str name, str value] str [
+    str local_path = package_dependency_path value
+    if [str.starts local_path, 'zinc:'] [
+        if [not str.eq [str.slice local_path, 5, str.len local_path], name] [ = '' ]
+        = package_bundled_root name
+    ]
+    if [not str.eq local_path, ''] [ = package_path_normalize path.join root, local_path ]
+    str git_url = package_dependency_git value
+    str tag = package_dependency_tag value
+    if [str.eq git_url, '' or str.eq tag, ''] [ = '' ]
+    str version = package_git_version tag
+    if [not package_valid_version version] [ = '' ]
+    str checkout_name = str.concat name, '-'
+    checkout_name = str.concat checkout_name, version
+    str package_dir = path.join g_pkg_lock_root, '.zinc/packages'
+    = path.join package_dir, checkout_name
+]
+
+fn package_valid_git_revision [str revision] int [
+    int n = str.len revision
+    if [n ne 40 and n ne 64] [ = 0 ]
+    int i = 0
+    while [i lt n] [
+        int c = str.at revision, i
+        int digit = c ge 48 and c le 57
+        int lower = c ge 97 and c le 102
+        int upper = c ge 65 and c le 70
+        if [not digit and not lower and not upper] [ = 0 ]
+        i = i add 1
+    ]
+    = 1
+]
+
+fn package_git_revision [str root] str [
+    str head_path = path.join root, '.git/HEAD'
+    str revision = fs.read_text head_path
+    revision = str.trim revision
+    if [not package_valid_git_revision revision] [ = '' ]
+    = revision
+]
+
+fn package_locked_git_revision [str lock_root, str wanted_name, str wanted_git, str wanted_tag] str [
+    str lock_path = path.join lock_root, 'zinc.lock'
+    if [not fs.exists lock_path] [ = '' ]
+    str text = fs.read_text lock_path
+    str name = ''
+    str git_url = ''
+    str tag = ''
+    str revision = ''
+    int n = str.len text
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at text, i eq 10] [
+            str line = str.trim str.slice text, start, i
+            start = i add 1
+            if [str.eq line, '[[package]]'] [
+                if [str.eq name, wanted_name and str.eq git_url, wanted_git and str.eq tag, wanted_tag] [ = revision ]
+                name = ''
+                git_url = ''
+                tag = ''
+                revision = ''
+            ]
+            else [
+                str key = package_line_key line
+                str value = package_value package_line_value line
+                if [str.eq key, 'name'] [ name = value ]
+                if [str.eq key, 'git'] [ git_url = value ]
+                if [str.eq key, 'tag'] [ tag = value ]
+                if [str.eq key, 'revision'] [ revision = value ]
+            ]
+        ]
+        i = i add 1
+    ]
+    if [str.eq name, wanted_name and str.eq git_url, wanted_git and str.eq tag, wanted_tag] [ = revision ]
+    = ''
+]
+
+fn package_skip_inline_space [str value, int position] int [
+    int n = str.len value
+    while [position lt n] [
+        int c = str.at value, position
+        if [c ne 32 and c ne 9] [ break ]
+        position = position add 1
+    ]
+    = position
+]
+
+fn package_inline_field [str value, str wanted] str [
+    int n = str.len value
+    int wanted_n = str.len wanted
+    int i = 0
+    while [i lt n] [
+        int key_end = i add wanted_n
+        if [key_end le n] [
+            str candidate = str.slice value, i, key_end
+            int boundary = i eq 0
+            if [i gt 0] [
+                int previous = i sub 1
+                int previous_char = str.at value, previous
+                if [previous_char eq 32 or previous_char eq 9 or previous_char eq 44 or previous_char eq 123] [ boundary = 1 ]
+            ]
+            if [boundary and str.eq candidate, wanted] [
+                int j = key_end
+                j = package_skip_inline_space value, j
+                if [j lt n and str.at value, j eq 61] [
+                    j = j add 1
+                    j = package_skip_inline_space value, j
+                    if [j lt n and str.at value, j eq 34] [
+                        int value_start = j add 1
+                        int value_end = value_start
+                        while [value_end lt n and str.at value, value_end ne 34] [ value_end = value_end add 1 ]
+                        if [value_end lt n] [ = str.slice value, value_start, value_end ]
+                    ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = ''
+]
+
+fn package_dependency_version [str value] str [
+    = package_inline_field value, 'version'
+]
+
+fn package_version_component [str version, int wanted] str [
+    int n = str.len version
+    int component = 0
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at version, i eq 46] [
+            if [component eq wanted] [ = str.slice version, start, i ]
+            component = component add 1
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    = ''
+]
+
+fn package_compare_number_text [str left, str right] int [
+    int left_start = 0
+    int right_start = 0
+    while [left_start lt str.len left and str.at left, left_start eq 48] [ left_start = left_start add 1 ]
+    while [right_start lt str.len right and str.at right, right_start eq 48] [ right_start = right_start add 1 ]
+    int left_size = str.len left sub left_start
+    int right_size = str.len right sub right_start
+    if [left_size lt right_size] [ = 1 sub 2 ]
+    if [left_size gt right_size] [ = 1 ]
+    int i = 0
+    while [i lt left_size] [
+        int left_digit = str.at left, [left_start add i]
+        int right_digit = str.at right, [right_start add i]
+        if [left_digit lt right_digit] [ = 1 sub 2 ]
+        if [left_digit gt right_digit] [ = 1 ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn package_version_compare [str left, str right] int [
+    int part = 0
+    while [part lt 3] [
+        str left_part = package_version_component left, part
+        str right_part = package_version_component right, part
+        int compared = package_compare_number_text left_part, right_part
+        if [compared ne 0] [ = compared ]
+        part = part add 1
+    ]
+    = 0
+]
+
+fn package_version_requirement_valid [str requirement] int [
+    int n = str.len requirement
+    if [n eq 0] [ = 1 ]
+    int start = 0
+    int first = str.at requirement, 0
+    if [first eq 94 or first eq 126] [ start = 1 ]
+    str version = str.slice requirement, start, n
+    = package_valid_version version
+]
+
+fn package_version_satisfies [str version, str requirement] int [
+    if [str.eq requirement, ''] [ = 1 ]
+    int first = str.at requirement, 0
+    int start = 0
+    if [first eq 94 or first eq 126] [ start = 1 ]
+    str base = str.slice requirement, start, str.len requirement
+    if [not package_version_requirement_valid requirement] [ = 0 ]
+    int compared = package_version_compare version, base
+    if [first ne 94 and first ne 126] [ = compared eq 0 ]
+    if [compared lt 0] [ = 0 ]
+    str version_major = package_version_component version, 0
+    str base_major = package_version_component base, 0
+    int same_major = str.eq version_major, base_major
+    if [not same_major] [ = 0 ]
+    if [first eq 126] [
+        str version_minor = package_version_component version, 1
+        str base_minor = package_version_component base, 1
+        = str.eq version_minor, base_minor
+    ]
+    if [not str.eq base_major, '0'] [ = 1 ]
+    str minor = package_version_component base, 1
+    if [not str.eq minor, '0'] [
+        str version_minor2 = package_version_component version, 1
+        = str.eq version_minor2, minor
+    ]
+    str version_patch = package_version_component version, 2
+    str base_patch = package_version_component base, 2
+    = str.eq version_patch, base_patch
+]
+
+fn package_path_key [str path_text] str [
+    str key = ''
+    int n = str.len path_text
+    int i = 0
+    while [i lt n] [
+        key = str.concat key, int.str str.at path_text, i
+        key = str.concat key, '_'
+        i = i add 1
+    ]
+    = key
+]
+
+fn package_path_pop [str path_text] str [
+    int n = str.len path_text
+    int i = n sub 1
+    while [i ge 0 and str.at path_text, i ne 47] [ i = i sub 1 ]
+    if [i lt 0] [ = '' ]
+    if [i eq 0] [ = '/' ]
+    if [windows_host [] and i eq 2 and str.at path_text, 1 eq 58] [ = str.slice path_text, 0, 3 ]
+    = str.slice path_text, 0, i
+]
+
+fn package_path_append [str path_text, str part] str [
+    if [str.eq path_text, ''] [ = part ]
+    if [str.eq path_text, '/'] [ = str.concat path_text, part ]
+    if [windows_host [] and str.len path_text eq 3 and str.at path_text, 1 eq 58 and str.at path_text, 2 eq 47] [ = str.concat path_text, part ]
+    str out = str.concat path_text, '/'
+    = str.concat out, part
+]
+
+fn package_path_parent [str path_text] int [
+    if [str.eq path_text, '..'] [ = 1 ]
+    int n = str.len path_text
+    if [n lt 3] [ = 0 ]
+    int start = n sub 3
+    str suffix = str.slice path_text, start, n
+    if [str.eq suffix, '/..'] [ = 1 ]
+    = 0
+]
+
+fn package_path_normalize [str path_text] str [
+    path_text = path.normalize path_text
+    int n = str.len path_text
+    int absolute = 0
+    if [n gt 0 and str.at path_text, 0 eq 47] [ absolute = 1 ]
+    str out = ''
+    if [absolute] [ out = '/' ]
+    int i = 0
+    if [windows_host [] and n ge 3 and str.at path_text, 1 eq 58 and str.at path_text, 2 eq 47] [
+        absolute = 1
+        out = str.slice path_text, 0, 3
+        i = 3
+    ]
+    while [i lt n] [
+        while [i lt n and str.at path_text, i eq 47] [ i = i add 1 ]
+        if [i ge n] [ break ]
+        int start = i
+        while [i lt n and str.at path_text, i ne 47] [ i = i add 1 ]
+        str part = str.slice path_text, start, i
+        if [str.eq part, '' or str.eq part, '.'] [ continue ]
+        if [str.eq part, '..'] [
+            if [absolute] [
+                if [not str.eq out, '/' and not [windows_host [] and str.len out eq 3 and str.at out, 1 eq 58]] [ out = package_path_pop out ]
+            ]
+            else [
+                if [str.eq out, '' or package_path_parent out] [
+                    out = package_path_append out, '..'
+                ]
+                else [ out = package_path_pop out ]
+            ]
+            continue
+        ]
+        out = package_path_append out, part
+    ]
+    if [str.eq out, ''] [ = '.' ]
+    = out
+]
+
+fn package_prepare_node [str root] int [
+    root = package_path_normalize root
+    str root_key = package_path_key root
+    str already_prepared = package_map_get g_pkg_prepare_seen, root_key
+    if [not str.eq already_prepared, ''] [ = 0 ]
+    g_pkg_prepare_seen = package_map_put g_pkg_prepare_seen, root_key, '1'
+    str manifest = path.join root, 'zinc.toml'
+    if [not fs.exists manifest] [ = 0 ]
+    str text = fs.read_text manifest
+    int n = str.len text
+    int start = 0
+    int i = 0
+    str section = ''
+    while [i le n] [
+        if [i eq n or str.at text, i eq 10] [
+            str line = str.trim str.slice text, start, i
+            start = i add 1
+            int line_n = str.len line
+            int last = line_n sub 1
+            if [line_n ge 2 and str.at line, 0 eq 91 and str.at line, last eq 93] [
+                section = str.slice line, 1, last
+            ]
+            else [
+                if [str.eq section, 'dependencies' and not str.eq line, '' and str.at line, 0 ne 35] [
+                    str dependency_name = package_line_key line
+                    str dependency_value = package_line_value line
+                    str local_path = package_dependency_path dependency_value
+                    str git_url = package_dependency_git dependency_value
+                    if [not str.eq local_path, '' and not str.eq git_url, ''] [
+                        io.print 'error: dependency [dependency_name] cannot define both path and git'
+                        = 1
+                    ]
+                    if [not str.eq local_path, ''] [
+                        str local_root = package_dependency_checkout root, dependency_name, dependency_value
+                        if [not str.eq local_root, ''] [
+                            if [package_prepare_node local_root ne 0] [ = 1 ]
+                        ]
+                    ]
+                    else [
+                        if [not str.eq git_url, ''] [
+                            str tag = package_dependency_tag dependency_value
+                            str target = package_dependency_checkout root, dependency_name, dependency_value
+                            if [str.eq tag, '' or str.eq target, ''] [
+                                io.print 'error: git dependency [dependency_name] requires a version tag such as v1.2.3'
+                                = 1
+                            ]
+                            int url_i = 0
+                            while [url_i lt str.len git_url] [
+                                if [str.at git_url, url_i eq 10 or str.at git_url, url_i eq 13 or str.at git_url, url_i eq 34] [
+                                    io.print 'error: git dependency URL contains an unsupported character'
+                                    = 1
+                                ]
+                                url_i = url_i add 1
+                            ]
+                            if [not package_git_url_supported git_url] [
+                                io.print 'error: unsupported Git URL; use https://, ssh://, git@host:path, or file://'
+                                = 1
+                            ]
+                            str marker = str.concat target, '.zinc-source'
+                            str marker_prefix = str.concat git_url, str.chr 10
+                            marker_prefix = str.concat marker_prefix, tag
+                            marker_prefix = str.concat marker_prefix, str.chr 10
+                            str locked_revision = package_locked_git_revision g_pkg_lock_root, dependency_name, git_url, tag
+                            if [not str.eq locked_revision, '' and not package_valid_git_revision locked_revision] [
+                                io.print 'error: lockfile has an invalid Git revision for [dependency_name]'
+                                = 1
+                            ]
+                            if [fs.exists target] [
+                                str installed_source = fs.read_text marker
+                                if [not str.starts installed_source, marker_prefix] [
+                                    io.print 'error: installed git dependency conflicts with requested source: [target]'
+                                    = 1
+                                ]
+                            ]
+                            else [
+                                str zinc_dir = path.join g_pkg_lock_root, '.zinc'
+                                if [not fs.exists zinc_dir and fs.mkdir zinc_dir eq 0] [
+                                    io.print 'error: cannot create package cache directory: [zinc_dir]'
+                                    = 1
+                                ]
+                                str packages_dir = path.join zinc_dir, 'packages'
+                                if [not fs.exists packages_dir and fs.mkdir packages_dir eq 0] [
+                                    io.print 'error: cannot create package cache directory: [packages_dir]'
+                                    = 1
+                                ]
+                                str git_args = '-c\nadvice.detachedHead=false\n-c\ncore.hooksPath=/dev/null\n-c\nprotocol.allow=never\n-c\nprotocol.https.allow=always\n-c\nprotocol.ssh.allow=always\n-c\nprotocol.file.allow=always\nclone\n--quiet\n--depth\n1\n--branch\n'
+                                git_args = str.concat git_args, tag
+                                git_args = str.concat git_args, '\n--\n'
+                                git_args = str.concat git_args, git_url
+                                git_args = str.concat git_args, '\n'
+                                git_args = str.concat git_args, target
+                                io.print 'fetching [dependency_name] at [tag]'
+                                if [package_git_exec git_args ne 0] [
+                                    io.print 'error: could not clone git dependency [dependency_name]'
+                                    = 1
+                                ]
+                            ]
+                            str actual_revision = package_git_revision target
+                            if [str.eq actual_revision, ''] [
+                                io.print 'error: git dependency did not check out a commit: [target]'
+                                = 1
+                            ]
+                            if [not str.eq locked_revision, '' and not str.eq locked_revision, actual_revision] [
+                                str fetch_args = '-c\ncore.hooksPath=/dev/null\n-c\nprotocol.allow=never\n-c\nprotocol.https.allow=always\n-c\nprotocol.ssh.allow=always\n-c\nprotocol.file.allow=always\n-C\n'
+                                fetch_args = str.concat fetch_args, target
+                                fetch_args = str.concat fetch_args, '\nfetch\n--quiet\n--depth=1\norigin\n'
+                                fetch_args = str.concat fetch_args, locked_revision
+                                if [package_git_exec fetch_args ne 0] [
+                                    io.print 'error: could not fetch locked Git revision for [dependency_name]'
+                                    = 1
+                                ]
+                                str checkout_args = '-c\ncore.hooksPath=/dev/null\n-C\n'
+                                checkout_args = str.concat checkout_args, target
+                                checkout_args = str.concat checkout_args, '\ncheckout\n--quiet\n--detach\n'
+                                checkout_args = str.concat checkout_args, locked_revision
+                                if [package_git_exec checkout_args ne 0] [
+                                    io.print 'error: could not check out locked Git revision for [dependency_name]'
+                                    = 1
+                                ]
+                                actual_revision = package_git_revision target
+                            ]
+                            if [not str.eq locked_revision, '' and not str.eq locked_revision, actual_revision] [
+                                io.print 'error: locked Git revision could not be selected for [dependency_name]'
+                                = 1
+                            ]
+                            str marker_value = str.concat marker_prefix, actual_revision
+                            marker_value = str.concat marker_value, str.chr 10
+                            str dep_manifest = path.join target, 'zinc.toml'
+                            if [not fs.exists dep_manifest] [
+                                io.print 'error: git dependency has no zinc.toml: [git_url]'
+                                = 1
+                            ]
+                            str actual_name = package_manifest_field target, 'name'
+                            if [not str.eq actual_name, dependency_name] [
+                                io.print 'error: git dependency name [actual_name] does not match [dependency_name]'
+                                = 1
+                            ]
+                            if [fs.write_text marker, marker_value eq 0] [
+                                io.print 'error: cannot record git dependency source: [marker]'
+                                = 1
+                            ]
+                            if [package_prepare_node target ne 0] [ = 1 ]
+                        ]
+                        else [
+                            io.print 'error: dependency [dependency_name] must define path or git and tag'
+                            = 1
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn package_check_node [str root, str expected_name, str expected_version, str parent_name, str source_path, str source_git, str source_tag] int [
+    root = package_path_normalize root
+    str root_key = package_path_key root
+    str active = package_map_get g_pkg_active, root_key
+    if [not str.eq active, ''] [
+        io.print 'error: local package dependency cycle at [root]'
+        = 1
+    ]
+    str seen = package_map_get g_pkg_seen, root_key
+    str manifest = path.join root, 'zinc.toml'
+    if [not fs.exists manifest] [
+        if [not str.eq source_git, ''] [
+            io.print 'error: git dependency [expected_name] is not installed; run zinc install'
+            = 1
+        ]
+        io.print 'error: zinc.toml not found in [root]'
+        = 1
+    ]
+    if [not str.eq source_git, ''] [
+        str marker = str.concat root, '.zinc-source'
+        str installed_source = fs.read_text marker
+        str expected_source = str.concat source_git, str.chr 10
+        expected_source = str.concat expected_source, source_tag
+        expected_source = str.concat expected_source, str.chr 10
+        str revision = package_git_revision root
+        expected_source = str.concat expected_source, revision
+        expected_source = str.concat expected_source, str.chr 10
+        if [not str.eq installed_source, expected_source] [
+            io.print 'error: git dependency source marker does not match [expected_name]'
+            = 1
+        ]
+    ]
+    str text = fs.read_text manifest
+    if [str.eq text, ''] [
+        io.print 'error: zinc.toml is empty or unreadable'
+        = 1
+    ]
+
+    str section = ''
+    str name = ''
+    str version = ''
+    str entry = ''
+    str kind = ''
+    int n = str.len text
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at text, i eq 10] [
+            str line = str.trim str.slice text, start, i
+            start = i add 1
+            if [not str.eq line, '' and str.at line, 0 ne 35] [
+                int line_n = str.len line
+                int last = line_n sub 1
+                if [line_n ge 2 and str.at line, 0 eq 91 and str.at line, last eq 93] [
+                    section = str.slice line, 1, last
+                ]
+                else [
+                    str key = package_line_key line
+                    str value = package_line_value line
+                    if [str.eq section, 'package'] [
+                        str plain = package_value value
+                        if [str.eq key, 'name'] [ name = plain ]
+                        if [str.eq key, 'version'] [ version = plain ]
+                        if [str.eq key, 'entry'] [ entry = plain ]
+                        if [str.eq key, 'kind'] [ kind = plain ]
+                    ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+
+    if [not package_valid_name name] [
+        io.print 'error: package.name must start with a lowercase letter and contain only lowercase letters, digits, or hyphens'
+        = 1
+    ]
+    if [not package_valid_version version] [
+        io.print 'error: package.version must use major.minor.patch'
+        = 1
+    ]
+    if [str.eq entry, ''] [
+        io.print 'error: package.entry is required'
+        = 1
+    ]
+    if [not str.eq kind, '' and not str.eq kind, 'binary' and not str.eq kind, 'library'] [
+        io.print 'error: package.kind must be binary or library'
+        = 1
+    ]
+    str entry_path = path.join root, entry
+    if [not fs.exists entry_path] [
+        io.print 'error: package entry not found: [entry_path]'
+        = 1
+    ]
+
+    if [not str.eq expected_name, '' and not str.eq expected_name, name] [
+        io.print 'error: dependency name [expected_name] does not match package.name [name] in [manifest]'
+        = 1
+    ]
+    if [not package_version_requirement_valid expected_version] [
+        io.print 'error: unsupported version requirement [expected_version] for dependency [name]'
+        = 1
+    ]
+    if [not package_version_satisfies version, expected_version] [
+        io.print 'error: dependency [name] requires [expected_version], but local package version is [version]'
+        = 1
+    ]
+    # Validate every incoming edge, even when this shared checkout was visited.
+    if [not str.eq seen, ''] [ = 0 ]
+    str existing_root = package_map_get g_pkg_names, name
+    if [not str.eq existing_root, '' and not str.eq existing_root, root] [
+        io.print 'error: package [name] is declared at multiple local paths: [existing_root] and [root]'
+        = 1
+    ]
+    g_pkg_names = package_map_put g_pkg_names, name, root
+    g_pkg_root_names = package_map_put g_pkg_root_names, root_key, name
+    g_pkg_active = package_map_put g_pkg_active, root_key, root
+    if [not str.eq expected_name, ''] [
+        str lock_entry = '\n[[package]]\nname = "'
+        lock_entry = str.concat lock_entry, name
+        lock_entry = str.concat lock_entry, '"\nversion = "'
+        lock_entry = str.concat lock_entry, version
+        lock_entry = str.concat lock_entry, '"\nfrom = "'
+        lock_entry = str.concat lock_entry, parent_name
+        if [str.eq source_git, ''] [
+            lock_entry = str.concat lock_entry, '"\npath = "'
+            lock_entry = str.concat lock_entry, source_path
+            lock_entry = str.concat lock_entry, '"\n'
+        ]
+        else [
+            lock_entry = str.concat lock_entry, '"\ngit = "'
+            lock_entry = str.concat lock_entry, source_git
+            lock_entry = str.concat lock_entry, '"\ntag = "'
+            lock_entry = str.concat lock_entry, source_tag
+            lock_entry = str.concat lock_entry, '"\nrevision = "'
+            str revision = package_git_revision root
+            if [str.eq revision, ''] [
+                io.print 'error: git dependency checkout has no detached commit revision: [root]'
+                = 1
+            ]
+            lock_entry = str.concat lock_entry, revision
+            lock_entry = str.concat lock_entry, '"\n'
+        ]
+        if [not str.eq expected_version, ''] [
+            lock_entry = str.concat lock_entry, 'requirement = "'
+            lock_entry = str.concat lock_entry, expected_version
+            lock_entry = str.concat lock_entry, '"\n'
+        ]
+        g_pkg_lock_entries = str.concat g_pkg_lock_entries, lock_entry
+    ]
+
+    section = ''
+    start = 0
+    i = 0
+    while [i le n] [
+        if [i eq n or str.at text, i eq 10] [
+            str line = str.trim str.slice text, start, i
+            start = i add 1
+            if [not str.eq line, '' and str.at line, 0 ne 35] [
+                int line_n = str.len line
+                int last = line_n sub 1
+                if [line_n ge 2 and str.at line, 0 eq 91 and str.at line, last eq 93] [
+                    section = str.slice line, 1, last
+                ]
+                else [
+                    if [str.eq section, 'dependencies'] [
+                        str dependency_name = package_line_key line
+                        str dependency_value = package_line_value line
+                        if [not package_valid_name dependency_name] [
+                            io.print 'error: invalid dependency name: [dependency_name]'
+                            = 1
+                        ]
+                        str dependency = package_dependency_path dependency_value
+                        str dependency_git = package_dependency_git dependency_value
+                        str dependency_tag = package_dependency_tag dependency_value
+                        if [not str.eq dependency, '' and not str.eq dependency_git, ''] [
+                            io.print 'error: dependency [dependency_name] cannot define both path and git'
+                            = 1
+                        ]
+                        if [str.eq dependency, '' and str.eq dependency_git, ''] [
+                            io.print 'error: dependency [dependency_name] must define path or git and tag'
+                            = 1
+                        ]
+                        str version_requirement = package_dependency_version dependency_value
+                        str dep_root = package_dependency_checkout root, dependency_name, dependency_value
+                        if [str.eq dep_root, ''] [
+                            io.print 'error: invalid git tag or zinc: path for dependency [dependency_name]'
+                            = 1
+                        ]
+                        int dep_status = package_check_node dep_root, dependency_name, version_requirement, name, dependency, dependency_git, dependency_tag
+                        if [dep_status ne 0] [ = 1 ]
+                    ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+
+    g_pkg_active = package_map_put g_pkg_active, root_key, ''
+    g_pkg_seen = package_map_put g_pkg_seen, root_key, '1'
+    = 0
+]
+
+fn package_check [str root] int [
+    g_pkg_active = ''
+    g_pkg_seen = ''
+    g_pkg_names = ''
+    g_pkg_root_names = ''
+    g_pkg_lock_entries = ''
+    if [not package_path_absolute root] [
+        str cwd = package_cwd []
+        root = path.join cwd, root
+    ]
+    root = package_path_normalize root
+    g_pkg_lock_root = root
+    int status = package_check_node root, '', '', '', '', '', ''
+    if [status ne 0] [ = 1 ]
+    str root_key = package_path_key root
+    str name = package_map_get g_pkg_root_names, root_key
+    str manifest = path.join root, 'zinc.toml'
+    str text = fs.read_text manifest
+    str version = ''
+    int n = str.len text
+    int start = 0
+    int i = 0
+    str section = ''
+    while [i le n] [
+        if [i eq n or str.at text, i eq 10] [
+            str line = str.trim str.slice text, start, i
+            start = i add 1
+            int line_n = str.len line
+            int last = line_n sub 1
+            if [line_n ge 2 and str.at line, 0 eq 91 and str.at line, last eq 93] [
+                section = str.slice line, 1, last
+            ]
+            else [
+                if [str.eq section, 'package'] [
+                    str key = package_line_key line
+                    if [str.eq key, 'version'] [ version = package_value package_line_value line ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    io.print 'package [name] [version]: dependency graph is valid'
+    = 0
+]
+
+fn package_lock_text [] str [
+    str lock = '# generated by Zinc; local dependency resolution\n'
+    = str.concat lock, g_pkg_lock_entries
+]
+
+# Git can check out the same lockfile with CRLF. Permit that conversion only
+# at an expected newline. Keep every other byte, including spaces, significant.
+fn package_lock_matches [str saved, str expected] int [
+    if [str.eq saved, expected] [ = 1 ]
+    bytes disk = bytes.from_str saved
+    bytes generated = bytes.from_str expected
+    int i = 0
+    int j = 0
+    while [i lt bytes.len disk and j lt bytes.len generated] [
+        int wanted = bytes.at generated, j
+        if [wanted eq 10 and bytes.at disk, i eq 13] [ i = i add 1 ]
+        if [i ge bytes.len disk or bytes.at disk, i ne wanted] [ break ]
+        i = i add 1
+        j = j add 1
+    ]
+    int matched = [i eq bytes.len disk and j eq bytes.len generated] as int
+    bytes.free disk
+    bytes.free generated
+    = matched
+]
+
+fn package_check_locked [str root] int [
+    str cwd = package_cwd []
+    if [not package_path_absolute root] [ root = path.join cwd, root ]
+    root = package_path_normalize root
+    str lock_path = path.join root, 'zinc.lock'
+    if [not fs.exists lock_path] [
+        io.print 'error: zinc.lock is required for --locked'
+        = 1
+    ]
+    str previous_lock = fs.read_text lock_path
+    if [str.eq previous_lock, ''] [
+        io.print 'error: zinc.lock is empty or unreadable'
+        = 1
+    ]
+    if [package_check root ne 0] [ = 1 ]
+    if [not package_lock_matches previous_lock, package_lock_text []] [
+        io.print 'error: zinc.lock does not match the manifest or installed dependency graph; run zinc install to update it'
+        = 1
+    ]
+    io.print 'locked dependency graph is up to date'
+    = 0
+]
+
+fn package_tree_node [str root, int depth, str label] int [
+    root = package_path_normalize root
+    str root_key = package_path_key root
+    str already_seen = package_map_get g_pkg_tree_seen, root_key
+    str prefix = ''
+    int level = 0
+    while [level lt depth] [
+        prefix = str.concat prefix, '  '
+        level = level add 1
+    ]
+    if [not str.eq already_seen, ''] [
+        str repeated = str.concat prefix, label
+        repeated = str.concat repeated, ' (already shown)'
+        io.print '[repeated]'
+        = 0
+    ]
+    g_pkg_tree_seen = package_map_put g_pkg_tree_seen, root_key, '1'
+    str line = str.concat prefix, label
+    io.print '[line]'
+
+    str manifest = path.join root, 'zinc.toml'
+    str text = fs.read_text manifest
+    int n = str.len text
+    int start = 0
+    int i = 0
+    str section = ''
+    while [i le n] [
+        if [i eq n or str.at text, i eq 10] [
+            str current = str.trim str.slice text, start, i
+            start = i add 1
+            int current_n = str.len current
+            int last = current_n sub 1
+            if [current_n ge 2 and str.at current, 0 eq 91 and str.at current, last eq 93] [
+                section = str.slice current, 1, last
+            ]
+            else [
+                if [str.eq section, 'dependencies' and not str.eq current, '' and str.at current, 0 ne 35] [
+                    str dependency_name = package_line_key current
+                    str dependency_value = package_line_value current
+                    str dependency_path = package_dependency_path dependency_value
+                    str dependency_git = package_dependency_git dependency_value
+                    str dependency_tag = package_dependency_tag dependency_value
+                    str dependency_root = package_dependency_checkout root, dependency_name, dependency_value
+                    str dependency_manifest = path.join dependency_root, 'zinc.toml'
+                    str dependency_version = package_manifest_field dependency_root, 'version'
+                    str dependency_label = str.concat dependency_name, ' '
+                    dependency_label = str.concat dependency_label, dependency_version
+                    str requirement = package_dependency_version dependency_value
+                    if [not str.eq requirement, ''] [
+                        dependency_label = str.concat dependency_label, ' ('
+                        dependency_label = str.concat dependency_label, requirement
+                        dependency_label = str.concat dependency_label, ')'
+                    ]
+                    if [not str.eq dependency_git, ''] [
+                        dependency_label = str.concat dependency_label, ' [git tag '
+                        dependency_label = str.concat dependency_label, dependency_tag
+                        dependency_label = str.concat dependency_label, ']'
+                    ]
+                    else [
+                        dependency_label = str.concat dependency_label, ' [path '
+                        dependency_label = str.concat dependency_label, dependency_path
+                        dependency_label = str.concat dependency_label, ']'
+                    ]
+                    if [fs.exists dependency_manifest] [
+                        int child_depth = depth add 1
+                        if [package_tree_node dependency_root, child_depth, dependency_label ne 0] [ = 1 ]
+                    ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn package_tree [int argc, ptr str argv] int [
+    if [argc gt 3] [ = usage [] ]
+    str root = package_cwd []
+    if [argc eq 3] [ root = argv[2] ]
+    int status = package_check root
+    if [status ne 0] [ = status ]
+    root = package_path_normalize root
+    str name = package_manifest_field root, 'name'
+    str version = package_manifest_field root, 'version'
+    str label = str.concat name, ' '
+    label = str.concat label, version
+    g_pkg_tree_seen = ''
+    = package_tree_node root, 0, label
+]
+
+fn package_clean [int argc, ptr str argv] int [
+    if [argc gt 3] [ = usage [] ]
+    str root = package_cwd []
+    if [argc eq 3] [ root = argv[2] ]
+    if [not package_path_absolute root] [ root = path.join package_cwd [], root ]
+    root = package_path_normalize root
+    str manifest = path.join root, 'zinc.toml'
+    if [not fs.exists manifest] [
+        io.print 'error: zinc.toml not found in [root]'
+        = 1
+    ]
+    str name = package_manifest_field root, 'name'
+    if [not package_valid_name name] [
+        io.print 'error: package.name is invalid in [manifest]'
+        = 1
+    ]
+    str build_dir = path.join root, 'build'
+    str output = path.join build_dir, name
+    if [windows_host []] [ output = str.concat output, '.exe' ]
+    str paths = output
+    paths = str.concat paths, str.chr 10
+    paths = str.concat paths, output
+    paths = str.concat paths, '.zn-deps'
+    paths = str.concat paths, str.chr 10
+    paths = str.concat paths, output
+    paths = str.concat paths, '.zn-cache'
+    paths = str.concat paths, str.chr 10
+    paths = str.concat paths, output
+    paths = str.concat paths, '.zn-tmp'
+    paths = str.concat paths, str.chr 10
+    paths = str.concat paths, output
+    paths = str.concat paths, '.zn-deps.tmp'
+    paths = str.concat paths, str.chr 10
+    paths = str.concat paths, output
+    paths = str.concat paths, '.zn-cache.tmp'
+    int n = str.len paths
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at paths, i eq 10] [
+            str target = str.slice paths, start, i
+            start = i add 1
+            if [fs.exists target and not fs.remove target] [
+                io.print 'error: cannot remove build artifact: [target]'
+                = 1
+            ]
+        ]
+        i = i add 1
+    ]
+    io.print 'cleaned Zinc build artifacts for [name]'
+    = 0
+]
+
+fn package_install [str root, int locked, int offline] int [
+    if [not package_path_absolute root] [
+        str cwd = package_cwd []
+        root = path.join cwd, root
+    ]
+    root = package_path_normalize root
+    if [offline and locked] [ = package_check_locked root ]
+    g_pkg_lock_root = root
+    str destination = path.join root, 'zinc.lock'
+    str previous_lock = ''
+    if [locked] [
+        if [not fs.exists destination] [
+            io.print 'error: zinc.lock is required for zinc install --locked'
+            = 1
+        ]
+        previous_lock = fs.read_text destination
+        if [str.eq previous_lock, ''] [
+            io.print 'error: zinc.lock is empty or unreadable'
+            = 1
+        ]
+    ]
+    if [not offline] [
+        g_pkg_prepare_seen = ''
+        if [package_prepare_node root ne 0] [ = 1 ]
+    ]
+    if [package_check root ne 0] [ = 1 ]
+    str lock = package_lock_text []
+    if [locked] [
+        if [not package_lock_matches previous_lock, lock] [
+            io.print 'error: zinc.lock does not match the manifest or resolved dependency graph; run zinc install to update it'
+            = 1
+        ]
+        io.print 'locked dependency graph is up to date'
+        = 0
+    ]
+    str temporary = path.join root, 'zinc.lock.tmp'
+    if [fs.write_text temporary, lock eq 0] [
+        io.print 'error: cannot write lockfile temporary: [temporary]'
+        = 1
+    ]
+    if [fs.rename temporary, destination eq 0] [
+        fs.remove temporary
+        io.print 'error: cannot replace lockfile: [destination]'
+        = 1
+    ]
+    io.print 'installed local dependency graph; wrote [destination]'
+    = 0
+]
+
+fn cache_mix_byte [int value] int [
+    int hash_a = g_cache_hash_a mul 65599
+    hash_a = hash_a add value add 1
+    g_cache_hash_a = hash_a mod 2147483647
+    int hash_b = g_cache_hash_b mul 131071
+    hash_b = hash_b add value add 1
+    g_cache_hash_b = hash_b mod 2147483629
+    = 0
+]
+
+fn cache_mix_text [str value] int [
+    # As bytes: str.at looks through the string again on every call.
+    bytes data = bytes.from_str value
+    if [data] [
+        int n = bytes.len data
+        int i = 0
+        while [i lt n] [
+            cache_mix_byte bytes.at data, i
+            i = i add 1
+        ]
+        bytes.free data
+    ]
+    cache_mix_byte 255
+    = 0
+]
+
+fn cache_mix_file [str file] int [
+    if [not fs.exists file] [ = 0 ]
+    cache_mix_text file
+    bytes data = fs.read_bytes file
+    if [not data] [ = 0 ]
+    int n = bytes.len data
+    int i = 0
+    while [i lt n] [
+        cache_mix_byte bytes.at data, i
+        i = i add 1
+    ]
+    bytes.free data
+    cache_mix_byte 254
+    = 1
+]
+
+fn runtime_cache_folder [] int [
+    if [not fs.exists 'build' and fs.mkdir 'build' eq 0] [ = 0 ]
+    if [not fs.exists 'build/runtime-cache' and fs.mkdir 'build/runtime-cache' eq 0] [ = 0 ]
+    = 1
+]
+
+# A path that only the build writing `output` uses, so that concurrent builds
+# do not write over each other's unfinished files.
+fn runtime_cache_partial [str name, str output] str [
+    g_cache_hash_a = 5381
+    g_cache_hash_b = 104729
+    cache_mix_text output
+    = str.concat name, str.concat '.partial-', int.str g_cache_hash_a
+]
+
+# Whether this clang can optimize the program and the runtime together. Asked
+# once per clang and remembered.
+fn clang_can_lto [str clang, str output] bool [
+    g_cache_hash_a = 5381
+    g_cache_hash_b = 104729
+    cache_mix_text clang
+    str name = str.concat 'build/runtime-cache/lto-', int.str g_cache_hash_a
+    if [fs.exists str.concat name, '.yes'] [ = true ]
+    if [fs.exists str.concat name, '.no'] [ = false ]
+    if [runtime_cache_folder [] eq 0] [ = false ]
+    str partial = runtime_cache_partial name, output
+    str source = str.concat partial, '.ll'
+    if [not fs.write_text source, 'define i32 @main() {\n  ret i32 0\n}\n'] [ = false ]
+    str probe = append_arg '-c', '"$0" -Wno-override-module -flto "$1" -o "$2" >/dev/null 2>&1'
+    probe = append_arg probe, clang
+    probe = append_arg probe, source
+    probe = append_arg probe, partial
+    bool works = process.exec 'sh', probe eq 0
+    fs.remove source
+    fs.remove partial
+    if [works] [ fs.write_text [str.concat name, '.yes'], '' ]
+    else [ fs.write_text [str.concat name, '.no'], '' ]
+    = works
+]
+
+# Whether this clang can merge a bitcode runtime into a program given as text.
+# Asked once per clang and remembered. A clang that ignores the request fails
+# at the link, which the probe sees too.
+fn clang_can_merge [str clang, str output] bool [
+    g_cache_hash_a = 5381
+    g_cache_hash_b = 104729
+    cache_mix_text clang
+    str name = str.concat 'build/runtime-cache/merge-', int.str g_cache_hash_a
+    if [fs.exists str.concat name, '.yes'] [ = true ]
+    if [fs.exists str.concat name, '.no'] [ = false ]
+    if [runtime_cache_folder [] eq 0] [ = false ]
+    str partial = runtime_cache_partial name, output
+    str library = str.concat partial, '.lib.ll'
+    str source = str.concat partial, '.ll'
+    str bitcode = str.concat partial, '.bc'
+    if [not fs.write_text library, 'define i32 @zinc_probe() {\n  ret i32 0\n}\n'] [ = false ]
+    if [not fs.write_text source, 'declare i32 @zinc_probe()\ndefine i32 @main() {\n  %r = call i32 @zinc_probe()\n  ret i32 %r\n}\n'] [ = false ]
+    str probe = append_arg '-c', '"$0" -w -c -emit-llvm "$1" -o "$2" >/dev/null 2>&1 && "$0" -w -O3 "$3" -Xclang -mlink-builtin-bitcode -Xclang "$2" -o "$4" >/dev/null 2>&1'
+    probe = append_arg probe, clang
+    probe = append_arg probe, library
+    probe = append_arg probe, bitcode
+    probe = append_arg probe, source
+    probe = append_arg probe, partial
+    bool works = process.exec 'sh', probe eq 0
+    fs.remove library
+    fs.remove source
+    fs.remove bitcode
+    fs.remove partial
+    if [works] [ fs.write_text [str.concat name, '.yes'], '' ]
+    else [ fs.write_text [str.concat name, '.no'], '' ]
+    = works
+]
+
+fn runtime_source [int index] str [
+    if [index eq 0] [ = 'runtime/zinc_runtime.ll' ]
+    if [index eq 1] [ = 'runtime/zinc_bytes.ll' ]
+    if [index eq 2] [ = 'runtime/zinc_fs.ll' ]
+    if [index eq 3] [ = 'runtime/zinc_fs_posix.ll' ]
+    if [index eq 4] [ = 'runtime/zinc_path.ll' ]
+    = 'runtime/zinc_process_posix.ll'
+]
+
+# How the runtime is rewritten to be offered, as a sed script. A function becomes
+# available_externally. Only those worth inlining are optimized along with the
+# program: the rest, which are too large to be inlined or rarely hot, are left as
+# calls, which saves the time spent on them. The state shared with the compiled
+# runtime becomes a reference to it.
+fn inline_offer_rules [] str [
+    str hot = 'str_len|str_at|str_slice|str_eq|str_starts|str_alloc|length|temp_begin|temp_end|temp_holds|temp_owns|free|int_str|bytes_data|bytes_len|bytes_at|bytes_set'
+    str rules = 's/^define /define available_externally /;/@zinc_('
+    rules = str.concat rules, hot
+    rules = str.concat rules, ')[(]/!s/^(define .*) [{]$/\\1 noinline optnone {/;'
+    = str.concat rules, 's/^(@zinc[.]temp[.][a-z_]+ = )hidden (thread_local[(]initialexec[)] global [a-z0-9]+) [a-z0-9]+/\\1external hidden \\2/'
+]
+
+# A string or bytes runtime file as bitcode that the optimizer may inline from
+# but never compiles on its own: calls it leaves go to the compiled runtime. Only
+# what a program uses costs build time. Returns '' when it cannot be made.
+fn cached_inline_module [str clang, int index, str output] str [
+    str offer = inline_offer_rules []
+    g_cache_hash_a = 5381
+    g_cache_hash_b = 104729
+    cache_mix_text clang
+    cache_mix_text offer
+    if [cache_mix_file runtime_source index eq 0] [ = '' ]
+    str name = str.concat 'build/runtime-cache/inline-', int.str g_cache_hash_a
+    name = str.concat name, '-'
+    name = str.concat name, int.str g_cache_hash_b
+    str module = str.concat name, '.bc'
+    if [fs.exists module] [ = module ]
+
+    if [runtime_cache_folder [] eq 0] [ = '' ]
+    str partial = runtime_cache_partial name, output
+    if [not fs.write_text partial, ''] [ = '' ]
+    # clang tells what a file is by its name.
+    str text = str.concat partial, '.ll'
+    str rewrite = append_arg '-c', 'sed -E "$0" "$1" >"$2"'
+    rewrite = append_arg rewrite, offer
+    rewrite = append_arg rewrite, runtime_source index
+    rewrite = append_arg rewrite, text
+    bool made = process.exec 'sh', rewrite eq 0
+    str args = append_arg '-Wno-override-module', '-c'
+    args = append_arg args, '-emit-llvm'
+    args = append_arg args, '-Xclang'
+    args = append_arg args, '-disable-llvm-passes'
+    args = append_arg args, text
+    args = append_arg args, '-o'
+    args = append_arg args, partial
+    if [made] [ made = process.exec clang, args eq 0 ]
+    # Never keep an empty file: it would fail every later build.
+    if [made] [ made = process.exec 'test', append_arg '-s', partial eq 0 ]
+    if [made] [ made = fs.rename partial, module ne 0 ]
+    fs.remove text
+    if [not made] [
+        fs.remove partial
+        = ''
+    ]
+    = module
+]
+
+# Adds to clang's arguments that it may inline from module.
+fn append_inline_module [str args, str module] str [
+    str out = append_arg args, '-Xclang'
+    out = append_arg out, '-mlink-builtin-bitcode'
+    out = append_arg out, '-Xclang'
+    = append_arg out, module
+]
+
+# The words of one line that `clang -###` prints, one per line, with the probe's
+# input and output replaced by marks. '' if either is missing.
+fn link_template_words [str line, str input, str output] str [
+    int n = str.len line
+    int i = 0
+    str words = ''
+    int marks = 0
+    while [i lt n] [
+        if [str.at line, i eq 34] [
+            i = i add 1
+            int start = i
+            str word = ''
+            while [i lt n and str.at line, i ne 34] [
+                if [str.at line, i eq 92] [
+                    word = str.concat word, str.slice line, start, i
+                    i = i add 1
+                    start = i
+                ]
+                i = i add 1
+            ]
+            word = str.concat word, str.slice line, start, i
+            if [str.eq word, input] [
+                word = '@inputs@'
+                marks = marks add 1
+            ]
+            if [str.eq word, output] [
+                word = '@output@'
+                marks = marks add 1
+            ]
+            if [not str.eq words, ''] [ words = str.concat words, str.chr 10 ]
+            words = str.concat words, word
+        ]
+        i = i add 1
+    ]
+    if [marks ne 2] [ = '' ]
+    = words
+]
+
+# Where the linker command for this clang is kept.
+fn link_template_path [str clang] str [
+    g_cache_hash_a = 5381
+    g_cache_hash_b = 104729
+    cache_mix_text clang
+    cache_mix_text process.env 'LIBRARY_PATH'
+    cache_mix_text process.env 'COMPILER_PATH'
+    = str.concat 'build/runtime-cache/link-', int.str g_cache_hash_a
+]
+
+# The command clang runs to link a program, found by asking it once. Running it
+# directly saves starting clang again, which looks for the system's libraries
+# every time. gold is asked for first, as it links small programs faster.
+fn cached_link_template [str clang, str clang_args, str output] str [
+    str path = link_template_path clang
+    if [fs.exists path] [ = fs.read_text path ]
+    if [runtime_cache_folder [] eq 0] [ = '' ]
+    str partial = runtime_cache_partial path, output
+    str input = str.concat partial, '.o'
+    str target = str.concat partial, '.out'
+    str log = str.concat partial, '.log'
+    if [not fs.write_text input, ''] [ = '' ]
+    str words = ''
+    int attempt = 0
+    while [attempt lt 2 and str.eq words, ''] [
+        str probe = append_arg '-c', 'log=$1; shift; "$0" "$@" >/dev/null 2>"$log"'
+        probe = append_arg probe, clang
+        probe = append_arg probe, log
+        probe = append_arg probe, clang_args
+        if [attempt eq 0] [ probe = append_arg probe, '-fuse-ld=gold' ]
+        probe = append_arg probe, '-###'
+        probe = append_arg probe, input
+        probe = append_arg probe, '-lm'
+        probe = append_arg probe, '-o'
+        probe = append_arg probe, target
+        if [process.exec 'sh', probe eq 0 and fs.exists log] [
+            str text = fs.read_text log
+            int n = str.len text
+            int start = 0
+            str last = ''
+            int i = 0
+            while [i le n] [
+                if [i eq n or str.at text, i eq 10] [
+                    if [i sub start gt 2 and str.at text, start eq 32 and str.at text, [start add 1] eq 34] [
+                        last = str.slice text, start, i
+                    ]
+                    start = i add 1
+                ]
+                i = i add 1
+            ]
+            words = link_template_words last, input, target
+        ]
+        attempt = attempt add 1
+    ]
+    fs.remove input
+    fs.remove log
+    if [not str.eq words, '' and fs.write_text partial, words] [
+        if [fs.rename partial, path eq 0] [ fs.remove partial ]
+    ]
+    = words
+]
+
+# Links with the saved command. inputs holds one object or -l option per line.
+# Says nothing when it fails: the caller links through clang, which explains.
+fn link_directly [str clang, str clang_args, str inputs, str output, bool quiet] bool [
+    str words = cached_link_template clang, clang_args, output
+    if [str.eq words, ''] [ = false ]
+    # A shell holds back the messages of a link that fails, which clang then
+    # repeats. With no libraries asked for there is little to fail, so the
+    # linker is started without one.
+    str args = ''
+    if [quiet] [ args = append_arg '-c', 'out=$("$0" "$@" 2>&1) || exit 1; [ -z "$out" ] || echo "$out" >&2' ]
+    str linker = ''
+    int n = str.len words
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at words, i eq 10] [
+            str word = str.slice words, start, i
+            if [str.eq word, '@inputs@'] [ word = inputs ]
+            if [str.eq word, '@output@'] [ word = output ]
+            if [not quiet and str.eq linker, ''] [ linker = str.concat word, '' ]
+            else [
+                if [str.eq args, ''] [ args = str.concat word, '' ]
+                else [ args = append_arg args, word ]
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    if [quiet] [ = process.exec 'sh', args eq 0 ]
+    = process.exec linker, args eq 0
+]
+
+# Whether every line is an -l option, which the linker takes as it is.
+fn only_libraries [str links] bool [
+    int n = str.len links
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [n gt 0 and [i eq n or str.at links, i eq 10]] [
+            if [not str.starts [str.slice links, start, i], '-l'] [ = false ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    = true
+]
+
+# The first five lines of /proc/cpuinfo that describe the processor.
+fn cpu_lines [str text] str [
+    bytes raw = bytes.from_str text
+    if [not raw] [ = '' ]
+    int n = bytes.len raw
+    int start = 0
+    int i = 0
+    int found = 0
+    str out = ''
+    while [i lt n and found lt 5] [
+        if [bytes.at raw, i eq 10] [
+            str line = str.slice text, start, [i add 1]
+            if [str.starts line, 'model name' or str.starts line, 'flags' or str.starts line, 'Features' or str.starts line, 'CPU implementer' or str.starts line, 'CPU part'] [
+                out = str.concat out, line
+                found = found add 1
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    bytes.free raw
+    = out
+]
+
+# What tells one CPU from another, or '' where that cannot be read. Used to keep
+# code built for one machine from being reused on a different one.
+fn host_cpu_identity [str output] str [
+    if [runtime_cache_folder [] eq 0] [ = '' ]
+    str partial = runtime_cache_partial 'build/runtime-cache/cpu', output
+    # Files under /proc report no size, so they are copied before reading.
+    str identity = ''
+    if [process.exec 'cp', append_arg '/proc/cpuinfo', partial eq 0] [
+        if [fs.exists partial] [ identity = cpu_lines fs.read_text partial ]
+    ]
+    fs.remove partial
+    = identity
+]
+
+# The runtime changes only when Zinc does, so each file is compiled once per
+# clang and optimization level, not again with every program. Returns '' when
+# that is not possible, and the caller then compiles the source as before.
+fn cached_runtime_object [str clang, str opt, bool lto, str cpu, str file, str output] str [
+    g_cache_hash_a = 5381
+    g_cache_hash_b = 104729
+    cache_mix_text clang
+    cache_mix_text opt
+    cache_mix_text 'align 64'
+    if [lto] [ cache_mix_text 'lto' ]
+    if [not str.eq cpu, ''] [ cache_mix_text cpu ]
+    if [cache_mix_file file eq 0] [ = '' ]
+    str name = str.concat 'build/runtime-cache/rt-', int.str g_cache_hash_a
+    name = str.concat name, '-'
+    name = str.concat name, int.str g_cache_hash_b
+    str object = str.concat name, '.o'
+    if [fs.exists object] [ = object ]
+
+    if [runtime_cache_folder [] eq 0] [ = '' ]
+    str partial = runtime_cache_partial name, output
+    if [not fs.write_text partial, ''] [ = '' ]
+    str args = append_arg '-Wno-override-module', opt
+    if [lto] [ args = append_arg args, '-flto' ]
+    if [not str.eq cpu, ''] [ args = append_arg args, '-march=native' ]
+    # Functions start a cache line, so the runtime's speed does not move with
+    # the size of the program linked in front of it.
+    args = append_arg args, '-mllvm'
+    args = append_arg args, '-align-all-functions=6'
+    args = append_arg args, '-c'
+    args = append_arg args, file
+    args = append_arg args, '-o'
+    args = append_arg args, partial
+    if [process.exec clang, args ne 0 or fs.rename partial, object eq 0] [
+        fs.remove partial
+        = ''
+    ]
+    = object
+]
+
+fn append_runtime [str args, str clang, str opt, bool lto, int native, str cpu, str file, str output] str [
+    # An LTO object holds no machine code: the link tunes it for the CPU asked
+    # for. Without LTO a native object is only reused on the CPU it was built on.
+    if [not native or lto or not str.eq cpu, ''] [
+        str cached = cached_runtime_object clang, opt, lto, cpu, file, output
+        if [not str.eq cached, ''] [ file = cached ]
+    ]
+    = append_arg args, file
+]
+
+fn package_cache_fingerprint [str root, str depfile, str repo_root, str opt, int native, str backend, int scg_batch] int [
+    g_cache_hash_a = 5381
+    g_cache_hash_b = 104729
+    cache_mix_text root
+    cache_mix_text package_manifest_field root, 'name'
+    cache_mix_text package_manifest_field root, 'entry'
+    cache_mix_text process.env 'ZINC_BACKEND'
+    cache_mix_text process.env 'ZINC_AUTO_TEMP'
+    cache_mix_text process.env 'ZINC_SBC'
+    cache_mix_text str.concat 'borrow=', g_borrow
+    cache_mix_text str.concat 'debug=', int.str g_debug_build
+    cache_mix_text str.concat 'profile=', int.str g_profile_build
+    cache_mix_text str.concat 'backend=', backend
+    cache_mix_text int.str scg_batch
+    str clang = process.env 'CLANG'
+    if [not clang] [ clang = 'clang' ]
+    cache_mix_text clang
+    cache_mix_text opt
+    if [native] [ cache_mix_text '-march=native' ]
+    else [ cache_mix_text 'generic-cpu' ]
+
+    if [cache_mix_file path.join root, 'zinc.toml' eq 0] [ = 0 ]
+    str compiler_file = 'build/zincc'
+    if [str.eq [process.env 'ZINC_NATIVE_HOST'], '1'] [ compiler_file = 'build/zincc-native' ]
+    if [str.eq [process.env 'ZINC_NATIVE_HOST'], 'dynamic'] [ compiler_file = 'build/zincc-dynamic' ]
+    if [windows_host []] [ compiler_file = compiler_program [] ]
+    if [cache_mix_file path.join repo_root, compiler_file eq 0] [ = 0 ]
+    if [str.eq backend, 'native-dynamic'] [
+        cache_mix_text repo_root
+        if [cache_mix_file path.join repo_root, 'build/libzinc-native.so' eq 0] [ = 0 ]
+    ]
+    if [str.eq backend, 'native-ld'] [
+        cache_mix_text process.env 'ZINC_LD'
+        cache_mix_text process.env 'ZINC_CRT_DIR'
+        if [cache_mix_file path.join repo_root, 'build/zinc-native.o' eq 0] [ = 0 ]
+        str network = path.join repo_root, 'build/zinc-net.o'
+        if [fs.exists network and cache_mix_file network eq 0] [ = 0 ]
+    ]
+    if [str.eq backend, 'native-cc' or str.eq backend, 'auto' or str.eq backend, 'scg'] [
+        cache_mix_text process.env 'ZINC_CC'
+        if [cache_mix_file path.join repo_root, 'build/zinc-core.o' eq 0] [ = 0 ]
+        if [cache_mix_file path.join repo_root, 'runtime/zinc_net.c' eq 0] [ = 0 ]
+        if [cache_mix_file path.join repo_root, 'runtime/zinc_udp.c' eq 0] [ = 0 ]
+    ]
+    if [not str.eq backend, 'native' and not str.eq backend, 'native-windows' and not str.eq backend, 'native-dynamic' and not str.eq backend, 'native-ld' and not str.eq backend, 'native-cc'] [
+        if [cache_mix_file path.join repo_root, 'runtime/zinc_runtime.ll' eq 0] [ = 0 ]
+        if [cache_mix_file path.join repo_root, 'runtime/zinc_bytes.ll' eq 0] [ = 0 ]
+        if [cache_mix_file path.join repo_root, 'runtime/zinc_fs.ll' eq 0] [ = 0 ]
+        if [windows_host []] [
+            if [cache_mix_file path.join repo_root, 'runtime/zinc_fs_windows.c' eq 0] [ = 0 ]
+            if [cache_mix_file path.join repo_root, 'runtime/zinc_gl_windows.c' eq 0] [ = 0 ]
+            if [cache_mix_file path.join repo_root, 'runtime/zinc_windows.manifest' eq 0] [ = 0 ]
+            if [cache_mix_file path.join repo_root, 'tools/link-windows.ps1' eq 0] [ = 0 ]
+        ] else [
+            if [cache_mix_file path.join repo_root, 'runtime/zinc_fs_posix.ll' eq 0] [ = 0 ]
+        ]
+        if [cache_mix_file path.join repo_root, 'runtime/zinc_path.ll' eq 0] [ = 0 ]
+        if [windows_host []] [
+            if [cache_mix_file path.join repo_root, 'runtime/zinc_process_windows.c' eq 0] [ = 0 ]
+        ] else [
+            if [cache_mix_file path.join repo_root, 'runtime/zinc_process_posix.ll' eq 0] [ = 0 ]
+        ]
+        if [cache_mix_file path.join repo_root, 'runtime/zinc_net.c' eq 0] [ = 0 ]
+        if [cache_mix_file path.join repo_root, 'runtime/zinc_udp.c' eq 0] [ = 0 ]
+        if [cache_mix_file path.join repo_root, 'runtime/zinc_thread.c' eq 0] [ = 0 ]
+        if [str.eq backend, 'scg' and cache_mix_file path.join repo_root, 'tools/scg_build.py' eq 0] [ = 0 ]
+    ]
+
+    str deps = io.read_text depfile
+    if [not deps] [ = 0 ]
+    int n = str.len deps
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at deps, i eq 10] [
+            str file = str.slice deps, start, i
+            if [not str.eq file, ''] [
+                if [cache_mix_file file eq 0] [ = 0 ]
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    g_cache_result = int.str g_cache_hash_a
+    g_cache_result = str.concat g_cache_result, ':'
+    g_cache_result = str.concat g_cache_result, int.str g_cache_hash_b
+    = 1
+]
+
+fn package_build [str root, str output, int locked, int offline, str opt, int native, str backend, int scg_batch, str extra_links] int [
+    str cwd = package_cwd []
+    if [not package_path_absolute root] [
+        root = path.join cwd, root
+    ]
+    if [not str.eq output, '' and not package_path_absolute output] [ output = path.join cwd, output ]
+    root = package_path_normalize root
+    if [native and not str.eq backend, ''] [
+        io.print 'error: --backend [backend] cannot be combined with --native'
+        = 2
+    ]
+    if [locked] [
+        if [package_install root, 1, offline ne 0] [ = 1 ]
+    ]
+    else [
+        if [package_check root ne 0] [ = 1 ]
+    ]
+    str kind = package_manifest_field root, 'kind'
+    if [str.eq kind, 'library'] [
+        io.print 'error: cannot build a library package directly; import it from a binary package'
+        = 1
+    ]
+    str entry = package_manifest_field root, 'entry'
+    str name = package_manifest_field root, 'name'
+    if [str.eq entry, '' or str.eq name, ''] [
+        io.print 'error: package name and entry are required to build'
+        = 1
+    ]
+    str entry_path = path.join root, entry
+    if [not fs.exists entry_path] [
+        io.print 'error: package entry not found: [entry_path]'
+        = 1
+    ]
+    if [str.eq output, ''] [
+        str build_dir = path.join root, 'build'
+        if [not fs.exists build_dir and fs.mkdir build_dir eq 0] [
+            io.print 'error: cannot create package build directory: [build_dir]'
+            = 1
+        ]
+        output = path.join build_dir, name
+        if [windows_host [] or str.eq backend, 'native-windows'] [ output = str.concat output, '.exe' ]
+    ]
+    if [output_folder_missing output] [ = 1 ]
+    str repo_root = process.env 'ZINC_ROOT'
+    if [not repo_root] [
+        io.print 'error: zinc build requires the Zinc launcher to set ZINC_ROOT'
+        = 1
+    ]
+    str zinc = path.join repo_root, 'bin/zinc'
+    if [windows_host []] [
+        str driver_file = 'build/zinc-driver.exe'
+        if [str.eq [process.env 'ZINC_NATIVE_HOST'], '1'] [ driver_file = 'build/zinc-driver-native.exe' ]
+        zinc = path.join repo_root, driver_file
+    ]
+    str depfile = str.concat output, '.zn-deps'
+    str cachefile = str.concat output, '.zn-cache'
+    str temporary = str.concat output, '.zn-tmp'
+    str dep_temporary = str.concat depfile, '.tmp'
+    str cache_temporary = str.concat cachefile, '.tmp'
+    if [str.eq extra_links, '' and fs.exists output and fs.exists depfile and fs.exists cachefile] [
+        if [package_cache_fingerprint root, depfile, repo_root, opt, native, backend, scg_batch] [
+            str old_cache = io.read_text cachefile
+            old_cache = str.trim old_cache
+            if [str.eq old_cache, g_cache_result] [
+                io.print 'build cache hit for [name] -> [output]'
+                = 0
+            ]
+        ]
+    ]
+
+    str args = append_arg entry_path, '-o'
+    args = append_arg args, temporary
+    args = append_arg args, '--depfile'
+    args = append_arg args, dep_temporary
+    args = append_arg args, opt
+    if [native] [ args = append_arg args, '--native' ]
+    if [not str.eq g_borrow, ''] [
+        args = append_arg args, '--borrow'
+        args = append_arg args, g_borrow
+    ]
+    if [g_debug_build] [ args = append_arg args, '-g' ]
+    if [g_profile_build] [ args = append_arg args, '--profile' ]
+    int link_start = 0
+    int link_i = 0
+    while [link_i le str.len extra_links] [
+        if [link_i eq str.len extra_links or str.at extra_links, link_i eq 10] [
+            if [link_i gt link_start] [
+                args = append_arg args, '--link-arg'
+                args = append_arg args, str.slice extra_links, link_start, link_i
+            ]
+            link_start = link_i add 1
+        ]
+        link_i = link_i add 1
+    ]
+    if [not str.eq backend, ''] [
+        if [windows_host [] and not str.eq backend, 'native-windows'] [
+            io.print 'error: --backend [backend] is not supported on Windows'
+            = 2
+        ]
+        args = append_arg args, '--backend'
+        args = append_arg args, backend
+        if [scg_batch] [
+            args = append_arg args, '--scg-batch-size'
+            args = append_arg args, int.str scg_batch
+        ]
+    ]
+    int status = process.exec zinc, args
+    if [status ne 0] [
+        fs.remove temporary
+        fs.remove dep_temporary
+        = status
+    ]
+    # Linker options can refer to files outside the dependency graph. Do not
+    # publish reusable cache metadata for these builds.
+    if [not str.eq extra_links, ''] [
+        if [fs.exists cachefile and not fs.remove cachefile] [
+            io.print 'error: could not invalidate previous package build cache metadata'
+            fs.remove temporary
+            fs.remove dep_temporary
+            = 1
+        ]
+        if [not fs.rename dep_temporary, depfile] [
+            io.print 'error: could not update package dependency metadata'
+            fs.remove temporary
+            fs.remove dep_temporary
+            = 1
+        ]
+        if [not fs.rename temporary, output] [
+            io.print 'error: could not replace package executable: [output]'
+            fs.remove temporary
+            = 1
+        ]
+        io.print 'built package [name] -> [output]'
+        = 0
+    ]
+    if [package_cache_fingerprint root, dep_temporary, repo_root, opt, native, backend, scg_batch eq 0] [
+        io.print 'error: could not fingerprint package inputs'
+        fs.remove temporary
+        fs.remove dep_temporary
+        = 1
+    ]
+    if [fs.write_text cache_temporary, g_cache_result eq 0] [
+        io.print 'error: could not write package build cache metadata'
+        fs.remove temporary
+        fs.remove dep_temporary
+        = 1
+    ]
+    int old_cache_exists = 0
+    if [windows_host []] [ old_cache_exists = fs.exists cachefile ]
+    else [
+        str cache_exists_args = append_arg '-e', cachefile
+        old_cache_exists = process.exec 'test', cache_exists_args eq 0
+        if [not old_cache_exists] [
+            cache_exists_args = append_arg '-L', cachefile
+            old_cache_exists = process.exec 'test', cache_exists_args eq 0
+        ]
+    ]
+    if [old_cache_exists and not fs.remove cachefile] [
+        io.print 'error: could not invalidate previous package build cache metadata'
+        fs.remove temporary
+        fs.remove dep_temporary
+        fs.remove cache_temporary
+        = 1
+    ]
+    if [fs.rename dep_temporary, depfile eq 0] [
+        io.print 'error: could not update package dependency metadata'
+        fs.remove temporary
+        fs.remove dep_temporary
+        fs.remove cache_temporary
+        = 1
+    ]
+    if [fs.rename temporary, output eq 0] [
+        io.print 'error: could not replace package executable: [output]'
+        fs.remove temporary
+        fs.remove cache_temporary
+        = 1
+    ]
+    if [fs.rename cache_temporary, cachefile eq 0] [
+        io.print 'error: could not update package cache metadata'
+        fs.remove cache_temporary
+        = 1
+    ]
+    io.print 'built package [name] -> [output]'
+    = 0
+]
+
+fn package_run_timeout [str text] int [
+    int n = str.len text
+    if [n eq 0 or n gt 3] [ = 0 ]
+    int seconds = 0
+    int i = 0
+    while [i lt n] [
+        int c = str.at text, i
+        if [c lt 48 or c gt 57] [ = 0 ]
+        seconds = seconds mul 10
+        seconds = seconds add c
+        seconds = seconds sub 48
+        if [seconds gt 360] [ = 0 ]
+        i = i add 1
+    ]
+    if [seconds lt 1] [ = 0 ]
+    = seconds
+]
+
+fn package_run [str root, int timeout_seconds, int locked, int offline, str opt, int native, str backend, int scg_batch, str extra_links] int [
+    if [windows_host []] [
+        io.print 'error: zinc run requires an isolation mechanism; Windows sandbox support is not yet available'
+        = 1
+    ]
+    str cwd = package_cwd []
+    if [not package_path_absolute root] [ root = path.join cwd, root ]
+    root = package_path_normalize root
+    str name = package_manifest_field root, 'name'
+    if [str.eq name, ''] [
+        io.print 'error: package.name is required to run'
+        = 1
+    ]
+    int build_status = package_build root, '', locked, offline, opt, native, backend, scg_batch, extra_links
+    if [build_status ne 0] [ = build_status ]
+    str executable = path.join root, 'build'
+    executable = path.join executable, name
+    str sandbox = '/usr/bin/bwrap'
+    if [not fs.exists sandbox] [ sandbox = '/bin/bwrap' ]
+    if [not fs.exists sandbox] [
+        io.print 'error: zinc run requires bubblewrap (bwrap); refusing to run without a sandbox'
+        = 1
+    ]
+    str limiter = '/usr/bin/prlimit'
+    if [not fs.exists limiter] [ limiter = '/bin/prlimit' ]
+    if [not fs.exists limiter] [
+        io.print 'error: zinc run requires prlimit to enforce resource limits'
+        = 1
+    ]
+    str timeout = '/usr/bin/timeout'
+    if [not fs.exists timeout] [ timeout = '/bin/timeout' ]
+    if [not fs.exists timeout] [
+        io.print 'error: zinc run requires timeout to enforce a wall-clock limit'
+        = 1
+    ]
+    str args = '--cpu=300\n--as=1073741824\n--fsize=67108864\n--nproc=2048\n--nofile=256\n--'
+    args = str.concat args, '\n'
+    args = str.concat args, sandbox
+    args = str.concat args, '\n--unshare-user\n--unshare-all\n--disable-userns\n--die-with-parent\n--new-session\n--clearenv'
+    args = str.concat args, '\n--setenv\nPATH\n/usr/bin:/bin'
+    args = str.concat args, '\n--setenv\nHOME\n/tmp'
+    args = str.concat args, '\n--setenv\nTMPDIR\n/tmp'
+    args = str.concat args, '\n--ro-bind\n/usr\n/usr'
+    args = str.concat args, '\n--ro-bind\n/bin\n/bin'
+    args = str.concat args, '\n--ro-bind\n/lib\n/lib'
+    args = str.concat args, '\n--ro-bind\n/lib64\n/lib64'
+    args = str.concat args, '\n--proc\n/proc\n--dev\n/dev\n--size\n67108864\n--tmpfs\n/tmp'
+    args = str.concat args, '\n--ro-bind\n'
+    args = str.concat args, root
+    args = str.concat args, '\n/workspace\n--chdir\n/workspace\n--'
+    str sandbox_executable = str.concat '/workspace/build/', name
+    args = str.concat args, '\n'
+    args = str.concat args, sandbox_executable
+    str limit_text = int.str timeout_seconds
+    limit_text = str.concat limit_text, 's'
+    str limited = '--signal=TERM\n--kill-after=5s\n'
+    limited = str.concat limited, limit_text
+    limited = str.concat limited, str.chr 10
+    limited = str.concat limited, limiter
+    limited = str.concat limited, '\n'
+    limited = str.concat limited, args
+    = process.exec timeout, limited
+]
+
+fn package_init [int argc, ptr str argv] int [
+    int library = 0
+    int max_argc = 4
+    int project_arg = 2
+    int name_arg = 3
+    if [argc gt 2 and str.eq argv[2], '--lib'] [
+        library = 1
+        max_argc = 5
+        project_arg = 3
+        name_arg = 4
+    ]
+    if [argc gt max_argc] [ = usage [] ]
+    str cwd = package_cwd []
+    str root = cwd
+    int project_threshold = project_arg add 1
+    if [argc ge project_threshold] [
+        root = argv[project_arg]
+        if [not package_path_absolute root] [ root = path.join cwd, root ]
+    ]
+    root = package_path_normalize root
+
+    str name = path.basename root
+    int name_threshold = name_arg add 1
+    if [argc eq name_threshold] [ name = argv[name_arg] ]
+    if [not package_valid_name name] [
+        io.print 'error: project name must start with a lowercase letter and contain only lowercase letters, digits, or hyphens; pass a valid name explicitly'
+        = 1
+    ]
+
+    if [not fs.exists root] [
+        if [fs.mkdir root eq 0] [
+            io.print 'error: cannot create project directory: [root]'
+            = 1
+        ]
+    ]
+    str manifest = path.join root, 'zinc.toml'
+    str source_dir = path.join root, 'src'
+    str entry_name = 'main.zn'
+    str entry_rel = 'src/main.zn'
+    if [library] [
+        entry_name = 'lib.zn'
+        entry_rel = 'src/lib.zn'
+    ]
+    str entry = path.join source_dir, entry_name
+    if [fs.exists manifest or fs.exists entry] [
+        io.print 'error: zinc.toml or the selected package entry already exists; refusing to overwrite'
+        = 1
+    ]
+    if [not fs.exists source_dir and fs.mkdir source_dir eq 0] [
+        io.print 'error: cannot create source directory: [source_dir]'
+        = 1
+    ]
+
+    str manifest_text = '[package]\nname = "'
+    manifest_text = str.concat manifest_text, name
+    manifest_text = str.concat manifest_text, '"\nversion = "0.1.0"\nentry = "'
+    manifest_text = str.concat manifest_text, entry_rel
+    manifest_text = str.concat manifest_text, '"\n'
+    if [library] [ manifest_text = str.concat manifest_text, 'kind = "library"\n' ]
+    if [fs.write_text manifest, manifest_text eq 0] [
+        io.print 'error: cannot write manifest: [manifest]'
+        = 1
+    ]
+    str source = 'fn main [] int [\n    = 0\n]\n'
+    if [library] [ source = 'pub fn answer [] int [\n    = 42\n]\n' ]
+    if [fs.write_text entry, source eq 0] [
+        io.print 'error: cannot write entry source: [entry]'
+        = 1
+    ]
+    str gitignore = path.join root, '.gitignore'
+    if [not fs.exists gitignore] [
+        if [fs.write_text gitignore, '/build/\n/.zinc/\n' eq 0] [
+            io.print 'error: cannot write project ignore file: [gitignore]'
+            = 1
+        ]
+    ]
+    if [library] [ io.print 'created Zinc library [name] at [root]' ]
+    else [ io.print 'created Zinc project [name] at [root]' ]
+    = 0
+]
+
+fn append_arg [str args, str value] str [
+    if [str.eq args, ''] [ = value ]
+    str out = str.concat args, str.chr 10
+    = str.concat out, value
+]
+
+fn default_output [str input] str [
+    str base = path.basename input
+    str ext = path.ext base
+    if [str.eq ext, '.zn'] [
+        = str.slice base, 0, [str.len base sub 3]
+    ]
+    = base
+]
+
+# Nothing makes the folders above an output file. Says which one is missing,
+# as the compiler only sees the temporary file it is asked to write.
+fn output_folder_missing [str output] bool [
+    str folder = path.dirname output
+    if [str.eq folder, '' or fs.exists folder] [ = false ]
+    io.print 'error: output folder does not exist: [folder]'
+    = true
+]
+
+fn package_command [int argc, ptr str argv] int [
+    str command = argv[1]
+    str root = package_cwd []
+    str output = ''
+    int root_set = 0
+    int output_set = 0
+    int timeout_set = 0
+    int timeout_seconds = 360
+    int locked = 0
+    int offline = 0
+    str opt = '-O2'
+    int opt_set = 0
+    int native = 0
+    str backend = ''
+    int scg_batch = 0
+    str extra_links = ''
+    int can_build = str.eq command, 'build' or str.eq command, 'run'
+    int i = 2
+    while [i lt argc] [
+        str arg = argv[i]
+        if [str.eq arg, '--locked'] [
+            if [locked] [ = usage [] ]
+            locked = 1
+            i = i add 1
+            continue
+        ]
+        if [str.eq arg, '--offline'] [
+            if [offline] [ = usage [] ]
+            offline = 1
+            i = i add 1
+            continue
+        ]
+        if [can_build and [str.eq arg, '-O0' or str.eq arg, '-O1' or str.eq arg, '-O2' or str.eq arg, '-O3' or str.eq arg, '--release' or str.eq arg, '--quick']] [
+            if [opt_set] [ = usage [] ]
+            opt = arg
+            if [str.eq arg, '--release'] [ opt = '-O3' ]
+            opt_set = 1
+            i = i add 1
+            continue
+        ]
+        if [can_build and str.eq arg, '--profile'] [
+            g_profile_build = 1
+            i = i add 1
+            continue
+        ]
+        if [can_build and str.eq arg, '-g'] [
+            g_debug_build = 1
+            i = i add 1
+            continue
+        ]
+        if [can_build and str.eq arg, '--borrow'] [
+            if [not str.eq g_borrow, '' or i add 1 ge argc] [ = usage [] ]
+            g_borrow = argv[i add 1]
+            if [not borrow_mode_valid g_borrow] [ = usage [] ]
+            i = i add 2
+            continue
+        ]
+        if [can_build and str.eq arg, '--native'] [
+            if [native] [ = usage [] ]
+            native = 1
+            i = i add 1
+            continue
+        ]
+        if [can_build and str.eq arg, '--link-arg'] [
+            if [i add 1 ge argc] [ = usage [] ]
+            str link_value = argv[i add 1]
+            if [str.eq link_value, '' or package_text_contains link_value, str.chr 10 or package_text_contains link_value, str.chr 13] [ = usage [] ]
+            extra_links = append_arg extra_links, link_value
+            i = i add 2
+            continue
+        ]
+        if [can_build and str.eq arg, '--backend'] [
+            if [not str.eq backend, '' or i add 1 ge argc] [ = usage [] ]
+            backend = argv[i add 1]
+            if [not str.eq backend, 'auto' and not str.eq backend, 'scg' and not str.eq backend, 'native' and not str.eq backend, 'native-windows' and not str.eq backend, 'native-dynamic' and not str.eq backend, 'native-ld' and not str.eq backend, 'native-cc'] [ = usage [] ]
+            i = i add 2
+            continue
+        ]
+        if [can_build and str.eq arg, '--scg-batch-size'] [
+            if [scg_batch or i add 1 ge argc] [ = usage [] ]
+            scg_batch = package_run_timeout argv[i add 1]
+            if [scg_batch lt 2 or scg_batch gt 64] [ = usage [] ]
+            i = i add 2
+            continue
+        ]
+        if [str.eq command, 'build' and str.eq arg, '-o'] [
+            if [output_set or i add 1 ge argc] [ = usage [] ]
+            output = argv[i add 1]
+            if [str.eq output, '' or str.starts output, '-'] [ = usage [] ]
+            output_set = 1
+            i = i add 2
+            continue
+        ]
+        if [str.eq command, 'run' and str.eq arg, '--timeout'] [
+            if [timeout_set or i add 1 ge argc] [ = usage [] ]
+            timeout_seconds = package_run_timeout argv[i add 1]
+            if [timeout_seconds eq 0] [
+                io.print 'error: --timeout must be an integer from 1 to 360 seconds'
+                = 2
+            ]
+            timeout_set = 1
+            i = i add 2
+            continue
+        ]
+        if [root_set or str.eq arg, '' or str.starts arg, '-'] [ = usage [] ]
+        root = arg
+        root_set = 1
+        i = i add 1
+    ]
+    if [scg_batch and not str.eq backend, 'scg'] [ = usage [] ]
+    if [not str.eq backend, '' and not str.eq backend, 'auto' and not str.eq backend, 'native-ld' and not str.eq backend, 'native-cc' and not str.eq extra_links, ''] [
+        io.print 'error: --link-arg is not supported with --backend [backend]'
+        = 2
+    ]
+    if [str.eq command, 'check'] [
+        if [locked] [ = package_check_locked root ]
+        = package_check path.normalize root
+    ]
+    if [str.eq command, 'install'] [ = package_install root, locked, offline ]
+    if [str.eq command, 'run' and str.eq backend, 'native-windows'] [
+        io.print 'error: use zinc build --backend native-windows and launch the .exe on Windows'
+        = 2
+    ]
+    if [str.eq command, 'build'] [ = package_build root, output, locked, offline, opt, native, backend, scg_batch, extra_links ]
+    = package_run root, timeout_seconds, locked, offline, opt, native, backend, scg_batch, extra_links
+]
+
+# The runtime objects as one library, so that the linker takes only the parts a
+# program uses: less to link and a smaller program. The objects' names tell
+# their contents, and so name the library too. Returns the objects themselves
+# if the library cannot be made.
+fn cached_runtime_library [str objects, str output] str [
+    g_cache_hash_a = 5381
+    g_cache_hash_b = 104729
+    cache_mix_text objects
+    str name = str.concat 'build/runtime-cache/lib-', int.str g_cache_hash_a
+    name = str.concat name, '-'
+    name = str.concat name, int.str g_cache_hash_b
+    str library = str.concat name, '.a'
+    if [fs.exists library] [ = library ]
+    str partial = runtime_cache_partial name, output
+    str args = append_arg 'rcs', partial
+    args = append_arg args, objects
+    if [process.exec 'ar', args eq 0 and fs.rename partial, library ne 0] [ = library ]
+    fs.remove partial
+    = objects
+]
+
+# Splitting a large module. clang's time grows with the module, and one module
+# uses one core. So the functions of a large one are dealt into several modules,
+# callers together with what they call, and each module is given the small
+# functions it calls from another to inline. clang compiles them at the same time.
+
+int g_split_status = 0
+int g_split_count = 0
+
+fn split_is [bytes ir, int at, str word] bool [
+    int n = str.len word
+    if [at add n gt bytes.len ir] [ = false ]
+    int i = 0
+    while [i lt n] [
+        if [bytes.at ir, [at add i] ne str.at word, i] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+fn split_has [bytes ir, int start, int stop, str word] bool [
+    int at = start
+    while [at lt stop] [
+        if [split_is ir, at, word] [ = true ]
+        at = at add 1
+    ]
+    = false
+]
+
+fn split_line_end [bytes ir, int at] int [
+    int n = bytes.len ir
+    int i = at
+    while [i lt n and bytes.at ir, i ne 10] [ i = i add 1 ]
+    = i
+]
+
+fn split_name_char [int c] bool [
+    if [c ge 97 and c le 122] [ = true ]
+    if [c ge 65 and c le 90] [ = true ]
+    if [c ge 48 and c le 57] [ = true ]
+    = c eq 95 or c eq 46 or c eq 36
+]
+
+fn split_name_end [bytes ir, int at] int [
+    int n = bytes.len ir
+    int i = at
+    while [i lt n and split_name_char [bytes.at ir, i]] [ i = i add 1 ]
+    = i
+]
+
+# The slot of the function named by length bytes at at, or the empty slot where
+# it belongs. A slot holds the function's number plus one.
+fn split_slot [bytes ir, ptr int table, int size, ptr int names, ptr int lengths, int at, int length] int [
+    int hash = 0
+    int i = 0
+    while [i lt length] [
+        hash = [[hash mul 31] add bytes.at ir, [at add i]] mod 1000003
+        i = i add 1
+    ]
+    int slot = hash mod size
+    while [table[slot] ne 0] [
+        int f = table[slot] sub 1
+        if [lengths[f] eq length] [
+            int name = names[f]
+            int k = 0
+            while [k lt length and bytes.at ir, [name add k] eq bytes.at ir, [at add k]] [ k = k add 1 ]
+            if [k eq length] [ = slot ]
+        ]
+        slot = [slot add 1] mod size
+    ]
+    = slot
+]
+
+fn split_copy [bytes out, int at, bytes from, int start, int stop] int [
+    int i = start
+    int to = at
+    while [i lt stop] [
+        bytes.set out, to, [bytes.at from, i]
+        i = i add 1
+        to = to add 1
+    ]
+    = to
+]
+
+fn split_put [bytes out, int at, str text] int [
+    int n = str.len text
+    int i = 0
+    while [i lt n] [
+        bytes.set out, [at add i], [str.at text, i]
+        i = i add 1
+    ]
+    = at add n
+]
+
+# Where the type that starts at at ends: a bracketed type, or a word.
+fn split_type_end [bytes ir, int at, int stop] int [
+    int depth = 0
+    int i = at
+    while [i lt stop] [
+        int c = bytes.at ir, i
+        if [c eq 91 or c eq 123] [ depth = depth add 1 ]
+        if [c eq 93 or c eq 125] [ depth = depth sub 1 ]
+        if [c eq 32 and depth eq 0] [ = i ]
+        i = i add 1
+    ]
+    = i
+]
+
+# Writes `declare` for the function whose `define` line is from start to stop:
+# the line without its linkage, its parameters' names and the opening brace.
+fn split_declare [bytes out, int at, bytes ir, int start, int paren, int stop] int [
+    int to = split_put out, at, 'declare '
+    to = split_copy out, to, ir, [start add 7], [paren add 1]
+    int close = stop sub 3
+    int first = paren add 1
+    int depth = 0
+    int i = first
+    while [i le close] [
+        int c = bytes.at ir, i
+        if [c eq 91 or c eq 123 or c eq 40] [ depth = depth add 1 ]
+        if [i lt close and [c eq 93 or c eq 125 or c eq 41]] [ depth = depth sub 1 ]
+        if [i eq close or [c eq 44 and depth eq 0]] [
+            int end = i
+            int space = i sub 1
+            while [space gt first and bytes.at ir, space ne 32] [ space = space sub 1 ]
+            if [space gt first and bytes.at ir, [space add 1] eq 37] [ end = space ]
+            to = split_copy out, to, ir, first, end
+            if [i lt close] [ to = split_put out, to, ',' ]
+            first = i add 1
+        ]
+        i = i add 1
+    ]
+    = split_put out, to, [str.concat ')', [str.chr 10]]
+]
+
+# A function this many levels of calls away from a module is copied into it to
+# inline only while it has at most this many lines.
+fn split_limit [int depth] int [
+    if [depth eq 1] [ = 60 ]
+    if [depth eq 2] [ = 30 ]
+    if [depth eq 3] [ = 15 ]
+    = 0
+]
+
+# Writes the module in file as up to parts modules, prefix0.ll and on. With hide,
+# nothing else is linked that could call into it, and a function that no other
+# module refers to is made internal: clang then drops it once it has inlined
+# every call, where it would otherwise still compile it. Without inlining no
+# function is copied, as clang would not use the copy. Returns how many
+# modules were written, or 0 when the module is left as it is.
+fn split_module [str file, str prefix, int parts, bool hide, bool inlining] int [
+    bytes ir = fs.read_bytes file
+    if [not ir] [ = 0 ]
+    int n = bytes.len ir
+    int functions = 0
+    int references = 1
+    int i = 0
+    while [i lt n] [
+        if [bytes.at ir, i eq 64] [ references = references add 1 ]
+        if [bytes.at ir, i eq 100 and [i eq 0 or bytes.at ir, [i sub 1] eq 10]] [
+            if [split_is ir, i, 'define '] [ functions = functions add 1 ]
+        ]
+        i = i add 1
+    ]
+    if [functions lt 2] [
+        bytes.free ir
+        = 0
+    ]
+
+    ptr int starts = sys.alloc functions
+    ptr int ends = sys.alloc functions
+    ptr int parens = sys.alloc functions
+    ptr int stops = sys.alloc functions
+    ptr int lines = sys.alloc functions
+    ptr int names = sys.alloc functions
+    ptr int lengths = sys.alloc functions
+    int size = functions mul 4 add 7
+    ptr int table = sys.alloc size
+    i = 0
+    while [i lt size] [
+        table[i] = 0
+        i = i add 1
+    ]
+    # What every module gets, and the global variables, which only the first
+    # module defines.
+    bytes head = bytes.alloc [n add 1]
+    int head_length = 0
+    bytes globals = bytes.alloc [n add 1]
+    int globals_length = 0
+    bytes externs = bytes.alloc [n mul 2 add 1]
+    int externs_length = 0
+
+    bool sound = true
+    int count = 0
+    int at = 0
+    while [sound and at lt n] [
+        int stop = split_line_end ir, at
+        int next = stop add 1
+        if [next gt n] [ next = n ]
+        if [split_is ir, at, 'define '] [
+            int line = stop
+            int height = 1
+            int end = next
+            bool closed = false
+            while [not closed and end lt n] [
+                int last = split_line_end ir, end
+                if [bytes.at ir, end eq 125 and last eq end add 1] [ closed = true ]
+                end = last add 1
+                height = height add 1
+            ]
+            if [end gt n] [ end = n ]
+            if [not closed] [ sound = false ]
+            else [
+                if [split_is ir, at, 'define internal ' or split_is ir, at, 'define private '] [
+                    head_length = split_copy head, head_length, ir, at, end
+                ]
+                else [
+                    int mark = at
+                    while [mark lt line and bytes.at ir, mark ne 64] [ mark = mark add 1 ]
+                    int name_end = split_name_end ir, [mark add 1]
+                    if [name_end eq mark add 1 or bytes.at ir, name_end ne 40] [ sound = false ]
+                    if [split_is ir, at, 'define linkonce' or split_is ir, at, 'define weak' or split_is ir, at, 'define available'] [ sound = false ]
+                    if [bytes.at ir, [line sub 1] ne 123 or bytes.at ir, [line sub 3] ne 41] [ sound = false ]
+                    if [sound] [
+                        int length = name_end sub mark sub 1
+                        int slot = split_slot ir, table, size, names, lengths, [mark add 1], length
+                        if [table[slot] ne 0] [ sound = false ]
+                        starts[count] = at
+                        ends[count] = end
+                        parens[count] = name_end
+                        stops[count] = line
+                        lines[count] = height
+                        names[count] = mark add 1
+                        lengths[count] = length
+                        table[slot] = count add 1
+                        count = count add 1
+                    ]
+                ]
+            ]
+            next = end
+        ]
+        else if [bytes.at ir, at eq 64] [
+            if [split_has ir, at, stop, ' = global '] [
+                globals_length = split_copy globals, globals_length, ir, at, next
+                int equals = at
+                while [not split_is ir, equals, ' = global '] [ equals = equals add 1 ]
+                int type_start = equals add 10
+                externs_length = split_copy externs, externs_length, ir, at, equals
+                externs_length = split_put externs, externs_length, ' = external global '
+                externs_length = split_copy externs, externs_length, ir, type_start, [split_type_end ir, type_start, stop]
+                externs_length = split_put externs, externs_length, [str.chr 10]
+            ]
+            else [
+                if [split_has ir, at, stop, ' = private ' or split_has ir, at, stop, ' = internal '] [
+                    head_length = split_copy head, head_length, ir, at, next
+                ]
+                else [ sound = false ]
+            ]
+        ]
+        else [
+            if [split_is ir, at, 'module ' or split_is ir, at, '$'] [ sound = false ]
+            head_length = split_copy head, head_length, ir, at, next
+        ]
+        at = next
+    ]
+    if [parts gt count] [ parts = count ]
+    if [not sound or parts lt 1 or [parts eq 1 and not hide]] [ parts = 0 ]
+
+    if [parts] [
+        # Who calls whom.
+        ptr int calls = sys.alloc references
+        ptr int first = sys.alloc count
+        ptr int after = sys.alloc count
+        ptr int called = sys.alloc count
+        i = 0
+        while [i lt count] [
+            called[i] = 0
+            i = i add 1
+        ]
+        int edges = 0
+        int total = 0
+        i = 0
+        while [i lt count] [
+            total = total add ends[i] sub starts[i]
+            first[i] = edges
+            int k = stops[i]
+            int end = ends[i]
+            while [k lt end] [
+                if [bytes.at ir, k eq 64] [
+                    int name_end = split_name_end ir, [k add 1]
+                    int slot = split_slot ir, table, size, names, lengths, [k add 1], [name_end sub k sub 1]
+                    if [table[slot] ne 0] [
+                        int callee = table[slot] sub 1
+                        calls[edges] = callee
+                        edges = edges add 1
+                        if [callee ne i] [ called[callee] = 1 ]
+                    ]
+                    k = name_end
+                ]
+                else [ k = k add 1 ]
+            ]
+            after[i] = edges
+            i = i add 1
+        ]
+
+        # Callees before callers, from the functions nothing calls, so that a
+        # stretch of this order holds what it calls.
+        ptr int order = sys.alloc count
+        ptr int stack = sys.alloc count
+        ptr int cursor = sys.alloc count
+        ptr int seen = sys.alloc count
+        i = 0
+        while [i lt count] [
+            seen[i] = 0
+            i = i add 1
+        ]
+        int ordered = 0
+        i = 0
+        while [i lt count mul 2] [
+            int root = i mod count
+            if [seen[root] eq 0 and [i ge count or called[root] eq 0]] [
+                seen[root] = 1
+                cursor[root] = first[root]
+                stack[0] = root
+                int depth = 1
+                while [depth gt 0] [
+                    int top = stack[depth sub 1]
+                    if [cursor[top] lt after[top]] [
+                        int callee = calls[cursor[top]]
+                        cursor[top] = cursor[top] add 1
+                        if [seen[callee] eq 0] [
+                            seen[callee] = 1
+                            cursor[callee] = first[callee]
+                            stack[depth] = callee
+                            depth = depth add 1
+                        ]
+                    ]
+                    else [
+                        order[ordered] = top
+                        ordered = ordered add 1
+                        depth = depth sub 1
+                    ]
+                ]
+            ]
+            i = i add 1
+        ]
+
+        # Stretches of about equal size.
+        ptr int part = sys.alloc count
+        int share = total div parts add 1
+        int before = 0
+        i = 0
+        while [i lt count] [
+            int f = order[i]
+            part[f] = before div share
+            before = before add ends[f] sub starts[f]
+            i = i add 1
+        ]
+
+        bytes declares = bytes.alloc [n add count mul 16]
+        ptr int declare_start = sys.alloc count
+        ptr int declare_end = sys.alloc count
+        int declares_length = 0
+        i = 0
+        while [i lt count] [
+            declare_start[i] = declares_length
+            declares_length = split_declare declares, declares_length, ir, starts[i], parens[i], stops[i]
+            declare_end[i] = declares_length
+            i = i add 1
+        ]
+
+        # What each module copies to inline, and which functions another module
+        # refers to. All modules are planned before any is written.
+        ptr int reached = sys.alloc count
+        bytes copies = bytes.alloc [count mul parts]
+        ptr int shared = sys.alloc count
+        ptr int queue = sys.alloc references
+        ptr int depths = sys.alloc references
+        i = 0
+        while [i lt count] [
+            reached[i] = 0
+            shared[i] = 0
+            if [not hide] [ shared[i] = 1 ]
+            if [lengths[i] eq 4 and split_is ir, names[i], 'main'] [ shared[i] = 1 ]
+            int m = 0
+            while [m lt parts] [
+                bytes.set copies, [m mul count add i], 0
+                m = m add 1
+            ]
+            i = i add 1
+        ]
+        int module = 0
+        while [module lt parts] [
+            int own = module add 1
+            int queued = 0
+            i = 0
+            while [i lt count] [
+                if [part[i] eq module] [
+                    reached[i] = own
+                    int e = first[i]
+                    while [e lt after[i]] [
+                        queue[queued] = calls[e]
+                        depths[queued] = 1
+                        queued = queued add 1
+                        e = e add 1
+                    ]
+                ]
+                i = i add 1
+            ]
+            int k = 0
+            while [k lt queued] [
+                int f = queue[k]
+                int depth = depths[k]
+                k = k add 1
+                if [part[f] ne module] [ shared[f] = 1 ]
+                if [reached[f] ne own] [
+                    reached[f] = own
+                    if [inlining and lines[f] le split_limit depth] [
+                        bytes.set copies, [module mul count add f], 1
+                        int e = first[f]
+                        while [e lt after[f] and queued lt references] [
+                            queue[queued] = calls[e]
+                            depths[queued] = depth add 1
+                            queued = queued add 1
+                            e = e add 1
+                        ]
+                    ]
+                ]
+            ]
+
+            module = module add 1
+        ]
+
+        module = 0
+        while [module lt parts] [
+            int row = module mul count
+            int length = head_length add externs_length add globals_length
+            i = 0
+            while [i lt count] [
+                if [part[i] eq module] [ length = length add ends[i] sub starts[i] add 9 ]
+                else if [bytes.at copies, [row add i]] [ length = length add ends[i] sub starts[i] add 24 ]
+                else [ length = length add declare_end[i] sub declare_start[i] ]
+                i = i add 1
+            ]
+            bytes out = bytes.alloc [length add 1]
+            int to = split_copy out, 0, head, 0, head_length
+            if [module eq 0] [ to = split_copy out, to, globals, 0, globals_length ]
+            else [ to = split_copy out, to, externs, 0, externs_length ]
+            i = 0
+            while [i lt count] [
+                if [part[i] ne module and shared[i] and not bytes.at copies, [row add i]] [
+                    to = split_copy out, to, declares, declare_start[i], declare_end[i]
+                ]
+                i = i add 1
+            ]
+            i = 0
+            while [i lt count] [
+                if [part[i] eq module] [
+                    if [shared[i]] [ to = split_copy out, to, ir, starts[i], ends[i] ]
+                    else [
+                        to = split_put out, to, 'define internal '
+                        to = split_copy out, to, ir, [starts[i] add 7], ends[i]
+                    ]
+                ]
+                else if [bytes.at copies, [row add i]] [
+                    to = split_put out, to, 'define available_externally '
+                    to = split_copy out, to, ir, [starts[i] add 7], ends[i]
+                ]
+                i = i add 1
+            ]
+            bytes written = bytes.slice out, 0, to
+            str name = str.concat prefix, int.str module
+            if [not fs.write_bytes [str.concat name, '.ll'], written] [ parts = 0 ]
+            bytes.free written
+            bytes.free out
+            if [parts eq 0] [ module = count ]
+            module = module add 1
+        ]
+
+        bytes.free declares
+        sys.free calls
+        sys.free first
+        sys.free after
+        sys.free called
+        sys.free order
+        sys.free stack
+        sys.free cursor
+        sys.free seen
+        sys.free part
+        sys.free declare_start
+        sys.free declare_end
+        sys.free reached
+        bytes.free copies
+        sys.free shared
+        sys.free queue
+        sys.free depths
+    ]
+
+    sys.free starts
+    sys.free ends
+    sys.free parens
+    sys.free stops
+    sys.free lines
+    sys.free names
+    sys.free lengths
+    sys.free table
+    bytes.free head
+    bytes.free globals
+    bytes.free externs
+    bytes.free ir
+    = parts
+]
+
+# Whether this clang can be told to skip one x86 pass, whose time grows much
+# faster than the functions it looks at: a fifth of a large build's, for nothing
+# measurable in the program. Asked once per clang and remembered.
+fn clang_can_skip_domains [str clang, str output] bool [
+    g_cache_hash_a = 5381
+    g_cache_hash_b = 104729
+    cache_mix_text clang
+    cache_mix_text process.env 'PATH'
+    str name = str.concat 'build/runtime-cache/domains-', int.str g_cache_hash_a
+    if [fs.exists [str.concat name, '.yes']] [ = true ]
+    if [fs.exists [str.concat name, '.no']] [ = false ]
+    if [runtime_cache_folder [] eq 0] [ = false ]
+    str partial = runtime_cache_partial name, output
+    str source = str.concat partial, '.c'
+    if [not fs.write_text source, 'int zinc_probe;\n'] [ = false ]
+    str probe = append_arg '-c', '"$0" -w -mllvm -disable-x86-domain-reassignment -c "$1" -o "$2" >/dev/null 2>&1'
+    probe = append_arg probe, clang
+    probe = append_arg probe, source
+    probe = append_arg probe, partial
+    bool works = process.exec 'sh', probe eq 0
+    fs.remove source
+    fs.remove partial
+    if [works] [ fs.write_text [str.concat name, '.yes'], '' ]
+    else [ fs.write_text [str.concat name, '.no'], '' ]
+    = works
+]
+
+# The number of processors in use, or 1 where that cannot be asked.
+fn split_cores [str output] int [
+    str file = str.concat output, '.zn-tmp.cores'
+    str args = append_arg '-c', 'getconf _NPROCESSORS_ONLN >"$0" 2>/dev/null'
+    args = append_arg args, file
+    process.exec 'sh', args
+    bytes text = fs.read_bytes file
+    fs.remove file
+    if [not text] [ = 1 ]
+    int cores = 0
+    int i = 0
+    while [i lt bytes.len text and bytes.at text, i ge 48 and bytes.at text, i le 57] [
+        cores = cores mul 10 add bytes.at text, i sub 48
+        i = i add 1
+    ]
+    bytes.free text
+    if [cores lt 1] [ = 1 ]
+    = cores
+]
+
+# How many modules to make of the one in file: one for each 120 kB, no more than
+# there are processors, which ZINC_PARTS overrides. 0 leaves a small module alone.
+fn split_wanted [str file, int cores] int [
+    str asked = process.env 'ZINC_PARTS'
+    if [asked] [ = package_run_timeout asked ]
+    bytes ir = fs.read_bytes file
+    if [not ir] [ = 0 ]
+    int parts = bytes.len ir div 120000
+    bytes.free ir
+    if [parts gt cores] [ = cores ]
+    = parts
+]
+
+# Starts compiling source to object: clang with the arguments flags, or, when
+# piped, the shell script that flags holds, given the two files. Returns the
+# process.
+fn spawn_compile [str program, str flags, str source, str object, bool piped] int [
+    str args = flags
+    if [piped] [
+        args = append_arg args, source
+        args = append_arg args, object
+        = process.spawn 'sh', args
+    ]
+    # A warning about the machine would be repeated for every part.
+    args = append_arg args, '-w'
+    args = append_arg args, '-c'
+    args = append_arg args, source
+    args = append_arg args, '-o'
+    args = append_arg args, object
+    = process.spawn program, args
+]
+
+# Compiles the module in file as several at once and returns the objects, a
+# newline apart, or '' for a module to be compiled whole. A compiler that fails
+# leaves its status in g_split_status.
+fn compile_split [str program, str flags, str file, str output, bool hide, bool inlining, bool piped] str [
+    g_split_status = 0
+    g_split_count = 0
+    int cores = split_cores output
+    int parts = split_wanted file, cores
+    if [parts lt 1] [ = '' ]
+    str prefix = str.concat output, '.zn-tmp.'
+    parts = split_module file, prefix, parts, hide, inlining
+    if [parts lt 1] [ = '' ]
+    if [inlining and clang_can_skip_domains program, output] [
+        flags = append_arg flags, '-mllvm'
+        flags = append_arg flags, '-disable-x86-domain-reassignment'
+    ]
+    ptr int pids = sys.alloc parts
+    str objects = ''
+    int started = 0
+    int done = 0
+    while [done lt parts] [
+        if [started lt parts and started sub done lt cores] [
+            str base = str.concat prefix, int.str started
+            str source = str.concat base, '.ll'
+            str object = str.concat base, '.o'
+            pids[started] = spawn_compile program, flags, source, object, piped
+            objects = append_arg objects, object
+            started = started add 1
+        ]
+        else [
+            int status = -1
+            if [pids[done] ge 0] [ status = process.wait pids[done] ]
+            if [status ne 0 and g_split_status eq 0] [ g_split_status = status ]
+            fs.remove [str.concat prefix, [str.concat [int.str done], '.ll']]
+            done = done add 1
+        ]
+    ]
+    sys.free pids
+    g_split_count = parts
+    = objects
+]
+
+fn remove_split [str output] int [
+    int i = 0
+    while [i lt g_split_count] [
+        str name = str.concat output, '.zn-tmp.'
+        fs.remove [str.concat name, [str.concat [int.str i], '.o']]
+        i = i add 1
+    ]
+    g_split_count = 0
+    = 0
+]
+
+# Links a release build: its object, the runtime's and the libraries it asks
+# for. Returns the exit status.
+fn link_release [str clang, str clang_args, str object, str runtime, str links, str output] int [
+    str inputs = append_arg object, runtime
+    if [not str.eq links, ''] [ inputs = append_arg inputs, links ]
+    bool direct = only_libraries links
+    if [direct] [
+        if [link_directly clang, clang_args, inputs, output, not str.eq links, ''] [ = 0 ]
+    ]
+    str args = append_arg clang_args, object
+    args = append_arg args, runtime
+    args = append_arg args, '-lm'
+    if [not str.eq links, ''] [ args = append_arg args, links ]
+    args = append_arg args, '-o'
+    args = append_arg args, output
+    int status = process.exec clang, args
+    # The saved command no longer works here: ask again next time.
+    if [direct and status eq 0] [ fs.remove link_template_path clang ]
+    = status
+]
+
+# The paths of the opt and llc that go with clang, a newline apart, or '' where
+# they cannot both be run. Asked once per clang and remembered.
+fn quick_tools [str clang, str output] str [
+    g_cache_hash_a = 5381
+    g_cache_hash_b = 104729
+    cache_mix_text clang
+    cache_mix_text process.env 'PATH'
+    str name = str.concat 'build/runtime-cache/quick-', int.str g_cache_hash_a
+    if [fs.exists name] [
+        str kept = fs.read_text name
+        if [not kept] [ = '' ]
+        = kept
+    ]
+    if [runtime_cache_folder [] eq 0] [ = '' ]
+    str partial = runtime_cache_partial name, output
+    if [not fs.write_text partial, ''] [ = '' ]
+    str script = 'o=$("$0" -print-prog-name=opt) && l=$("$0" -print-prog-name=llc)'
+    script = str.concat script, ' && t="define i32 @f() {\\n ret i32 0\\n}\\n"'
+    script = str.concat script, ' && printf "$t" | "$o" "-passes=function(sroa,instcombine<max-iterations=1;no-verify-fixpoint>,simplifycfg)" -o /dev/null'
+    script = str.concat script, ' && printf "$t" | "$l" -O0 -fast-isel=false -enable-misched=false -regalloc=greedy -optimize-regalloc -filetype=obj -o /dev/null'
+    script = str.concat script, ' && printf "%s\\n%s" "$o" "$l" >"$1"'
+    str probe = append_arg '-c', [str.concat '{ ', [str.concat script, '; } 2>/dev/null']]
+    probe = append_arg probe, clang
+    probe = append_arg probe, partial
+    process.exec 'sh', probe
+    if [fs.rename partial, name eq 0] [
+        fs.remove partial
+        = ''
+    ]
+    str found = fs.read_text name
+    if [not found] [ = '' ]
+    = found
+]
+
+# A quick build, for the edit and run loop: clang's IR goes through four cheap
+# passes and llc's code generator without its optimizations, but with the
+# instruction selector and register allocator of an optimizing build, which
+# matter most to the speed of the program. Parts compile on all processors.
+# Where opt and llc are missing, clang -O0 builds it, and the program runs
+# slower. The runtime is the optimized one.
+fn build_quick [str clang, str temp, str output, int native, str extra_links] int [
+    str cpu_id = ''
+    if [native] [ cpu_id = host_cpu_identity output ]
+    str runtime = ''
+    int part = 0
+    while [part lt 6] [
+        str compiled = cached_runtime_object clang, '-O3', false, cpu_id, [runtime_source part], output
+        if [str.eq compiled, ''] [ compiled = runtime_source part ]
+        runtime = append_arg runtime, compiled
+        part = part add 1
+    ]
+    str clang_args = append_arg '-Wno-override-module', '-O3'
+    if [native] [ clang_args = append_arg clang_args, '-march=native' ]
+
+    str program = clang
+    str flags = '-O0'
+    if [native] [ flags = append_arg flags, '-march=native' ]
+    bool piped = false
+    str tools = quick_tools clang, output
+    if [not str.eq tools, ''] [
+        str script = '"$0" "-passes=function(sroa,instcombine<max-iterations=1;no-verify-fixpoint>,simplifycfg)" "$2" -o "$3.bc" && '
+        script = str.concat script, '"$1" -O0 -fast-isel=false -enable-misched=false -disable-verify -regalloc=greedy -optimize-regalloc -relocation-model=pic -filetype=obj '
+        if [native] [ script = str.concat script, '-mcpu=native ' ]
+        script = str.concat script, '"$3.bc" -o "$3"; s=$?; rm -f "$3.bc"; exit $s'
+        flags = append_arg '-c', script
+        # The two tool paths, which the script takes as its first arguments.
+        flags = append_arg flags, tools
+        piped = true
+    ]
+
+    str object = compile_split program, flags, temp, output, false, false, piped
+    int status = g_split_status
+    if [str.eq object, ''] [
+        object = str.concat output, '.zn-tmp.o'
+        int pid = spawn_compile program, flags, temp, object, piped
+        status = -1
+        if [pid ge 0] [ status = process.wait pid ]
+    ]
+    if [status eq 0] [
+        str links = source_link_args temp
+        if [not str.eq extra_links, ''] [
+            if [str.eq links, ''] [ links = extra_links ]
+            else [ links = append_arg links, extra_links ]
+        ]
+        status = link_release clang, clang_args, object, runtime, links, output
+    ]
+    if [g_split_count] [ remove_split output ]
+    else [ fs.remove object ]
+    fs.remove temp
+    = status
+]
+
+# How GCC compiles a release build. The flags after -pipe give C the meaning
+# the compiler's LLVM output has: wrapping integers, no aliasing rules, and no
+# fused multiply-add. The alignment steadies the speed of small loops.
+fn gcc_release_args [bool native] str [
+    str args = '-O3'
+    if [native] [ args = append_arg args, '-march=native' ]
+    args = append_arg args, '-w'
+    args = append_arg args, '-c'
+    args = append_arg args, '-pipe'
+    args = append_arg args, '-fwrapv'
+    args = append_arg args, '-fno-strict-aliasing'
+    args = append_arg args, '-ffp-contract=off'
+    args = append_arg args, '-fno-math-errno'
+    args = append_arg args, '-fno-delete-null-pointer-checks'
+    args = append_arg args, '-fno-semantic-interposition'
+    args = append_arg args, '-fno-stack-protector'
+    args = append_arg args, '-fcf-protection=none'
+    args = append_arg args, '-fno-asynchronous-unwind-tables'
+    # Copying a loop once for each way a test in it can go costs much compile
+    # time, and made the struct benchmark slower.
+    args = append_arg args, '-fno-unswitch-loops'
+    args = append_arg args, '-falign-functions=32'
+    args = append_arg args, '-falign-loops=32'
+    = append_arg args, '-falign-jumps=32'
+]
+
+# Whether `gcc` is GCC and accepts those flags. Asked once and remembered.
+fn gcc_usable [bool native, str output] bool [
+    g_cache_hash_a = 5381
+    g_cache_hash_b = 104729
+    cache_mix_text process.env 'PATH'
+    cache_mix_text gcc_release_args native
+    str name = str.concat 'build/runtime-cache/gcc-', int.str g_cache_hash_a
+    if [fs.exists str.concat name, '.yes'] [ = true ]
+    if [fs.exists str.concat name, '.no'] [ = false ]
+    if [runtime_cache_folder [] eq 0] [ = false ]
+    str partial = runtime_cache_partial name, output
+    str source = str.concat partial, '.c'
+    str probe_text = '#if !defined(__GNUC__) || defined(__clang__)\n#error not GCC\n#endif\nint zinc_probe;\n'
+    if [not fs.write_text source, probe_text] [ = false ]
+    str probe = append_arg '-c', '"$0" "$@" >/dev/null 2>&1'
+    probe = append_arg probe, 'gcc'
+    probe = append_arg probe, gcc_release_args native
+    probe = append_arg probe, source
+    probe = append_arg probe, '-o'
+    probe = append_arg probe, partial
+    bool works = process.exec 'sh', probe eq 0
+    fs.remove source
+    fs.remove partial
+    if [works] [ fs.write_text [str.concat name, '.yes'], '' ]
+    else [ fs.write_text [str.concat name, '.no'], '' ]
+    = works
+]
+
+# Builds a small release program as C compiled by GCC, which takes less time
+# than clang. Returns -1 when this build has to go through clang instead, and -2
+# when the compiler has already written the LLVM IR for clang.
+fn build_release_gcc [str input, str output, str depfile, bool native] int [
+    if [str.eq [process.env 'ZINC_RELEASE_BACKEND'], 'clang'] [ = -1 ]
+    # A chosen clang is used for everything.
+    if [process.env 'CLANG'] [ = -1 ]
+    str backend = process.env 'ZINC_BACKEND'
+    if [backend and not str.eq backend, 'llvm'] [ = -1 ]
+    if [not gcc_usable native, output] [ = -1 ]
+    str cpu_id = ''
+    if [native] [
+        cpu_id = host_cpu_identity output
+        if [str.eq cpu_id, ''] [ = -1 ]
+    ]
+    str source = str.concat output, '.zn-tmp.c'
+    str args = append_arg '--emit-c', input
+    args = append_arg args, source
+    if [not str.eq depfile, ''] [ args = append_arg args, depfile ]
+    int status = process.exec compiler_program [], [compiler_args args]
+    # Status 4: the program is large, and what was written is LLVM IR.
+    if [status eq 4] [
+        if [fs.rename source, [str.concat output, '.zn-tmp.ll'] ne 0] [ = -2 ]
+        fs.remove source
+        = -1
+    ]
+    if [status ne 0] [
+        fs.remove source
+        # Status 3: the program uses something the C backend does not write.
+        if [status eq 3] [ = -1 ]
+        = status
+    ]
+    str runtime = ''
+    int part = 0
+    while [part lt 6] [
+        str compiled = cached_runtime_object 'clang', '-O3', false, cpu_id, [runtime_source part], output
+        if [str.eq compiled, ''] [
+            fs.remove source
+            = -1
+        ]
+        runtime = append_arg runtime, compiled
+        part = part add 1
+    ]
+    str object = str.concat output, '.zn-tmp.o'
+    str compile_args = append_arg [gcc_release_args native], source
+    compile_args = append_arg compile_args, '-o'
+    compile_args = append_arg compile_args, object
+    if [process.exec 'gcc', compile_args ne 0] [
+        io.print 'note: gcc could not build this program; building it with clang'
+        fs.remove source
+        fs.remove object
+        = -1
+    ]
+    str clang_args = append_arg '-Wno-override-module', '-O3'
+    if [native] [ clang_args = append_arg clang_args, '-march=native' ]
+    status = link_release 'clang', clang_args, object, [cached_runtime_library runtime, output], [source_link_args source], output
+    fs.remove source
+    fs.remove object
+    = status
+]
+
+fn main [int argc, ptr str argv] int [
+    if [argc lt 2] [ = usage [] ]
+    if [str.eq argv[1], 'help' or str.eq argv[1], '-h' or str.eq argv[1], '--help'] [
+        if [argc ne 2] [ = usage [] ]
+        = print_usage []
+    ]
+    if [str.eq argv[1], 'version' or str.eq argv[1], '--version'] [
+        if [argc ne 2] [ = usage [] ]
+        = print_version []
+    ]
+
+    if [str.eq argv[1], 'check' or str.eq argv[1], 'install' or str.eq argv[1], 'build' or str.eq argv[1], 'run'] [ = package_command argc, argv ]
+    if [str.eq argv[1], 'init'] [ = package_init argc, argv ]
+    if [str.eq argv[1], 'add'] [
+        if [argc gt 3 and str.eq argv[3], '--git'] [ = package_add_git_dependency argc, argv ]
+        if [argc eq 3] [ = package_add_bundled_dependency argc, argv ]
+        if [argc eq 4 and not str.starts argv[3], '--'] [ = package_add_bundled_dependency argc, argv ]
+        = package_add_local_dependency argc, argv
+    ]
+    if [str.eq argv[1], 'remove'] [ = package_remove_dependency argc, argv ]
+    if [str.eq argv[1], 'tree'] [ = package_tree argc, argv ]
+    if [str.eq argv[1], 'clean'] [ = package_clean argc, argv ]
+    str input = argv[1]
+    str input_ext = path.ext input
+    if [not str.eq input_ext, '.zn'] [
+        io.print 'Zinc source files must use the .zn extension.'
+        = 2
+    ]
+    str output = ''
+    str emit = ''
+    str depfile = ''
+    str opt = '-O2'
+    int opt_set = 0
+    int native = 0
+    str backend = ''
+    int scg_batch = 0
+    int wasm_object = 0
+    int wasi = 0
+    str extra_links = ''
+
+    int i = 2
+    while [i lt argc] [
+        str arg = argv[i]
+        if [str.eq arg, '-o'] [
+            if [i add 1 ge argc] [ = usage [] ]
+            output = argv[i add 1]
+            i = i add 2
+            continue
+        ]
+        if [str.eq arg, '--emit-llvm'] [
+            if [i add 1 ge argc] [ = usage [] ]
+            emit = argv[i add 1]
+            i = i add 2
+            continue
+        ]
+        if [str.eq arg, '--emit-wasm-object'] [
+            if [i add 1 ge argc] [ = usage [] ]
+            output = argv[i add 1]
+            wasm_object = 1
+            i = i add 2
+            continue
+        ]
+        if [str.eq arg, '--wasi'] [
+            wasi = 1
+            i = i add 1
+            continue
+        ]
+        if [str.eq arg, '--depfile'] [
+            if [i add 1 ge argc] [ = usage [] ]
+            depfile = argv[i add 1]
+            i = i add 2
+            continue
+        ]
+        if [str.eq arg, '-O0' or str.eq arg, '-O1' or str.eq arg, '-O2' or str.eq arg, '-O3'] [
+            opt = arg
+            opt_set = 1
+            i = i add 1
+            continue
+        ]
+        if [str.eq arg, '--release'] [
+            opt = '-O3'
+            opt_set = 1
+            i = i add 1
+            continue
+        ]
+        if [str.eq arg, '--quick'] [
+            opt = arg
+            opt_set = 1
+            i = i add 1
+            continue
+        ]
+        if [str.eq arg, '--profile'] [
+            g_profile_build = 1
+            i = i add 1
+            continue
+        ]
+        if [str.eq arg, '-g'] [
+            g_debug_build = 1
+            i = i add 1
+            continue
+        ]
+        if [str.eq arg, '--borrow'] [
+            if [not str.eq g_borrow, '' or i add 1 ge argc] [ = usage [] ]
+            g_borrow = argv[i add 1]
+            if [not borrow_mode_valid g_borrow] [ = usage [] ]
+            i = i add 2
+            continue
+        ]
+        if [str.eq arg, '--native'] [
+            native = 1
+            i = i add 1
+            continue
+        ]
+        if [str.eq arg, '--link-arg'] [
+            if [i add 1 ge argc] [ = usage [] ]
+            str link_value = argv[i add 1]
+            if [str.eq link_value, '' or package_text_contains link_value, str.chr 10 or package_text_contains link_value, str.chr 13] [ = usage [] ]
+            extra_links = append_arg extra_links, link_value
+            i = i add 2
+            continue
+        ]
+        if [str.eq arg, '--backend'] [
+            if [not str.eq backend, '' or i add 1 ge argc] [ = usage [] ]
+            backend = argv[i add 1]
+            if [not str.eq backend, 'auto' and not str.eq backend, 'scg' and not str.eq backend, 'native' and not str.eq backend, 'native-windows' and not str.eq backend, 'native-dynamic' and not str.eq backend, 'native-ld' and not str.eq backend, 'native-cc' and not str.eq backend, 'native-object'] [ = usage [] ]
+            i = i add 2
+            continue
+        ]
+        if [str.eq arg, '--scg-batch-size'] [
+            if [scg_batch or i add 1 ge argc] [ = usage [] ]
+            scg_batch = package_run_timeout argv[i add 1]
+            if [scg_batch lt 2 or scg_batch gt 64] [ = usage [] ]
+            i = i add 2
+            continue
+        ]
+        = usage []
+    ]
+
+    if [str.eq output, ''] [
+        output = default_output input
+        if [str.eq backend, 'native-object'] [ output = str.concat output, '.o' ]
+        if [wasi] [ output = str.concat output, '.wasm' ]
+        if [[windows_host [] or str.eq backend, 'native-windows'] and not wasi and not wasm_object] [ output = str.concat output, '.exe' ]
+    ]
+
+    str written = output
+    if [not str.eq emit, ''] [ written = emit ]
+    if [output_folder_missing written] [ = 1 ]
+
+    if [g_debug_build] [
+        if [wasi or wasm_object] [
+            io.print 'error: -g does not support WebAssembly yet'
+            = 2
+        ]
+        if [not str.eq backend, '' and not str.eq backend, 'auto'] [
+            io.print 'error: -g cannot be combined with --backend [backend]'
+            = 2
+        ]
+        backend = ''
+        if [not opt_set or str.eq opt, '--quick'] [ opt = '-O0' ]
+    ]
+    if [g_profile_build] [
+        if [wasi or wasm_object or windows_host [] or str.eq backend, 'native-windows'] [
+            io.print 'error: --profile works on Linux and macOS only'
+            = 2
+        ]
+        if [not str.eq backend, '' and not str.eq backend, 'auto'] [
+            io.print 'error: --profile cannot be combined with --backend [backend]'
+            = 2
+        ]
+        backend = ''
+        if [str.eq opt, '--quick'] [ opt = '-O2' ]
+    ]
+
+    # The other targets have no quick route of their own.
+    if [str.eq opt, '--quick' and [wasi or windows_host [] or str.eq backend, 'native-windows']] [ opt = '-O0' ]
+    if [str.eq opt, '--quick' and not str.eq backend, ''] [
+        io.print 'error: --quick cannot be combined with --backend'
+        = 2
+    ]
+
+    if [wasi and native] [
+        io.print 'error: --wasi cannot be combined with --native'
+        = 2
+    ]
+    if [wasi and wasm_object] [
+        io.print 'error: choose either --wasi or --emit-wasm-object'
+        = 2
+    ]
+    if [wasi and not str.eq emit, ''] [
+        io.print 'error: --wasi cannot be combined with --emit-llvm'
+        = 2
+    ]
+    if [not str.eq extra_links, '' and [wasi or wasm_object or [not str.eq backend, '' and not str.eq backend, 'auto' and not str.eq backend, 'native-ld' and not str.eq backend, 'native-cc'] or not str.eq emit, '']] [
+        io.print 'error: --link-arg requires LLVM, native-ld or native-cc'
+        = 2
+    ]
+
+    if [scg_batch and not str.eq backend, 'scg'] [ = usage [] ]
+    if [not str.eq backend, ''] [
+        if [windows_host [] and not str.eq backend, 'native-windows'] [
+            io.print 'error: --backend [backend] is not supported on Windows'
+            = 2
+        ]
+        if [native or wasi or wasm_object or not str.eq emit, ''] [
+            io.print 'error: --backend [backend] cannot be combined with --native, --wasi, --emit-llvm or --emit-wasm-object'
+            = 2
+        ]
+        # Optimized builds go to LLVM. Others try the native backend first and
+        # fall back when it reports that it cannot build this program.
+        if [str.eq backend, 'auto'] [
+            if [not str.eq opt, '-O3'] [
+                str probe = append_arg 'ZINC_NATIVE_PROBE=1\nZINC_BACKEND=native-cc', compiler_program []
+                if [not str.eq g_borrow, ''] [ probe = append_arg probe, str.concat '--borrow=', g_borrow ]
+                probe = append_arg probe, input
+                probe = append_arg probe, output
+                if [str.eq depfile, ''] [ probe = append_arg probe, '/dev/null' ]
+                else [ probe = append_arg probe, depfile ]
+                if [not str.eq extra_links, ''] [ probe = append_arg probe, extra_links ]
+                int probe_status = process.exec 'env', probe
+                if [probe_status ne 3] [ = probe_status ]
+            ]
+            backend = ''
+        ]
+        if [str.eq backend, 'native-windows'] [
+            str pe_args = append_arg '--native-windows', input
+            pe_args = append_arg pe_args, output
+            if [str.len depfile] [ pe_args = append_arg pe_args, depfile ]
+            = process.exec [compiler_program []], [compiler_args pe_args]
+        ]
+        if [str.eq backend, 'native' or str.eq backend, 'native-cc' or str.eq backend, 'native-ld' or str.eq backend, 'native-dynamic' or str.eq backend, 'native-object'] [
+            str selection = str.concat 'ZINC_BACKEND=', backend
+            str args = append_arg selection, compiler_program []
+            if [not str.eq g_borrow, ''] [ args = append_arg args, str.concat '--borrow=', g_borrow ]
+            args = append_arg args, input
+            args = append_arg args, output
+            if [not str.eq depfile, ''] [ args = append_arg args, depfile ]
+            if [not str.eq extra_links, ''] [
+                if [str.eq depfile, ''] [ args = append_arg args, '/dev/null' ]
+                args = append_arg args, extra_links
+            ]
+            = process.exec 'env', args
+        ]
+        str repo_root = process.env 'ZINC_ROOT'
+        if [str.eq backend, 'scg' and not repo_root] [
+            io.print 'error: --backend scg requires the Zinc launcher to set ZINC_ROOT'
+            = 2
+        ]
+        str script = path.join repo_root, 'tools/scg_build.py'
+        str zincc = path.join repo_root, 'bin/zincc'
+        str clang = process.env 'CLANG'
+        if [not clang] [ clang = 'clang' ]
+        str scg_args = append_arg input, '--zincc'
+        scg_args = append_arg scg_args, zincc
+        scg_args = append_arg scg_args, '--clang'
+        scg_args = append_arg scg_args, clang
+        str scg_opt = str.concat '--opt=', opt
+        scg_args = append_arg scg_args, scg_opt
+        if [scg_batch] [
+            scg_args = append_arg scg_args, '--native-batch'
+            scg_args = append_arg scg_args, int.str scg_batch
+        ]
+        scg_args = append_arg scg_args, '-o'
+        scg_args = append_arg scg_args, output
+        if [not str.eq depfile, ''] [
+            scg_args = append_arg scg_args, '--depfile'
+            scg_args = append_arg scg_args, depfile
+        ]
+        scg_args = append_arg script, scg_args
+        if [str.eq backend, 'scg'] [
+            if [str.eq g_borrow, ''] [ = process.exec 'python3', scg_args ]
+            # The script hands its environment on to the compiler.
+            str with_mode = append_arg [str.concat 'ZINC_SBC=', g_borrow], 'python3'
+            = process.exec 'env', [str.concat [str.concat with_mode, '\n'], scg_args]
+        ]
+    ]
+
+    if [wasm_object] [
+        if [native] [
+            io.print 'error: --emit-wasm-object cannot be combined with --native'
+            = 2
+        ]
+        if [not str.eq emit, ''] [
+            io.print 'error: choose either --emit-llvm or --emit-wasm-object'
+            = 2
+        ]
+        str wasm_temp = str.concat output, '.zn-tmp.ll'
+        str wasm_compile_args = append_arg input, wasm_temp
+        if [not str.eq depfile, ''] [ wasm_compile_args = append_arg wasm_compile_args, depfile ]
+        int wasm_compile_status = process.exec compiler_program [], [compiler_args wasm_compile_args]
+        if [wasm_compile_status ne 0] [
+            fs.remove wasm_temp
+            = wasm_compile_status
+        ]
+        str wasm_clang = process.env 'CLANG'
+        if [not wasm_clang] [ wasm_clang = 'clang' ]
+        str wasm_args = '-Wno-override-module'
+        wasm_args = append_arg wasm_args, '--target=wasm32-wasip1'
+        wasm_args = append_arg wasm_args, '-c'
+        wasm_args = append_arg wasm_args, wasm_temp
+        wasm_args = append_arg wasm_args, '-o'
+        wasm_args = append_arg wasm_args, output
+        int wasm_status = process.exec wasm_clang, wasm_args
+        fs.remove wasm_temp
+        = wasm_status
+    ]
+
+    if [not str.eq emit, ''] [
+        str emit_args = append_arg input, emit
+        int emit_status = process.exec compiler_program [], [compiler_args emit_args]
+        if [emit_status ne 0] [ = emit_status ]
+        = 0
+    ]
+
+    bool have_ir = false
+    # Debug information and the profiler come from the LLVM backend.
+    bool llvm_only = g_debug_build ne 0 or g_profile_build ne 0
+    if [str.eq opt, '-O3' and str.eq extra_links, '' and not llvm_only and [not wasi and not windows_host []]] [
+        int built = build_release_gcc input, output, depfile, native
+        if [built ge 0] [ = built ]
+        have_ir = built eq -2
+    ]
+
+    str temp = str.concat output, '.zn-tmp.ll'
+    str compile_args = input
+    # At -O0 clang does not optimize, so Zinc's own optimizer stays on.
+    if [not str.eq opt, '-O0'] [
+        str for_clang = '--for-clang'
+        if [str.eq opt, '--quick'] [ for_clang = '--quick' ]
+        compile_args = append_arg for_clang, input
+    ]
+    compile_args = append_arg compile_args, temp
+    if [not str.eq depfile, ''] [ compile_args = append_arg compile_args, depfile ]
+    if [not have_ir] [
+        int compile_status = process.exec compiler_program [], [compiler_args compile_args]
+        if [compile_status ne 0] [
+            fs.remove temp
+            = compile_status
+        ]
+    ]
+
+    if [wasi] [
+        str wasi_clang = process.env 'WASI_CLANG'
+        if [not wasi_clang] [
+            str wasi_sdk = process.env 'WASI_SDK_PATH'
+            if [wasi_sdk] [ wasi_clang = path.join wasi_sdk, 'bin/clang' ]
+        ]
+        if [not wasi_clang] [
+            io.print 'error: set WASI_CLANG or WASI_SDK_PATH to a WASI SDK'
+            fs.remove temp
+            = 2
+        ]
+
+        str wasi_args = '-Wno-override-module'
+        wasi_args = append_arg wasi_args, opt
+        wasi_args = append_arg wasi_args, '-nostartfiles'
+        wasi_args = append_arg wasi_args, '-Wl,-e,_start'
+        wasi_args = append_arg wasi_args, '-Wl,--gc-sections'
+        str wasi_ir = io.read_text temp
+        str adapted_ir = wasi_runtime_ir wasi_ir
+        if [not fs.write_text temp, adapted_ir] [
+            io.print 'error: could not adapt WASI allocation ABI'
+            fs.remove temp
+            = 1
+        ]
+        if [wasi_has_argv wasi_ir] [
+            wasi_args = append_arg wasi_args, '-DZINC_WASI_MAIN_ARGV=1'
+        ]
+        wasi_args = append_arg wasi_args, temp
+        wasi_args = append_arg wasi_args, 'runtime/zinc_wasi_start.c'
+        wasi_args = append_arg wasi_args, 'runtime/zinc_wasi.c'
+        wasi_args = append_arg wasi_args, '-o'
+        wasi_args = append_arg wasi_args, output
+        int wasi_status = process.exec wasi_clang, wasi_args
+        fs.remove temp
+        = wasi_status
+    ]
+
+    if [windows_host []] [
+        str windows_args = '-NoProfile\n-ExecutionPolicy\nBypass\n-File\ntools/link-windows.ps1\n-InputIR'
+        windows_args = append_arg windows_args, temp
+        windows_args = append_arg windows_args, '-Output'
+        windows_args = append_arg windows_args, output
+        windows_args = append_arg windows_args, '-Optimization'
+        windows_args = append_arg windows_args, opt
+        str windows_clang = process.env 'CLANG'
+        if [windows_clang] [
+            windows_args = append_arg windows_args, '-Clang'
+            windows_args = append_arg windows_args, windows_clang
+        ]
+        if [native] [ windows_args = append_arg windows_args, '-Native' ]
+        if [source_uses_network_runtime temp] [ windows_args = append_arg windows_args, '-Network' ]
+        str windows_links = source_link_args temp
+        str windows_links_file = str.concat temp, '.links'
+        str windows_extra_file = str.concat temp, '.extra-links'
+        if [not str.eq windows_links, ''] [
+            if [not fs.write_text windows_links_file, windows_links] [
+                io.print 'error: cannot write Windows linker arguments'
+                fs.remove temp
+                = 1
+            ]
+            windows_args = append_arg windows_args, '-LinkArgsFile'
+            windows_args = append_arg windows_args, windows_links_file
+        ]
+        if [not str.eq extra_links, ''] [
+            if [not fs.write_text windows_extra_file, extra_links] [
+                io.print 'error: cannot write extra Windows linker arguments'
+                fs.remove temp
+                if [not str.eq windows_links, ''] [ fs.remove windows_links_file ]
+                = 1
+            ]
+            windows_args = append_arg windows_args, '-ExtraArgsFile'
+            windows_args = append_arg windows_args, windows_extra_file
+        ]
+        int windows_status = process.exec 'powershell.exe', windows_args
+        fs.remove temp
+        if [not str.eq windows_links, ''] [ fs.remove windows_links_file ]
+        if [not str.eq extra_links, ''] [ fs.remove windows_extra_file ]
+        = windows_status
+    ]
+
+    str clang = process.env 'CLANG'
+    if [not clang] [ clang = 'clang' ]
+
+    if [str.eq opt, '--quick'] [
+        if [not source_uses_network_runtime temp] [ = build_quick clang, temp, output, native, extra_links ]
+        opt = '-O0'
+    ]
+
+    str clang_args = '-Wno-override-module'
+    clang_args = append_arg clang_args, opt
+    if [g_debug_build] [ clang_args = append_arg clang_args, '-g' ]
+    if [native] [ clang_args = append_arg clang_args, '-march=native' ]
+    # Release builds let the optimizer see into the runtime: offered for
+    # inlining where that works, which builds faster than optimizing both at
+    # link time. Objects given with --link-arg may call the runtime, whose
+    # hidden helpers only link-time optimization keeps private.
+    # Debug and profile data is for the module as a whole, which is not split.
+    bool whole = g_debug_build ne 0 or g_profile_build ne 0
+    if [str.eq opt, '-O3' and str.eq extra_links, '' and not whole and not source_uses_network_runtime temp] [
+        str cpu_id = ''
+        if [native] [ cpu_id = host_cpu_identity output ]
+        str strings_module = ''
+        str bytes_module = ''
+        if [[not native or not str.eq cpu_id, ''] and clang_can_merge clang, output] [
+            strings_module = cached_inline_module clang, 0, output
+            bytes_module = cached_inline_module clang, 1, output
+        ]
+        bool offered = not str.eq strings_module, '' and not str.eq bytes_module, ''
+        str runtime = ''
+        int part = 0
+        while [part lt 6 and offered] [
+            str compiled = cached_runtime_object clang, opt, false, cpu_id, [runtime_source part], output
+            if [str.eq compiled, ''] [ offered = false ]
+            else [ runtime = append_arg runtime, compiled ]
+            part = part add 1
+        ]
+        if [offered] [
+            str merge_flags = append_inline_module clang_args, strings_module
+            merge_flags = append_inline_module merge_flags, bytes_module
+            bool hide = str.eq [source_link_args temp], ''
+            str object = compile_split clang, merge_flags, temp, output, hide, true, false
+            int status = g_split_status
+            if [str.eq object, ''] [
+                object = str.concat output, '.zn-tmp.o'
+                str merge_args = append_arg merge_flags, '-c'
+                merge_args = append_arg merge_args, temp
+                merge_args = append_arg merge_args, '-o'
+                merge_args = append_arg merge_args, object
+                status = process.exec clang, merge_args
+            ]
+            if [status eq 0] [
+                status = link_release clang, clang_args, object, runtime, [source_link_args temp], output
+            ]
+            if [g_split_count] [ remove_split output ]
+            else [ fs.remove object ]
+            fs.remove temp
+            = status
+        ]
+    ]
+    bool lto = false
+    if [str.eq opt, '-O3'] [ lto = clang_can_lto clang, output ]
+    if [lto] [ clang_args = append_arg clang_args, '-flto' ]
+    # With link-time optimization the work is the link's: splitting gains nothing.
+    str objects = ''
+    if [not lto and not str.eq opt, '-O0' and not whole] [
+        bool hide = str.eq extra_links, '' and str.eq [source_link_args temp], ''
+        objects = compile_split clang, clang_args, temp, output, hide, true, false
+        if [g_split_status ne 0] [
+            remove_split output
+            fs.remove temp
+            = g_split_status
+        ]
+    ]
+    if [str.eq objects, ''] [ clang_args = append_arg clang_args, temp ]
+    else [ clang_args = append_arg clang_args, objects ]
+    if [g_profile_build] [ clang_args = append_arg clang_args, 'runtime/zinc_profile.c' ]
+    str cpu = ''
+    if [native and not lto] [ cpu = host_cpu_identity output ]
+    clang_args = append_runtime clang_args, clang, opt, lto, native, cpu, 'runtime/zinc_runtime.ll', output
+    clang_args = append_runtime clang_args, clang, opt, lto, native, cpu, 'runtime/zinc_bytes.ll', output
+    clang_args = append_runtime clang_args, clang, opt, lto, native, cpu, 'runtime/zinc_fs.ll', output
+    clang_args = append_runtime clang_args, clang, opt, lto, native, cpu, 'runtime/zinc_fs_posix.ll', output
+    clang_args = append_runtime clang_args, clang, opt, lto, native, cpu, 'runtime/zinc_path.ll', output
+    clang_args = append_runtime clang_args, clang, opt, lto, native, cpu, 'runtime/zinc_process_posix.ll', output
+    if [source_uses_network_runtime temp] [
+        clang_args = append_arg clang_args, 'runtime/zinc_net.c'
+        clang_args = append_arg clang_args, '-lcurl'
+        clang_args = append_arg clang_args, '-lcrypto'
+        clang_args = append_arg clang_args, '-lm'
+        clang_args = append_arg clang_args, '-pthread'
+    ]
+    str link_args = source_link_args temp
+    if [not str.eq link_args, ''] [ clang_args = append_arg clang_args, link_args ]
+    if [not str.eq extra_links, ''] [ clang_args = append_arg clang_args, extra_links ]
+    clang_args = append_arg clang_args, '-lm'
+    clang_args = append_arg clang_args, '-o'
+    clang_args = append_arg clang_args, output
+
+    int link_status = process.exec clang, clang_args
+    remove_split output
+    fs.remove temp
+    = link_status
+]

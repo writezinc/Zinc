@@ -1,0 +1,21 @@
+# The frames of the second call need far more than the 1 MiB shadow stack.
+# tests/wasm_backend.sh expects a trap instead of an overwritten heap.
+struct Eight [ int a int b int c int d int e int f int g int h ]
+struct Room [ Eight a Eight b Eight c Eight d Eight e Eight f Eight g Eight h ]
+
+fn deep [ptr Room source, int n] int [
+    Room room = source[0]
+    room.a.a = n
+    if [n le 0] [ = 0 ]
+    int below = deep source, [n sub 1]
+    = below add room.a.a sub n add 1
+]
+
+fn main [] int [
+    ptr Room source = sys.alloc 1
+    int fits = deep source, 100
+    io.print 'depth [fits]'
+    int never = deep source, 5000
+    io.print 'depth [never]'
+    = 0
+]

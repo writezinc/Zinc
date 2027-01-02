@@ -1,0 +1,1 @@
+fn call_entry [] int [ = only_in_entry 1 ]

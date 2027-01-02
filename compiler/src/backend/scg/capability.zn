@@ -1,0 +1,340 @@
+# Conservative eligibility seed for validated, optimized Zinc IR. This does
+# not validate IR or guarantee that a mixed object can currently be linked.
+# The initial subset accepts up to six integer parameters; it excludes
+# arbitrary memory. It accepts a restricted two-return conditional and up to
+# 32 scalar calls; integer stack locals are restricted to stores before loads.
+
+fn scg_number [str value] bool [
+    int n = str.len value
+    if [n eq 0] [ = false ]
+    int i = 0
+    int result = 0
+    while [i lt n] [
+        int ch = str.at value, i
+        if [ch lt 48 or ch gt 57] [ = false ]
+        int digit = ch sub 48
+        if [result gt 214748364 or [result eq 214748364 and digit gt 7]] [ = false ]
+        result = result mul 10 add digit
+        i = i add 1
+    ]
+    = true
+]
+
+fn scg_known [str value, ptr str definitions, int count] bool [
+    if [scg_number value] [ = true ]
+    int i = 0
+    while [i lt count] [
+        if [str.eq value, definitions[i]] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn scg_stack_index [str value, ptr str slots, int count] int [
+    int i = 0
+    while [i lt count] [
+        if [str.eq value, slots[i]] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn scg_arithmetic [str op] bool [
+    = str.eq op, 'add' or str.eq op, 'sub' or str.eq op, 'mul' or str.eq op, 'neg' or str.eq op, 'not'
+]
+
+fn scg_compare [str op] bool [
+    = str.eq op, 'eq' or str.eq op, 'ne' or str.eq op, 'lt' or str.eq op, 'le' or str.eq op, 'gt' or str.eq op, 'ge'
+]
+
+fn scg_ssa_name [str value] bool [
+    if [not str.starts value, '$v'] [ = false ]
+    str suffix = str.slice value, 2, str.len value
+    if [not suffix] [ = false ]
+    bool valid = scg_number suffix
+    sys.free suffix
+    = valid
+]
+
+fn scg_call_symbol [str name] bool [
+    int n = str.len name
+    if [n eq 0 or n gt 1024] [ = false ]
+    int i = 0
+    while [i lt n] [
+        int ch = str.at name, i
+        bool letter = [ch ge 65 and ch le 90] or [ch ge 97 and ch le 122]
+        bool digit = ch ge 48 and ch le 57
+        if [not letter and not digit and ch ne 95] [ = false ]
+        if [i eq 0 and digit] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+fn scg_call_args [str args, int expected, ptr str definitions, int count] bool [
+    int position = 0
+    int actual = 0
+    int length = str.len args
+    while [position lt length] [
+        int start = position
+        while [position lt length and str.at args, position ne 59] [ position = position add 1 ]
+        if [position eq length] [ = false ]
+        str arg = str.slice args, start, position
+        position = position add 1
+        if [not str.starts arg, 'int~'] [ sys.free arg
+            = false ]
+        str operand = str.slice arg, 4, str.len arg
+        bool known = scg_known operand, definitions, count
+        sys.free operand
+        sys.free arg
+        if [not known] [ = false ]
+        actual = actual add 1
+        if [actual gt 6] [ = false ]
+    ]
+    = actual eq expected
+]
+
+# Parameter metadata is the compiler's indexed key/value map. Return an owned
+# string, including an empty string for missing fields.
+fn scg_parameter_field [str params, int index, str field] str [
+    str number = int.str index
+    str prefix = str.concat number, '@'
+    sys.free number
+    str key = str.concat prefix, field
+    sys.free prefix
+    str wanted = str.concat key, '='
+    sys.free key
+    int position = 0
+    int length = str.len params
+    while [position lt length] [
+        int start = position
+        while [position lt length and str.at params, position ne 10] [ position = position add 1 ]
+        str line = str.slice params, start, position
+        if [position lt length] [ position = position add 1 ]
+        if [str.starts line, wanted] [
+            str result = str.slice line, [str.len wanted], [str.len line]
+            sys.free line
+            sys.free wanted
+            = result
+        ]
+        sys.free line
+    ]
+    sys.free wanted
+    = str.slice '', 0, 0
+]
+
+fn scg_owned_reason [str text] str [ = str.slice text, 0, str.len text ]
+
+# Returns an owned string, including for fixed diagnostic messages.
+pub fn native_rejection_reason [str name, str return_type, str params, int parameter_count, str ir] str [
+    if [str.eq name, 'main'] [ = scg_owned_reason 'entry point is not emitted as a relocatable function' ]
+    if [not str.eq return_type, 'int'] [ = scg_owned_reason 'return type is outside the integer ABI' ]
+    if [parameter_count lt 0 or parameter_count gt 6] [ = scg_owned_reason 'parameter count exceeds the six-register subset' ]
+    int i = 0
+    while [i lt parameter_count] [
+        str typ = scg_parameter_field params, i, 'type'
+        bool integer = str.eq typ, 'int'
+        sys.free typ
+        if [not integer] [ = scg_owned_reason 'parameter type is outside the integer ABI' ]
+        i = i add 1
+    ]
+    int pos = 0
+    int n = str.len ir
+    while [pos lt n] [
+        int start = pos
+        while [pos lt n and str.at ir, pos ne 10] [ pos = pos add 1 ]
+        str line = str.slice ir, start, pos
+        if [pos lt n] [ pos = pos add 1 ]
+        int bar = 0
+        while [bar lt str.len line and str.at line, bar ne 124] [ bar = bar add 1 ]
+        str op = str.slice line, 0, bar
+        bool recognized = str.eq op, 'label' or str.eq op, 'stack_alloc' or str.eq op, 'store' or str.eq op, 'load' or str.eq op, 'arith_int' or str.eq op, 'compare_int' or str.eq op, 'cbranch' or str.eq op, 'call' or str.eq op, 'return'
+        if [not recognized] [
+            str reason = str.concat 'unsupported IR operation: ', op
+            sys.free op
+            sys.free line
+            = reason
+        ]
+        sys.free op
+        sys.free line
+    ]
+    = scg_owned_reason 'operand or control-flow shape is outside the native subset'
+]
+
+# `ir` must already pass Zinc's IR validator. Conservative exclusions avoid
+# unresolved symbols and ABI/runtime crossings while object support is built.
+# The record limit bounds both memory and the native backend's stack slots.
+pub fn native_eligible [str name, str return_type, str params, int parameter_count, str ir] bool [
+    if [not name or not ir or not params or str.eq name, '' or str.eq name, 'main'] [ = false ]
+    if [not scg_call_symbol name] [ = false ]
+    if [not str.eq return_type, 'int' or parameter_count lt 0 or parameter_count gt 6] [ = false ]
+    ptr str definitions = sys.alloc 256
+    if [not definitions] [ = false ]
+    ptr str stack_slots = sys.alloc 256
+    ptr int stack_state = sys.alloc 256
+    if [not stack_slots or not stack_state] [
+        sys.free definitions
+        if [stack_slots] [ sys.free stack_slots ]
+        if [stack_state] [ sys.free stack_state ]
+        = false
+    ]
+    int stack_count = 0
+    int count = 0
+    bool valid = true
+    while [count lt parameter_count and valid] [
+        str typ = scg_parameter_field params, count, 'type'
+        str pname = scg_parameter_field params, count, 'name'
+        if [not str.eq typ, 'int' or str.eq pname, ''] [ valid = false ]
+        str operand = str.concat '$p:', pname
+        if [not operand or scg_known operand, definitions, count] [ valid = false ]
+        sys.free typ
+        sys.free pname
+        if [valid] [
+            definitions[count] = operand
+            count = count add 1
+        ] else [
+            if [operand] [ sys.free operand ]
+        ]
+    ]
+    int pos = 0
+    int length = str.len ir
+    bool returned = false
+    int calls = 0
+    int branch_stage = 0
+    str yes_label = null
+    str no_label = null
+    bool seen_yes = false
+    bool seen_no = false
+    while [pos lt length and valid] [
+        int start = pos
+        while [pos lt length and str.at ir, pos ne 10] [ pos = pos add 1 ]
+        str line = str.slice ir, start, pos
+        if [pos lt length] [ pos = pos add 1 ]
+        if [not line] [ valid = false
+            break ]
+        ptr str fields = sys.alloc 6
+        if [not fields] [ sys.free line
+            valid = false
+            break ]
+        int index = 0
+        int at = 0
+        int field_start = 0
+        int line_length = str.len line
+        while [at le line_length and index lt 6] [
+            if [at eq line_length or str.at line, at eq 124] [
+                fields[index] = str.slice line, field_start, at
+                if [not fields[index]] [ valid = false ]
+                index = index add 1
+                field_start = at add 1
+            ]
+            at = at add 1
+        ]
+        if [index ne 6 or at le line_length or field_start ne line_length add 1] [ valid = false ]
+        if [valid] [
+            if [branch_stage gt 0] [
+                if [branch_stage eq 1 or branch_stage eq 3] [
+                    if [not str.eq fields[0], 'label'] [ valid = false ]
+                    else [
+                        if [str.eq fields[1], yes_label and not seen_yes] [ seen_yes = true ]
+                        else [ if [str.eq fields[1], no_label and not seen_no] [ seen_no = true ]
+                        else [ valid = false ] ]
+                        if [valid] [ branch_stage = 2 ]
+                    ]
+                ] else [ if [branch_stage eq 2] [
+                    if [not str.eq fields[0], 'return' or not str.eq fields[1], 'int' or not scg_known fields[2], definitions, count] [ valid = false ]
+                    else [
+                        if [seen_yes and seen_no] [ branch_stage = 4 ]
+                        else [ branch_stage = 3 ]
+                    ]
+                ] else [ valid = false ] ]
+            ] else [ if [returned] [ valid = false ]
+                else [ if [str.eq fields[0], 'label'] [
+                    if [str.eq fields[1], '' or count ne parameter_count or start ne 0] [ valid = false ]
+                ] else [ if [str.eq fields[0], 'stack_alloc'] [
+                    if [count add stack_count ge 250 or not str.eq fields[2], 'int' or not scg_ssa_name fields[1]] [ valid = false ]
+                    if [scg_known fields[1], definitions, count or scg_stack_index fields[1], stack_slots, stack_count ge 0] [ valid = false ]
+                    if [valid] [
+                        stack_slots[stack_count] = str.slice fields[1], 0, str.len fields[1]
+                        if [not stack_slots[stack_count]] [ valid = false ]
+                        else [ stack_state[stack_count] = 0
+                            stack_count = stack_count add 1 ]
+                    ]
+                ] else [ if [str.eq fields[0], 'store'] [
+                    int slot = scg_stack_index fields[3], stack_slots, stack_count
+                    if [not str.eq fields[1], 'int' or not scg_known fields[2], definitions, count or slot lt 0] [ valid = false ]
+                    if [valid] [
+                        if [stack_state[slot] eq 2] [ valid = false ]
+                        else [ stack_state[slot] = 1 ]
+                    ]
+                ] else [ if [str.eq fields[0], 'load'] [
+                    int slot = scg_stack_index fields[3], stack_slots, stack_count
+                    if [count add stack_count ge 250 or not str.eq fields[2], 'int' or not scg_ssa_name fields[1] or slot lt 0] [ valid = false ]
+                    if [scg_known fields[1], definitions, count or scg_stack_index fields[1], stack_slots, stack_count ge 0] [ valid = false ]
+                    if [valid] [
+                        if [stack_state[slot] eq 0] [ valid = false ]
+                        else [
+                            stack_state[slot] = 2
+                            definitions[count] = str.slice fields[1], 0, str.len fields[1]
+                            if [not definitions[count]] [ valid = false ]
+                            else [ count = count add 1 ]
+                        ]
+                    ]
+                ] else [ if [str.eq fields[0], 'arith_int' or str.eq fields[0], 'compare_int'] [
+                    if [count add stack_count ge 250 or not scg_ssa_name fields[1] or not scg_known fields[3], definitions, count] [ valid = false ]
+                    if [str.eq fields[0], 'arith_int' and not scg_arithmetic fields[2]] [ valid = false ]
+                    if [str.eq fields[0], 'compare_int' and not scg_compare fields[2]] [ valid = false ]
+                    if [scg_known fields[1], definitions, count or scg_stack_index fields[1], stack_slots, stack_count ge 0] [ valid = false ]
+                    if [not str.eq fields[2], 'neg' and not str.eq fields[2], 'not' and not scg_known fields[4], definitions, count] [ valid = false ]
+                    if [valid] [
+                        definitions[count] = str.slice fields[1], 0, str.len fields[1]
+                        if [not definitions[count]] [ valid = false ]
+                        else [ count = count add 1 ]
+                    ]
+                ] else [ if [str.eq fields[0], 'cbranch'] [
+                    if [not scg_known fields[1], definitions, count or str.eq fields[2], '' or str.eq fields[3], '' or str.eq fields[2], fields[3]] [ valid = false ]
+                    if [valid] [
+                        yes_label = str.slice fields[2], 0, str.len fields[2]
+                        no_label = str.slice fields[3], 0, str.len fields[3]
+                        if [not yes_label or not no_label] [ valid = false ]
+                        else [ branch_stage = 1 ]
+                    ]
+                ] else [ if [str.eq fields[0], 'call'] [
+                    if [calls ge 32 or count add stack_count ge 250 or not scg_ssa_name fields[1] or scg_known fields[1], definitions, count or scg_stack_index fields[1], stack_slots, stack_count ge 0] [ valid = false ]
+                    if [not str.eq fields[2], 'int' or not scg_call_symbol fields[3] or str.eq fields[3], name] [ valid = false ]
+                    int nargs = 0
+                    if [str.len fields[4] ne 1] [ valid = false ]
+                    else [
+                        nargs = [str.at fields[4], 0] sub 48
+                        if [nargs lt 0 or nargs gt 6] [ valid = false ]
+                    ]
+                    if [valid and not scg_call_args fields[5], nargs, definitions, count] [ valid = false ]
+                    if [valid] [
+                        definitions[count] = str.slice fields[1], 0, str.len fields[1]
+                        if [not definitions[count]] [ valid = false ]
+                        else [ count = count add 1 ]
+                    ]
+                    calls = calls add 1
+                ] else [ if [str.eq fields[0], 'return'] [
+                    if [not str.eq fields[1], 'int' or not scg_known fields[2], definitions, count] [ valid = false ]
+                    returned = true
+                ] else [ valid = false ] ] ] ] ] ] ] ] ] ]
+        ]
+        int j = 0
+        while [j lt index] [ sys.free fields[j]
+            j = j add 1 ]
+        sys.free fields
+        sys.free line
+    ]
+    int j = 0
+    while [j lt count] [ sys.free definitions[j]
+        j = j add 1 ]
+    j = 0
+    while [j lt stack_count] [ sys.free stack_slots[j]
+        j = j add 1 ]
+    sys.free definitions
+    sys.free stack_slots
+    sys.free stack_state
+    if [yes_label] [ sys.free yes_label ]
+    if [no_label] [ sys.free no_label ]
+    = valid and [returned or branch_stage eq 4]
+]

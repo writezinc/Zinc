@@ -1,0 +1,15 @@
+fn main [] int [
+    bytes owner = bytes.from_str 'abc'
+    bytes alias = owner
+    bytes copy = bytes.slice alias, 0, 2
+    bytes.free owner
+    alias = bytes.alloc 1
+    bytes.set alias, 0, 122
+    bytes joined = bytes.concat alias, copy
+    bytes.free alias
+    bytes.free copy
+    int ok = bytes.len joined eq 3 and bytes.at joined, 0 eq 122
+    bytes.free joined
+    if [not ok] [ = 1 ]
+    = 0
+]

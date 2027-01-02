@@ -1,0 +1,6 @@
+fn main [] int [
+    ptr int memory = sys.alloc 16
+    if [not memory] [ = 1 ]
+    sys.free memory
+    = 42
+]

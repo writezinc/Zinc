@@ -1,0 +1,61 @@
+use fs
+use path
+use process
+use io
+use bytes
+
+fn main [int argc, ptr str argv] int [
+    if [argc eq 4] [
+        if [not str.eq argv[1], 'two words'] [ = 31 ]
+        if [not str.eq argv[2], 'say "hello"'] [ = 32 ]
+        if [not str.eq argv[3], 'trailing slash\\'] [ = 33 ]
+        = 27
+    ]
+    if [argc ne 2] [ = 1 ]
+    str dir = argv[1]
+    if [fs.mkdir dir eq 0] [ = 2 ]
+    str file = path.join dir, 'file with spaces.txt'
+    str renamed = path.join dir, 'renamed.txt'
+    if [fs.write_text file, 'windows-runtime' eq 0] [ = 3 ]
+    str content = fs.read_text file
+    if [not str.eq content, 'windows-runtime'] [ = 4 ]
+    if [not fs.write_text renamed, 'stale'] [ = 26 ]
+    if [fs.rename file, renamed eq 0] [ = 5 ]
+    if [not str.eq [fs.read_text renamed], 'windows-runtime'] [ = 27 ]
+    if [fs.rename file, renamed] [ = 28 ]
+    if [not str.eq [fs.read_text renamed], 'windows-runtime'] [ = 29 ]
+    str entries = fs.list dir
+    if [not str.eq entries, 'renamed.txt\n'] [ = 6 ]
+    if [fs.remove renamed eq 0] [ = 7 ]
+    bytes payload = bytes.alloc 3
+    bytes.set payload, 0, 65
+    bytes.set payload, 1, 0
+    bytes.set payload, 2, 255
+    if [not fs.write_bytes file, payload] [ = 20 ]
+    if [not fs.copy file, renamed] [ = 21 ]
+    bytes copy = fs.read_bytes renamed
+    if [not bytes.eq payload, copy] [ = 22 ]
+    bytes.free payload
+    bytes.free copy
+    if [not fs.remove file] [ = 23 ]
+    if [not fs.remove renamed] [ = 24 ]
+    str empty = fs.list dir
+    if [not empty or str.len empty] [ = 25 ]
+    if [fs.rmdir dir eq 0] [ = 8 ]
+    int rc = process.exec 'cmd.exe', '/c\nexit\n23'
+    if [rc ne 23] [ = 9 ]
+    int first = process.spawn argv[0], 'two words\nsay "hello"\ntrailing slash\\'
+    int second = process.spawn 'cmd.exe', '/c\nexit\n19'
+    if [first le 0 or second le 0 or first eq second] [ = 10 ]
+    if [process.wait first ne 27] [ = 11 ]
+    if [process.wait first ne [0 sub 1]] [ = 12 ]
+    if [process.wait second ne 19] [ = 13 ]
+    if [process.spawn 'zinc-missing-program-789.exe', '' ne [0 sub 1]] [ = 14 ]
+    if [not str.eq [path.normalize 'src\\tools//file.txt'], 'src/tools/file.txt'] [ = 15 ]
+    if [not str.eq [path.basename renamed], 'renamed.txt'] [ = 16 ]
+    if [not str.eq [path.ext renamed], '.txt'] [ = 17 ]
+    if [not str.eq [path.dirname renamed], dir] [ = 18 ]
+    if [not fs.cwd []] [ = 19 ]
+    io.print 'Windows native runtime checks passed'
+    = 0
+]

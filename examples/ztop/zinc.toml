@@ -1,0 +1,5 @@
+[package]
+name = "ztop"
+version = "0.1.0"
+kind = "binary"
+entry = "src/main.zn"

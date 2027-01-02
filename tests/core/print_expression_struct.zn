@@ -1,0 +1,9 @@
+struct Point [
+    int x
+]
+
+fn main [] int [
+    Point p = Point [1]
+    io.print p
+    = 0
+]

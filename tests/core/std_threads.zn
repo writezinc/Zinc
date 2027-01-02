@@ -1,0 +1,108 @@
+# Four workers and a logger, talking through channels.
+use io
+use 'std/sync' as sync
+use 'std/thread' [ptr Worker] as workers
+use 'std/channel' [int] as numbers
+use 'std/channel' [str] as names
+use 'std/channel' [Result] as results
+
+struct Result [
+    str label
+    int value
+]
+
+struct Worker [
+    ptr numbers.Channel jobs
+    ptr results.Channel done
+    ptr names.Channel log
+]
+
+int total = 0
+ptr sync.Mutex total_lock = null
+
+fn work [ptr Worker w] int [
+    int job = 0
+    int handled = 0
+    while [numbers.receive w.jobs, &job] [
+        str label = 'job-[job]'
+        results.send w.done, Result [label, [job mul 2]]
+        names.send w.log, 'did-[job]'
+        sync.lock total_lock
+        total = total add job
+        sync.unlock total_lock
+        handled = handled add 1
+    ]
+    = handled
+]
+
+fn drain [ptr Worker w] int [
+    str line = ''
+    int count = 0
+    int bytes_seen = 0
+    while [names.receive w.log, &line] [
+        bytes_seen = bytes_seen add str.len line
+        count = count add 1
+    ]
+    io.print count
+    = bytes_seen
+]
+
+fn main [] int [
+    total_lock = sync.mutex []
+    ptr Worker w = sys.alloc 1
+    w.jobs = numbers.new 8
+    w.done = results.new 4
+    w.log = names.new 16
+
+    ptr workers.Thread a = workers.start &work, w
+    ptr workers.Thread b = workers.start &work, w
+    ptr workers.Thread c = workers.start &work, w
+    ptr workers.Thread d = workers.start &work, w
+    ptr workers.Thread logger = workers.start &drain, w
+
+    int jobs = 20000
+    int sent = 0
+    int got = 0
+    int sum = 0
+    int labels = 0
+    ptr Result r = sys.alloc 1
+    while [got lt jobs] [
+        if [sent lt jobs] [
+            numbers.send w.jobs, sent
+            sent = sent add 1
+        ]
+        else [ if [results.receive w.done, r] [
+            got = got add 1
+            sum = sum add r.value
+            labels = labels add str.len r.label
+        ] ]
+        while [results.try_receive w.done, r] [
+            got = got add 1
+            sum = sum add r.value
+            labels = labels add str.len r.label
+        ]
+    ]
+    numbers.close w.jobs
+    int handled = workers.join a
+    handled = handled add workers.join b
+    handled = handled add workers.join c
+    handled = handled add workers.join d
+    names.close w.log
+    io.print workers.join logger
+    io.print handled
+    io.print got
+    io.print sum
+    io.print labels
+    io.print total
+    int after = 0
+    io.print numbers.receive w.jobs, &after
+    io.print numbers.send w.jobs, 1
+    io.print sync.cpu_count [] gt 0
+    numbers.free w.jobs
+    results.free w.done
+    names.free w.log
+    sys.free w
+    sys.free r
+    sync.free total_lock
+    = 0
+]

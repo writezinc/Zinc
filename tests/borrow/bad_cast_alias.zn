@@ -1,0 +1,7 @@
+# expect: 'p' may already have been released
+fn main [] int [
+    ptr int p = sys.alloc 4
+    ptr char c = p as ptr char
+    sys.free c
+    = p[0]
+]

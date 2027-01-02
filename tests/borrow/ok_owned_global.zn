@@ -1,0 +1,67 @@
+# Owned globals: replaced, grown, swapped and cleared.
+struct Buffer [
+    # sbc:own
+    ptr char data
+    int used
+    int capacity
+]
+
+# sbc:own
+str g_log = null
+# sbc:own
+ptr Buffer g_buffer = null
+
+fn note [str line] int [
+    str old = g_log
+    if [old] [ g_log = str.concat old, line ]
+    else [ g_log = str.slice line, 0, [str.len line] ]
+    sys.free old
+    = 0
+]
+
+fn put [ptr Buffer b, char c] int [
+    if [b.used eq b.capacity] [
+        b.capacity = b.capacity mul 2
+        b.data = sys.realloc b.data, b.capacity
+        if [not b.data] [ = 1 ]
+    ]
+    ptr char data = b.data
+    data[b.used] = c
+    b.used = b.used add 1
+    = 0
+]
+
+fn reset [int unused] int [
+    if [g_buffer] [
+        sys.free g_buffer.data
+        sys.free g_buffer
+    ]
+    ptr Buffer b = sys.alloc 1
+    b.data = sys.alloc 4
+    b.used = 0
+    b.capacity = 4
+    g_buffer = b
+    = 0
+]
+
+fn main [] int [
+    int round = 0
+    while [round lt 5] [
+        reset 0
+        int i = 0
+        while [i lt 40] [
+            put g_buffer, [65 add [i mod 26]] as char
+            i = i add 1
+        ]
+        note 'round '
+        round = round add 1
+    ]
+    io.print g_log
+    io.print int.str g_buffer.used
+    sys.free g_log
+    g_log = null
+    sys.free g_buffer.data
+    sys.free g_buffer
+    g_buffer = null
+    = 0
+]

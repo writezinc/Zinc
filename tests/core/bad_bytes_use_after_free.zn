@@ -1,0 +1,5 @@
+fn main [] int [
+    bytes data = bytes.from_str 'data'
+    bytes.free data
+    = bytes.at data, 0
+]

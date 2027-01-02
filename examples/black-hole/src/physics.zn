@@ -1,0 +1,187 @@
+# Schwarzschild spacetime, G = c = M = 1. A distant observer looks back
+# along a photon path. Spherical symmetry makes the path planar, so only
+# the impact parameter b and swept angle phi are needed to recover r.
+use 'zinc-math' as m
+
+pub float pi = 3.141592653589793
+pub float critical = 5.196152422706632      # 3 sqrt(3)
+pub float isco = 6.0
+pub float outer = 36.0
+
+pub fn omega [float r] float [ = 1.0 div [r mul m.sqrt r] ]
+
+# The conserved axial angular momentum per unit energy is -x sin(i).
+pub fn redshift [float r, float x, float sin_i] float [
+    = m.sqrt [1.0 sub 3.0 div r] div [1.0 add x mul sin_i mul omega r]
+]
+
+# Page-Thorne radiative flux for a Schwarzschild disk (zero torque at
+# the ISCO). Normalize to its maximum at r = 9.55093, then smoothly
+# truncate our finite disk. Only the illustrative surface varies in time.
+pub fn flux [float r] float [
+    if [r le isco or r ge outer] [ = 0.0 ]
+    float x = m.sqrt r
+    float k = m.sqrt 3.0
+    float inner = m.sqrt isco
+    float ratio = [x sub k] mul [inner add k] div [[x add k] mul [inner sub k]]
+    float integral = x sub inner sub 0.5 mul k mul m.log ratio
+    float edge = m.smoothstep [m.min 1.0, [[outer sub r] div 10.0]]
+    = 8726.80510425 mul edge mul m.max integral, 0.0 div [r mul r mul x mul [r sub 3.0]]
+]
+
+# w = b/r, p = dw/dphi. The null condition is p^2 + w^2 (1 - 2w/b) = 1.
+# Integrate its derivative with RK4 so a turning point needs no special case.
+# For light travel time, subtract the infinite common flight from infinity.
+# tau = t + r*, r* = r + 2 ln(r/2 - 1), gives d(tau)/dphi = b/(1+p).
+struct State [
+    float w
+    float p
+    float tau
+]
+
+fn force [float w, float b] float [ = w mul [3.0 mul w div b sub 1.0] ]
+
+fn step [State s, float b, float h] State [
+    float half = 0.5 mul h
+    float a = force s.w, b
+    float p2 = s.p add half mul a
+    float a2 = force [s.w add half mul s.p], b
+    float p3 = s.p add half mul a2
+    float a3 = force [s.w add half mul p2], b
+    float p4 = s.p add h mul a3
+    float a4 = force [s.w add h mul p3], b
+    float k = h div 6.0
+    float w = s.w add k mul [s.p add 2.0 mul [p2 add p3] add p4]
+    float p = s.p add k mul [a add 2.0 mul [a2 add a3] add a4]
+    float tau = s.tau
+    # No further emission on the outgoing leg beyond the outer disk.
+    if [s.p ge 0.0 or s.w gt b div [outer add 12.0]] [
+        float dt = 1.0 div [1.0 add s.p] add 2.0 div [1.0 add p2]
+        dt = dt add 2.0 div [1.0 add p3] add 1.0 div [1.0 add p4]
+        tau = tau add k mul b mul dt
+    ]
+    = State [w, p, tau]
+]
+
+# More closely spaced orbits near the critical impact parameter, where
+# deflection changes rapidly. Each row spans at most five half-turns.
+int rays = 2889
+int center = 584
+int per_pi = 192
+int half_turns = 5
+int stride = 0
+# sbc:own
+ptr int offsets = null
+# sbc:own
+ptr float inverse_r = null
+# sbc:own
+ptr float times = null
+# sbc:own
+ptr float escaped = null
+# sbc:own
+ptr int steps = null
+
+fn build_row [int row, float b] int [
+    int base = offsets[row]
+    float h = pi div m.to_float per_pi
+    State s = State [0.0, 1.0, 0.0]
+    inverse_r[base] = 0.0
+    times[base] = 0.0
+    escaped[row] = 0.0
+    int j = 0
+    while [j lt stride sub 1] [
+        float last = s.w
+        s = step s, b, h
+        j = j add 1
+        inverse_r[base add j] = s.w div b
+        times[base add j] = s.tau
+        if [s.w ge 0.5 mul b] [ break ]
+        if [s.w le 0.0] [
+            escaped[row] = h mul [m.to_float [j sub 1] add last div [last sub s.w]]
+            break
+        ]
+    ]
+    steps[row] = j
+    offsets[row add 1] = base add j add 1
+    = 0
+]
+
+pub fn prepare [] int [
+    stride = per_pi mul half_turns add 1
+    inverse_r = sys.alloc [rays mul stride]
+    times = sys.alloc [rays mul stride]
+    escaped = sys.alloc rays
+    steps = sys.alloc rays
+    offsets = sys.alloc [rays add 1]
+    if [not offsets] [ = 0 ]
+    offsets[0] = 0
+    if [not inverse_r or not times or not escaped or not steps] [ = 0 ]
+    int row = 0
+    while [row lt rays] [
+        float d = m.to_float [row sub center] div 256.0
+        float b = critical add d mul m.fabs d
+        build_row row, [m.max 0.0001, b]
+        row = row add 1
+    ]
+    = 1
+]
+
+pub fn release [] int [
+    sys.free inverse_r
+    inverse_r = null
+    sys.free times
+    times = null
+    sys.free escaped
+    escaped = null
+    sys.free steps
+    steps = null
+    sys.free offsets
+    offsets = null
+    = 0
+]
+
+pub struct Hit [
+    pub float radius     # zero if no luminous surface was hit
+    pub float delay
+    pub int order        # number of prior equatorial crossings
+    pub float escape     # swept angle at infinity, zero if no sky hit
+]
+
+fn sample [ptr float field, int i, int next, float angle, float frac] float [
+    float a = m.lerp field[i], field[i add 1], angle
+    float b = m.lerp field[next], field[next add 1], angle
+    = m.lerp a, b, frac
+]
+
+# first is the swept angle to the first intersection of the ray plane
+# with the equator. Subsequent intersections are exactly pi apart.
+pub fn trace [float b, float first, bool disk] Hit [
+    float offset = m.sqrt [m.fabs [b sub critical]] mul 256.0
+    if [b lt critical] [ offset = 0.0 sub offset ]
+    float coord = m.clamp [m.to_float center add offset], 0.0, [m.to_float [rays sub 1] sub 0.00001]
+    int row = coord as int
+    float f = coord sub m.to_float row
+    if [disk] [
+        float pos = first mul m.to_float per_pi div pi
+        int j = pos as int
+        float t = pos sub m.to_float j
+        int order = 0
+        while [order lt half_turns and j lt steps[row] and j lt steps[row add 1]] [
+            int i = offsets[row] add j
+            int next = offsets[row add 1] add j
+            float u = sample inverse_r, i, next, t, f
+            if [u gt 1.0 div outer and u lt 1.0 div isco] [
+                float r = 1.0 div u
+                float delay = sample times, i, next, t, f sub r sub 2.0 mul m.log [0.5 mul r sub 1.0]
+                = Hit [r, delay, order, 0.0]
+            ]
+            j = j add per_pi
+            order = order add 1
+        ]
+    ]
+    float phi = 0.0
+    if [escaped[row] gt 0.0 and escaped[row add 1] gt 0.0] [
+        phi = m.lerp escaped[row], escaped[row add 1], f
+    ]
+    = Hit [0.0, 0.0, 0, phi]
+]

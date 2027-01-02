@@ -1,0 +1,9 @@
+# expect: a # sbc:new function must return a pointer
+# sbc:new
+extern fn posix_memalign [ptr ptr char out, long alignment, long size] int
+fn main [] int [
+    ptr ptr char slot = sys.alloc 1
+    int status = posix_memalign slot, 16, 16
+    sys.free slot
+    = status
+]

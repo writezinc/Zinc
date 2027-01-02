@@ -1,0 +1,208 @@
+# Per-interface Linux network counters. Strings are owned by this module.
+# sbc:handle
+extern fn fopen [str path, str mode] ptr char
+extern fn fclose [ptr char file] int
+# sbc:borrow
+extern fn fgets [ptr char buffer, int size, ptr char file] ptr char
+# sbc:new
+extern fn calloc [int count, int size] ptr char
+
+struct Interface [
+    # sbc:own
+    str name
+    float rx
+    float tx
+    float receive_rate
+    float transmit_rate
+    # sbc:own
+    ptr float receive_history
+    # sbc:own
+    ptr float transmit_history
+    int samples
+]
+# sbc:own
+ptr Interface current = null
+# sbc:own
+ptr Interface scratch = null
+int current_count = 0
+int cursor = 0
+
+fn network_parse_number [str text] float [
+    int length = str.len text
+    while [cursor lt length and [[str.at text, cursor lt 48] or [str.at text, cursor gt 57]]] [ cursor = cursor add 1 ]
+    float value = 0.0
+    while [cursor lt length and str.at text, cursor ge 48 and str.at text, cursor le 57] [
+        value = value mul 10.0 add [[str.at text, cursor sub 48] as float]
+        cursor = cursor add 1
+    ]
+    = value
+]
+fn release [ptr Interface list, int count] int [
+    int i = 0
+    while [i lt count] [
+        if [list[i].name] [
+            sys.free list[i].name
+            list[i].name = null
+        ]
+        if [list[i].receive_history] [
+            sys.free list[i].receive_history
+            list[i].receive_history = null
+        ]
+        if [list[i].transmit_history] [
+            sys.free list[i].transmit_history
+            list[i].transmit_history = null
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+fn store_line [str line, int index, float elapsed_ms] bool [
+    int length = str.len line
+    int colon = 0
+    while [colon lt length and str.at line, colon ne 58] [ colon = colon add 1 ]
+    if [colon eq length] [ = false ]
+    int begin = 0
+    while [begin lt colon and str.at line, begin eq 32] [ begin = begin add 1 ]
+    int end = colon
+    while [end gt begin and str.at line, [end sub 1] eq 32] [ end = end sub 1 ]
+    if [begin eq end] [ = false ]
+    str name = str.slice line, begin, end
+    if [not name] [ = false ]
+    if [str.eq name, 'lo'] [ sys.free name
+        = false ]
+    cursor = colon add 1
+    float rx = network_parse_number line
+    int field = 1
+    while [field lt 8] [ network_parse_number line
+        field = field add 1 ]
+    float tx = network_parse_number line
+    ptr float recv = sys.alloc 240
+    ptr float sent = sys.alloc 240
+    if [not recv or not sent] [
+        if [recv] [ sys.free recv ]
+        if [sent] [ sys.free sent ]
+        sys.free name
+        = false
+    ]
+    scratch[index].name = name
+    scratch[index].rx = rx
+    scratch[index].tx = tx
+    scratch[index].receive_rate = 0.0
+    scratch[index].transmit_rate = 0.0
+    scratch[index].receive_history = recv
+    scratch[index].transmit_history = sent
+    scratch[index].samples = 0
+    int previous = 0
+    while [previous lt current_count] [
+        if [str.eq current[previous].name, name] [
+            int samples = current[previous].samples
+            int j = 0
+            while [j lt samples] [
+                recv[j] = current[previous].receive_history[j]
+                sent[j] = current[previous].transmit_history[j]
+                j = j add 1
+            ]
+            scratch[index].samples = samples
+            if [elapsed_ms gt 0.0] [
+                if [rx ge current[previous].rx] [ scratch[index].receive_rate = [[rx sub current[previous].rx] mul 1000.0] div elapsed_ms div 1024.0 ]
+                if [tx ge current[previous].tx] [ scratch[index].transmit_rate = [[tx sub current[previous].tx] mul 1000.0] div elapsed_ms div 1024.0 ]
+            ]
+            previous = current_count
+        ] else [ previous = previous add 1 ]
+    ]
+    int samples = scratch[index].samples
+    if [samples eq 240] [
+        int j = 1
+        while [j lt 240] [
+            recv[j sub 1] = recv[j]
+            sent[j sub 1] = sent[j]
+            j = j add 1
+        ]
+        samples = 239
+    ]
+    recv[samples] = scratch[index].receive_rate
+    sent[samples] = scratch[index].transmit_rate
+    scratch[index].samples = samples add 1
+    = true
+]
+
+# Retains the last successful snapshot if /proc/net/dev cannot be opened.
+pub fn sample [float elapsed_ms] int [
+    if [not current] [ current = sys.alloc 1024 ]
+    if [not scratch] [ scratch = sys.alloc 1024 ]
+    if [not current or not scratch] [ = 0 ]
+    ptr char file = fopen '/proc/net/dev', 'r'
+    if [not file] [ = 0 ]
+    ptr char buffer = calloc 8192, 1
+    # sbc:trust
+    if [not buffer] [ fclose file
+        = 0 ]
+    int count = 0
+    while [fgets buffer, 8192, file] [
+        if [count lt 1024 and store_line [buffer as str], count, elapsed_ms] [ count = count add 1 ]
+    ]
+    sys.free buffer
+    # sbc:trust
+    fclose file
+    release current, current_count
+    ptr Interface swap = current
+    current = scratch
+    scratch = swap
+    current_count = count
+    = 1
+]
+pub fn count [] int [ = current_count ]
+pub fn find [str name] int [
+    int i = 0
+    while [i lt current_count] [
+        if [str.eq current[i].name, name] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+pub fn name [int index] str [
+    if [index lt 0 or index ge current_count] [ = null ]
+    = current[index].name
+]
+pub fn rx_rate [int index] float [
+    if [index lt 0 or index ge current_count] [ = 0.0 ]
+    = current[index].receive_rate
+]
+pub fn tx_rate [int index] float [
+    if [index lt 0 or index ge current_count] [ = 0.0 ]
+    = current[index].transmit_rate
+]
+pub fn rx_total [int index] float [
+    if [index lt 0 or index ge current_count] [ = 0.0 ]
+    = current[index].rx
+]
+pub fn tx_total [int index] float [
+    if [index lt 0 or index ge current_count] [ = 0.0 ]
+    = current[index].tx
+]
+pub fn history_count [int index] int [
+    if [index lt 0 or index ge current_count] [ = 0 ]
+    = current[index].samples
+]
+pub fn rx_history [int index, int sample] float [
+    if [index lt 0 or index ge current_count] [ = 0.0 ]
+    if [sample lt 0 or sample ge current[index].samples] [ = 0.0 ]
+    = current[index].receive_history[sample]
+]
+pub fn tx_history [int index, int sample] float [
+    if [index lt 0 or index ge current_count] [ = 0.0 ]
+    if [sample lt 0 or sample ge current[index].samples] [ = 0.0 ]
+    = current[index].transmit_history[sample]
+]
+pub fn cleanup [] int [
+    if [current] [ release current, current_count
+        sys.free current ]
+    if [scratch] [
+        sys.free scratch
+        scratch = null
+    ]
+    current = null
+    scratch = null
+    current_count = 0
+    = 0
+]

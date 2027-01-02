@@ -1,0 +1,6 @@
+int counter = 10
+
+fn main [] int [
+    counter = counter add 32
+    = counter
+]

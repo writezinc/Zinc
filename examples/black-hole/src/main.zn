@@ -1,0 +1,869 @@
+use './embedding' as funnel
+use './display' as display
+use './torus' as gas
+use './kerr' as kr
+use 'zinc-x11' as x11
+use 'zinc-time' as clock
+use 'zinc-math' as m
+use './render' as render
+use './checks' as checks
+use './debug' as hud
+
+int width = 1280
+int height = 720
+float tilt = 85.0
+float roll = 9.0
+float span = 55.0
+bool falling = false
+float yaw = 1.52
+float saved_rate = 24.0
+float longitude = 0.0
+float observer_r = 0.0
+float speed_r = 0.0
+bool travel_test = false
+bool fall_test = false
+bool ring_test = false
+bool equator_test = false
+float exposure = 1.1
+float rate = 24.0
+float elapsed = 285.0
+bool disk = true
+bool shifts = true
+bool paused = false
+bool debug = true
+bool fast = false
+int spin = 0
+float spin_repeat = 0.0
+bool dragging = false
+bool gpu = false
+int field = 2
+
+fn help [] int [
+    io.print 'Black hole  /  Schwarzschild and Kerr ray tracing in Zinc'
+    io.print 'Drag or use the arrows to tilt and roll. E closer, C farther. Scroll or W/S for optical zoom.'
+    io.print 'F free fall   I equatorial plunge   Left/Right look around   Space pause   1-7 exit'
+    io.print 'K Kerr toggle   Hold A/Z to decrease/increase spin   V reverse   G frame dragging   --spin -95..95'
+    io.print '1 oblique   2 polar   3 edge   4 close   5 sky   6 near   7 far   R reset'
+    io.print 'Space pause   , / . slower / faster   - / = exposure'
+    io.print 'F3 debug   Q fast mode   P screenshot   D disk   B frequency shifts   Esc quit'
+    io.print 'Hold H for controls   T volume   M field   N spectrum   L curvature / space / sky / off'
+    io.print 'Optional prefixes  --overlay  --lattice  --gpu  --volume  --workers 1..12  before --spin'
+    io.print 'Options  --check    --bench    --sweep    --flight    --plunge    --equator    --ring    --snapshot FILE (1-7)    --sequence PREFIX COUNT (1-7)'
+    = 0
+]
+
+fn preset [int n] int [
+    if [falling] [
+        rate = saved_rate
+        paused = false
+    ]
+    falling = false
+    render.fall_view false, 0.0, 0.0
+    observer_r = 0.0
+    speed_r = 0.0
+    tilt = 85.0
+    roll = 9.0
+    span = 55.0
+    disk = true
+    if [n eq 2] [
+        tilt = 0.0
+        roll = 0.0
+        span = 96.0
+    ]
+    if [n eq 3] [
+        tilt = 88.0
+        roll = 0.0
+        span = 48.0
+    ]
+    if [n eq 4] [
+        tilt = 82.0
+        roll = 15.0
+        span = 30.0
+    ]
+    if [n eq 5] [
+        disk = false
+        span = 33.0
+    ]
+    if [n ge 6] [
+        observer_r = 12.0
+        if [n eq 7] [ observer_r = 120.0 ]
+        span = 2.0 mul observer_r
+        tilt = 65.0
+        roll = 0.0
+        disk = false
+    ]
+    render.observer observer_r
+    = 0
+]
+
+# Consume a heap string and return its extended replacement.
+fn with_value [str prefix, float value, str suffix] str [
+    float rounded = m.floor [value mul 10.0 add 0.5] div 10.0
+    if [falling and value lt 1.0] [ rounded = value ]
+    str number = float.str rounded
+    str joined = str.concat prefix, number
+    str result = str.concat joined, suffix
+    sys.free prefix
+    sys.free number
+    sys.free joined
+    = result
+]
+
+fn title [] int [
+    str state = 'Black hole  |  Schwarzschild  |  K Kerr   A/Z spin   G dragging   F3 debug'
+    if [spin ne 0] [ state = 'Black hole  |  Kerr  |  A/Z spin   K switch   G frame dragging' ]
+    if [fast] [ state = 'Black hole  |  Fast mode  |  Q full resolution' ]
+    if [not shifts] [ state = 'Black hole  |  Frequency shifts off  |  B restore' ]
+    if [not disk] [ state = 'Black hole  |  Sky only  |  D restore disk' ]
+    if [observer_r gt 0.0] [ state = 'Black hole  |  E closer   C farther   A/Z spin' ]
+    if [paused] [ state = 'Black hole  |  Paused  |  Space resume' ]
+    if [falling] [
+        state = 'Free fall  |  OUTSIDE   Left/Right look'
+        if [observer_r le kr.horizon] [ state = 'Free fall  |  INSIDE HORIZON' ]
+        if [observer_r le kr.cauchy []] [ state = 'Free fall  |  BELOW INNER HORIZON' ]
+        if [paused] [ state = str.concat state, '   PAUSED' ]
+    ]
+    str line = str.concat state, '  |  Spin '
+    # sbc:trust
+    if [falling and paused] [ sys.free state ]
+    str value = float.str kr.a
+    str joined = str.concat line, value
+    sys.free line
+    sys.free value
+    line = str.concat joined, '  |  '
+    sys.free joined
+    line = with_value line, tilt, ' deg    '
+    if [observer_r gt 0.0] [
+        line = with_value line, observer_r, ' rg observer    '
+        line = with_value line, [114.591559026 mul m.atan2 span, [2.0 mul observer_r]], ' deg FOV    '
+    ] else [ line = with_value line, span, ' rg across    ' ]
+    if [falling and observer_r lt kr.horizon add 0.75] [ line = with_value line, [rate mul kr.playback observer_r, [m.cos [tilt mul 0.0174532925199433]]], ' proper tg/s' ]
+    else [ line = with_value line, rate, ' tg/s' ]
+    str caption = str.concat line, '    |    Hold H for controls'
+    x11.set_title caption
+    sys.free caption
+    sys.free line
+    = 0
+]
+
+# Return true only when the ray-to-surface map needs rebuilding.
+fn controls [float dt] bool [
+    bool was_falling = falling
+    int previous_model = gas.mode
+    float last_gain = exposure
+    int old_grid = render.grid
+    int previous_band = gas.band
+    if [x11.key_hit 108] [ render.grid = [render.grid add 1] mod 4 ]
+    if [x11.key_hit 110] [
+        gas.select_band [[gas.band add 1] mod 10]
+        gas.configure kr.a, field
+        disk = true
+    ]
+    if [x11.key_hit 116] [
+        if [gas.mode gt 0] [ gas.configure kr.a, 0 ]
+        else [ gas.configure kr.a, field ]
+        disk = true
+    ]
+    if [x11.key_hit 109] [
+        field = [field mod 3] add 1
+        gas.configure kr.a, field
+        disk = true
+    ]
+    float old_yaw = yaw
+    float old_tilt = tilt
+    float old_roll = roll
+    float old_span = span
+    float old_radius = observer_r
+    bool old_disk = disk
+    bool old_shifts = shifts
+    bool old_fast = fast
+    int old_spin = spin
+    int n = 1
+    while [n le 7] [
+        if [x11.key_hit [48 add n]] [ preset n ]
+        n = n add 1
+    ]
+    if [x11.key_hit 114] [
+        preset 1
+        gas.configure 0.0, 0
+        render.grid = 0
+        gas.select_band 0
+        exposure = 1.1
+        elapsed = 285.0
+        rate = 24.0
+        paused = false
+        shifts = true
+        fast = false
+        spin = 0
+        dragging = false
+    ]
+    bool ring = x11.key_hit 105
+    bool restart = ring or x11.key_hit 102
+    if [restart] [
+        if [not falling] [ saved_rate = rate ]
+        falling = true
+        paused = false
+        dragging = false
+        longitude = 0.0
+        observer_r = 6.0
+        elapsed = 285.0
+        tilt = 65.0
+        if [ring] [ tilt = 90.0 ]
+        yaw = 1.52
+        if [ring] [ yaw = 0.0 sub yaw ]
+        if [spin lt 0] [ yaw = 0.0 sub yaw ]
+        roll = 0.0
+        span = 16.0
+        rate = 1.0
+        if [spin eq 0] [ spin = 90 ]
+        shifts = true
+    ]
+    if [not falling] [
+        if [x11.key_hit 107] [
+            if [spin eq 0] [ spin = 90 ] else [ spin = 0 ]
+            dragging = spin ne 0 and gas.mode eq 0
+        ]
+        # Single taps keep their 0.05 increment. A held key continues
+        # independently of desktop auto-repeat and presentation speed.
+        int direction = 5 mul [[x11.key_hit 122] sub [x11.key_hit 97]]
+        int held = [x11.key_down 122] sub [x11.key_down 97]
+        if [direction ne 0] [ spin_repeat = 0.24 ]
+        else [
+            if [held ne 0] [
+                spin_repeat = spin_repeat sub dt
+                while [spin_repeat le 0.0] [
+                    direction = direction add held
+                    spin_repeat = spin_repeat add 0.016666666666667
+                ]
+            ]
+        ]
+        spin = m.clamp_int [spin add direction], [0 sub 95], 95
+        if [x11.key_hit 118] [ spin = 0 sub spin ]
+    ]
+    if [gas.mode gt 0 and previous_model eq 0] [ dragging = false ]
+    if [x11.key_hit 103] [ dragging = not dragging ]
+    if [spin ne old_spin] [
+        kr.set_spin [m.to_float spin div 100.0]
+        if [gas.mode eq 0 and not falling and old_spin eq 0 and spin ne 0] [ dragging = true ]
+    ]
+    if [x11.key_hit 113] [ fast = not fast ]
+    if [x11.key_hit 448] [ debug = not debug ]   # F3
+    if [x11.key_hit 32] [ paused = not paused ]
+    if [x11.key_hit 100] [ disk = not disk ]
+    if [x11.key_hit 98] [ shifts = not shifts ]
+    if [falling] [
+        if [x11.key_hit 44] [ rate = m.max 0.0625, [rate mul 0.5] ]
+        if [x11.key_hit 46] [ rate = m.min 4.0, [rate mul 2.0] ]
+    ] else [
+        if [x11.key_hit 44] [ rate = m.max 1.5, [rate mul 0.5] ]
+        if [x11.key_hit 46] [ rate = m.min 192.0, [rate mul 2.0] ]
+    ]
+    if [x11.key_hit 45] [ exposure = m.max 0.04, [exposure div 1.25] ]
+    if [x11.key_hit 61] [ exposure = m.min 8.0, [exposure mul 1.25] ]
+    if [falling] [
+        yaw = yaw add dt mul 1.5 mul m.to_float [[x11.key_down x11.key_arrow_right] sub [x11.key_down x11.key_arrow_left]]
+        if [observer_r le kr.endpoint_r []] [ paused = true ]
+        if [not paused] [
+            float floor_r = kr.endpoint_r []
+            float step = dt mul rate
+            step = step mul kr.playback observer_r, [m.cos [tilt mul 0.0174532925199433]]
+            kr.Rain fall = kr.advance [kr.Rain [observer_r, elapsed, longitude]], [m.cos [tilt mul 0.0174532925199433]], step
+            if [fall.r le floor_r] [ paused = true ]
+            span = span mul [fall.r div observer_r]
+            observer_r = fall.r
+            elapsed = fall.time
+            longitude = fall.psi
+        ]
+        render.observer observer_r
+    ] else [
+        if [x11.key_down x11.key_arrow_up] [ tilt = tilt sub dt mul 35.0 ]
+        if [x11.key_down x11.key_arrow_down] [ tilt = tilt add dt mul 35.0 ]
+        if [x11.key_down x11.key_arrow_left] [ roll = roll add dt mul 45.0 ]
+        if [x11.key_down x11.key_arrow_right] [ roll = roll sub dt mul 45.0 ]
+        # Integrate velocity in log radius. The analytic integral of the
+        # exponential response keeps travel independent of polling frequency.
+        int axis = [x11.key_down 99] sub [x11.key_down 101]
+        if [axis ne 0 or speed_r ne 0.0] [
+            if [observer_r eq 0.0] [
+                # Match the width of the distant view when entering travel.
+                observer_r = 120.0
+                render.observer observer_r
+            ]
+            float desired = 0.72 mul m.to_float axis
+            float decay = m.exp [0.0 sub 14.0 mul dt]
+            float change = [speed_r sub desired] mul [1.0 sub decay]
+            float displacement = desired mul dt add change div 14.0
+            speed_r = speed_r sub change
+            float radius = m.clamp [observer_r mul m.exp displacement], 12.0, 240.0
+            if [radius eq 12.0 or radius eq 240.0 or [axis eq 0 and m.fabs speed_r lt 0.001]] [ speed_r = 0.0 ]
+            span = span mul [radius div observer_r]
+            observer_r = radius
+            render.observer radius
+        ]
+    ]
+    if [x11.key_down 119] [ span = span mul m.exp [0.0 sub dt] ]
+    if [x11.key_down 115] [ span = span mul m.exp dt ]
+    if [x11.mouse_hit 4] [ span = span div 1.10 ]
+    if [x11.mouse_hit 5] [ span = span mul 1.10 ]
+    if [x11.mouse_hit 1 and x11.mouse_down 1] [ x11.grab [] ]
+    if [not x11.mouse_down 1] [ x11.release [] ]
+    if [x11.grabbed []] [
+        if [falling] [ yaw = yaw add 0.005 mul m.to_float [x11.mouse_dx []] ]
+        else [
+            tilt = tilt add 0.12 mul m.to_float [x11.mouse_dy []]
+            roll = roll sub 0.15 mul m.to_float [x11.mouse_dx []]
+        ]
+    ]
+    # A razor-thin disk viewed exactly edge-on has a degenerate projection.
+    if [not falling] [ tilt = m.clamp tilt, 0.0, 89.5 ]
+    if [observer_r gt 0.0] [ span = m.clamp span, [observer_r mul 0.125], [observer_r mul 3.0] ]
+    else [ span = m.clamp span, 15.0, 120.0 ]
+    if [falling] [ render.fall_view true, yaw, longitude ]
+    # Only the orbital embedding can change without retracing the scene.
+    bool retrace = old_grid ne render.grid and [falling or old_grid gt 1 or render.grid gt 1]
+    = retrace or previous_band ne gas.band or previous_model ne gas.mode or [gas.mode gt 0 and last_gain ne exposure] or restart or was_falling ne falling or old_yaw ne yaw or old_radius ne observer_r or old_tilt ne tilt or old_roll ne roll or old_span ne span or old_disk ne disk or old_shifts ne shifts or old_fast ne fast or spin ne old_spin
+]
+
+fn interactive [] int [
+    help []
+    title []
+    int last = clock.now_ms []
+    int shown = last
+    bool preview = false
+    bool refining = false
+    bool tracing = false
+    bool queued = true
+    float deadline = 0.0
+    bool first = true
+    int now = 0
+    int last_title = 0
+    float dt = 0.0
+    float old_exposure = exposure
+    float old_rate = rate
+    bool moving = false
+    bool old_pause = false
+    bool old_debug = debug
+    bool still = false
+    bool old_dragging = dragging
+    int changed = 0
+    float previous_time = elapsed
+    int prior_spin = spin
+    int client_w = width
+    int client_h = height
+    bool guide = false
+    while [x11.poll []] [
+        bool resized = client_w ne x11.window_width [] or client_h ne x11.window_height []
+        client_w = x11.window_width []
+        client_h = x11.window_height []
+        int old_grid = render.grid
+        bool old_guide = guide
+        guide = x11.key_down 104 ne 0
+        if [x11.key_hit x11.key_escape] [ break ]
+        now = clock.now_ms []
+        dt = m.to_float [now sub last] div 1000.0
+        last = now
+        old_dragging = dragging
+        old_debug = debug
+        old_pause = paused
+        old_exposure = exposure
+        old_rate = rate
+        if [x11.key_hit 112 and not first] [ screenshot [] ]
+        prior_spin = spin
+        moving = controls [m.min dt, 0.08]
+        if [old_pause ne paused or [moving and now sub last_title ge 50] or old_rate ne rate or prior_spin ne spin or [last_title lt changed and not moving]] [
+            title []
+            last_title = now
+        ]
+        if [not paused and not falling] [ elapsed = elapsed add dt mul rate ]
+        if [x11.key_hit 114 or x11.key_hit 102 or x11.key_hit 105] [
+            previous_time = elapsed
+            hud.reset_angles []
+        ]
+        bool redraw = false
+        if [moving] [
+            queued = true
+            changed = now
+        ]
+        # Coalesce controls during a preview pass. Always finish one preview
+        # before starting the latest request so continuous input cannot starve it.
+        if [queued and refining] [
+            int stopped = render.cancel []
+            if [stopped lt 0] [ = 1 ]
+            if [not stopped] [
+                clock.sleep_ms 1
+                continue
+            ]
+            refining = false
+        ]
+        if [queued and not tracing] [
+            render.parameters elapsed, exposure
+            if [not render.begin_map tilt, roll, span, disk, shifts, true, fast] [ = 1 ]
+            queued = false
+            tracing = true
+        ]
+        if [tracing] [
+            int status = render.finish falling
+            if [status lt 0] [ = 1 ]
+            if [not status] [
+                clock.sleep_ms 1
+                continue
+            ]
+            tracing = false
+            preview = true
+            redraw = true
+        ] else [
+            if [preview and not refining and now sub changed ge 100] [
+                render.parameters elapsed, exposure
+                if [not render.begin_map tilt, roll, span, disk, shifts, false, fast] [ = 1 ]
+                refining = true
+            ]
+            if [refining] [
+                int ready = render.finish false
+                if [ready lt 0] [ = 1 ]
+                if [ready] [
+                    refining = false
+                    preview = false
+                    redraw = true
+                ]
+            ]
+        ]
+        still = [paused or [render.grid eq 2 and not falling and not dragging] or [gas.mode gt 0 and not falling and not dragging] or [not disk and [not dragging or spin eq 0]]] and not moving
+        if [still] [ hud.idle [] ]
+        if [not redraw] [
+            if [[still or [refining and not dragging]] and old_guide eq guide and old_grid eq render.grid and old_exposure eq exposure and old_debug eq debug and old_pause eq paused and old_dragging eq dragging] [
+                # Refresh an exposed window without recomputing the frame.
+                if [resized or now sub shown ge 250] [
+                    display.present []
+                    shown = now
+                ]
+                clock.sleep_ms 16
+                continue
+            ]
+        ]
+        first = false
+        # Pipeline only a newly completed mesh. Refinement reuses the last image.
+        float displayed_spin = render.view_spin
+        if [redraw and preview and not refining and [queued or [not still and now sub changed lt 100]]] [
+            render.parameters elapsed, exposure
+            if [not render.begin_map tilt, roll, span, disk, shifts, true, fast] [ = 1 ]
+            queued = false
+            tracing = true
+        ]
+        # The HUD, exposure and drag diagram must match the completed
+        # rays even if another spin value was requested in the meantime.
+        float target = kr.a
+        if [displayed_spin ne target] [ kr.set_spin displayed_spin ]
+        int mode = render.view_grid
+        if [not render.view_rain and mode le 1 and render.grid le 1] [ mode = render.grid ]
+        display.prepare [not guide and mode eq 0]
+        if [render.draw [x11.pixels []], elapsed, exposure] [ = 1 ]
+        if [mode eq 1 and not render.view_rain] [
+            funnel.draw [x11.pixels []], render.view_ci, render.view_si, render.view_cr, render.view_sr, render.view_span, debug
+        ]
+        hud.advance [elapsed sub previous_time]
+        previous_time = elapsed
+        if [dragging] [ hud.diagram [x11.pixels []], width ]
+        if [debug] [ hud.draw [x11.pixels []], width, preview, fast, [still and paused], [still and not disk] ]
+        if [render.view_rain and debug] [ hud.horizon_label [x11.pixels []], width, render.view_radius, paused ]
+        hud.guide [x11.pixels []], guide, mode, render.view_rain, render.view_model, [display.active []], debug
+        if [displayed_spin ne target] [ kr.set_spin target ]
+        # Resolve lighting before the deadline. The next mesh can run
+        # during both the remaining wait and X11 transfer. Preserve phase
+        # across small overruns, but never burst after a long idle interval.
+        int ready_at = clock.now_ms []
+        if [deadline lt m.to_float ready_at sub 8.0] [ deadline = m.to_float ready_at ]
+        int wait_ms = [deadline sub m.to_float ready_at add 0.5] as int
+        if [wait_ms gt 0] [ clock.sleep_ms wait_ms ]
+        display.present []
+        shown = clock.now_ms []
+        if [not still] [ hud.submitted shown ]
+        deadline = deadline add 1000.0 div 60.0
+    ]
+    = 0
+]
+
+fn positive [str s] int [
+    int i = 0
+    int n = 0
+    if [str.len s gt 5] [ = 0 ]
+    while [i lt str.len s] [
+        int digit = str.at s, i sub 48
+        if [digit lt 0 or digit gt 9] [ = 0 ]
+        n = n mul 10 add digit
+        i = i add 1
+    ]
+    = n
+]
+
+# Write P6 frames directly, without an X display. Reuse the pixel buffer.
+fn write_frame [str path, ptr int pixels, bytes file, int offset] int [
+    int color = 0
+    int j = 0
+    while [j lt width mul height] [
+        color = pixels[j]
+        bytes.set file, offset, [color shr 16]
+        bytes.set file, [offset add 1], [[color shr 8] band 255]
+        bytes.set file, [offset add 2], [color band 255]
+        offset = offset add 3
+        j = j add 1
+    ]
+    = fs.write_bytes path, file
+]
+
+fn frame_buffer [] bytes [
+    str header = str.concat 'P6', ' '
+    header = with_value header, width, ' '
+    header = with_value header, height, ' 255 '
+    int offset = str.len header
+    bytes file = bytes.alloc [offset add 3 mul width mul height]
+    if [file] [
+        int i = 0
+        while [i lt offset] [
+            bytes.set file, i, [str.at header, i]
+            i = i add 1
+        ]
+    ]
+    sys.free header
+    = file
+]
+
+fn frame_name [str prefix, int i] str [
+    str number = int.str i
+    str stem = str.concat prefix, number
+    str name = str.concat stem, '.ppm'
+    sys.free number
+    sys.free stem
+    = name
+]
+
+int next_shot = 1
+
+fn screenshot [] int [
+    bytes file = frame_buffer []
+    if [not file] [ = 1 ]
+    str name = frame_name 'black-hole-', next_shot
+    while [fs.exists name] [
+        sys.free name
+        next_shot = next_shot add 1
+        name = frame_name 'black-hole-', next_shot
+    ]
+    ptr int image = display.capture []
+    int ok = 0
+    if [image] [ ok = write_frame name, image, file, [bytes.len file sub width mul height mul 3] ]
+    # sbc:trust
+    if [image ne x11.pixels []] [ sys.free image ]
+    if [ok] [ io.print 'Saved [name]' ]
+    else [ io.print 'Could not write [name]' ]
+    sys.free name
+    bytes.free file
+    = 1 sub ok
+]
+
+fn export_frames [str path, int frames, bool sequence] int [
+    render.parameters elapsed, exposure
+    if [not render.camera tilt, roll, span, disk, shifts, false, fast] [ = 1 ]
+    ptr int pixels = sys.alloc [width mul height]
+    if [not pixels] [ = 1 ]
+    bytes file = frame_buffer []
+    if [not file] [
+        sys.free pixels
+        = 1
+    ]
+    int offset = bytes.len file sub width mul height mul 3
+    int i = 0
+    int ok = 1
+    while [i lt frames] [
+        if [render.draw pixels, elapsed, exposure] [ = 1 ]
+        if [sequence] [
+            str name = frame_name path, i
+            ok = write_frame name, pixels, file, offset
+            sys.free name
+        ] else [
+            ok = write_frame path, pixels, file, offset
+        ]
+        if [not ok] [ break ]
+        elapsed = elapsed add rate div 30.0
+        i = i add 1
+    ]
+    sys.free pixels
+    bytes.free file
+    = 1 sub ok
+]
+
+fn main [int argc, ptr str argv] int [
+    int frames = 0
+    bool bench = false
+    bool sequence = false
+    while [argc gt 1] [
+        int consumed = 1
+        if [str.eq argv[1], '--workers'] [
+            if [argc lt 3] [ = 2 ]
+            int lanes = positive argv[2]
+            if [lanes lt 1 or lanes gt 12] [
+                io.print 'Choose 1 to 12 workers.'
+                = 2
+            ]
+            render.workers lanes
+            consumed = 2
+        ] else [
+            if [str.eq argv[1], '--gpu'] [ gpu = true ]
+            else [
+                if [str.eq argv[1], '--overlay' or str.eq argv[1], '--lattice'] [
+                    render.grid = 1
+                    if [str.eq argv[1], '--lattice'] [ render.grid = 2 ]
+                ]
+                else [
+                    if [not str.eq argv[1], '--volume'] [ break ]
+                    gas.configure kr.a, field
+                ]
+            ]
+        ]
+        int k = 1
+        while [k lt argc sub consumed] [
+            argv[k] = argv[k add consumed]
+            k = k add 1
+        ]
+        argc = argc sub consumed
+    ]
+    if [argc gt 2] [
+        if [str.eq argv[1], '--spin'] [
+            str raw = argv[2]
+            int direction = 1
+            if [str.starts raw, '-'] [
+                direction = 0 sub 1
+                raw = str.slice raw, 1, [str.len raw]
+            ]
+            spin = positive raw
+            bool invalid = spin gt 95 or [spin eq 0 and not str.eq raw, '0']
+            # sbc:trust
+            if [direction lt 0] [ sys.free raw ]
+            if [invalid] [
+                io.print 'Use --spin with an integer from -95 to 95.'
+                = 2
+            ]
+            spin = spin mul direction
+            dragging = spin ne 0 and gas.mode eq 0
+            kr.set_spin [m.to_float spin div 100.0]
+            int offset = 1
+            while [offset lt argc sub 2] [
+                argv[offset] = argv[offset add 2]
+                offset = offset add 1
+            ]
+            argc = argc sub 2
+        ]
+    ]
+    if [argc gt 1] [
+        travel_test = str.eq argv[1], '--flight'
+        ring_test = str.eq argv[1], '--ring'
+        equator_test = str.eq argv[1], '--equator'
+        fall_test = ring_test or equator_test or str.eq argv[1], '--plunge'
+        if [fall_test or travel_test or str.eq argv[1], '--sweep'] [
+            if [not render.prepare width, height] [ = 1 ]
+            int status = motion_test []
+            render.release []
+            = status
+        ]
+        if [str.eq argv[1], '--check'] [ = checks.run [] ]
+        if [str.eq argv[1], '--help'] [ = help [] ]
+        int view_arg = 3
+        if [str.eq argv[1], '--bench' and argc eq 2] [
+            frames = 1
+            bench = true
+        ]
+        if [str.eq argv[1], '--snapshot' and argc ge 3] [ frames = 1 ]
+        if [str.eq argv[1], '--sequence' and argc ge 4] [
+            frames = positive argv[3]
+            sequence = true
+            view_arg = 4
+        ]
+        if [frames eq 0 or argc gt view_arg add 1] [
+            help []
+            = 2
+        ]
+        if [argc gt view_arg] [
+            int view = positive argv[view_arg]
+            if [view lt 1 or view gt 7] [
+                help []
+                = 2
+            ]
+            preset view
+        ]
+    ]
+    int result = 1
+    if [render.prepare width, height] [
+        if [bench] [ result = benchmark [] ]
+        else [
+            if [frames gt 0] [ result = export_frames argv[2], frames, sequence ]
+            else [
+                # Open the display only in the UI process.
+                if [x11.open width, height, 1, 'Black hole'] [
+                    if [gpu] [
+                        if [not display.enable []] [ io.print 'OpenGL unavailable. Using X11.' ]
+                    ]
+                    if [hud.prepare []] [
+                        result = interactive []
+                        hud.release []
+                    ]
+                ]
+            ]
+        ]
+    ]
+    if [result ne 0] [ io.print 'Could not initialize the display, render the frame or write the output file.' ]
+    render.release []
+    display.release []
+    x11.close []
+    = result
+]
+
+# Benchmark the same simulated interval regardless of display speed.
+fn benchmark [] int [
+    ptr int pixels = sys.alloc [width mul height]
+    if [not pixels] [ = 1 ]
+    int begin = clock.now_ms []
+    render.parameters elapsed, exposure
+    if [not render.camera tilt, roll, span, disk, shifts, false, fast] [ = 1 ]
+    int mapping = clock.now_ms [] sub begin
+    int i = 0
+    while [i lt 5] [
+        if [render.draw pixels, elapsed, exposure] [ = 1 ]
+        i = i add 1
+    ]
+    begin = clock.now_ms []
+    i = 0
+    int t1 = render.emission_ms
+    int t2 = render.bloom_ms
+    int t3 = render.compose_ms
+    while [i lt 120] [
+        if [render.draw pixels, elapsed, exposure] [ = 1 ]
+        elapsed = elapsed add 0.8
+        i = i add 1
+    ]
+    int duration = clock.now_ms [] sub begin
+    float ms = m.to_float duration div 120.0
+    float fps = 120000.0 div m.to_float duration
+    io.print '1280x720, 120 frames, no display or file I/O'
+    io.print 'Full camera rebuild [mapping] ms'
+    io.print 'Render [ms] ms/frame   [fps] fps'
+    float a = m.to_float [render.emission_ms sub t1] div 120.0
+    float b = m.to_float [render.bloom_ms sub t2] div 120.0
+    float c = m.to_float [render.compose_ms sub t3] div 120.0
+    int hits = render.samples []
+    io.print 'Disk [a]   glare [b]   display [c]   disk samples [hits]'
+    begin = clock.now_ms []
+    i = 0
+    while [i lt 16] [
+        float angle = 77.0 add m.to_float i mul 0.5
+        render.parameters elapsed, exposure
+        if [not render.camera angle, roll, span, disk, shifts, true, fast] [ = 1 ]
+        if [render.draw pixels, elapsed, exposure] [ = 1 ]
+        i = i add 1
+    ]
+    ms = m.to_float [clock.now_ms [] sub begin] div 16.0
+    io.print 'Camera in motion [ms] ms/frame'
+    float initial = kr.a
+    begin = clock.now_ms []
+    i = 0
+    while [i lt 32] [
+        kr.set_spin [0.90 sub 0.05 mul m.to_float i]
+        render.parameters elapsed, exposure
+        if [not render.camera [85.0 sub m.to_float i], roll, span, disk, shifts, true, true] [ = 1 ]
+        if [render.draw pixels, elapsed, exposure] [ = 1 ]
+        i = i add 1
+    ]
+    ms = m.to_float [clock.now_ms [] sub begin] div 32.0
+    io.print 'Spin and camera sweep [ms] ms/frame'
+    kr.set_spin initial
+    render.parameters elapsed, exposure
+    if [not render.camera tilt, roll, span, disk, shifts, false, true] [ = 1 ]
+    begin = clock.now_ms []
+    i = 0
+    while [i lt 120] [
+        if [render.draw pixels, elapsed, exposure] [ = 1 ]
+        elapsed = elapsed add 0.8
+        i = i add 1
+    ]
+    ms = m.to_float [clock.now_ms [] sub begin] div 120.0
+    io.print 'Fast mode including scaling [ms] ms/frame'
+    sys.free pixels
+    = 0
+]
+
+fn sweep_frame [int i] int [
+    float t = m.to_float i mul 0.035
+    if [fall_test] [
+        if [spin eq 0] [ kr.set_spin 0.9 ]
+        float angle = 65.0
+        if [ring_test or equator_test] [ angle = 90.0 ]
+        float ci = m.cos [angle mul 0.0174532925199433]
+        kr.Rain sample = kr.Rain [6.0, 285.0, 0.0]
+        float target = 6.0 sub [6.0 sub kr.endpoint_r []] mul [m.to_float i div 179.0]
+        if [ring_test] [ target = kr.endpoint_r [] ]
+        while [sample.r gt target and sample.r gt kr.endpoint_r []] [
+            sample = kr.advance sample, ci, 0.005
+        ]
+        render.observer sample.r
+        float look = 1.52 add 1.7 mul m.sin [t mul 2.0]
+        if [equator_test] [ look = 0.0 sub look ]
+        if [ring_test] [ look = t ]
+        if [kr.a lt 0.0] [ look = 0.0 sub look ]
+        render.fall_view true, look, sample.psi
+        render.parameters sample.time, exposure
+        = render.begin_map angle, 0.0, [sample.r mul 16.0 div 6.0], disk, shifts, true, false
+    ]
+    kr.set_spin [0.95 mul m.cos t]
+    render.parameters [elapsed add m.to_float i mul 0.4], exposure
+    if [travel_test] [
+        float radius = 12.0 mul m.exp [1.49786613678 mul [1.0 add m.cos t]]
+        render.observer radius
+        = render.begin_map [65.0 add 12.0 mul m.sin t], [9.0 mul m.sin t], [2.0 mul radius], disk, shifts, true, false
+    ]
+    = render.begin_map [64.0 add 24.0 mul m.cos t], [18.0 mul m.sin t], [55.0 add 12.0 mul m.sin t], disk, shifts, true, false
+]
+
+# Simultaneous motion, including moves through zero spin and near the
+# equatorial plane. Report frame time distribution rather than just FPS.
+fn motion_test [] int [
+    ptr int pixels = sys.alloc [width mul height]
+    ptr int times = sys.alloc 180
+    if [not pixels or not times] [ = 1 ]
+    int i = 0
+    int late = 0
+    int total = 0
+    if [not sweep_frame 0] [ = 1 ]
+    while [i lt 180] [
+        int start = clock.now_ms []
+        if [render.finish true ne 1] [ = 1 ]
+        # Use the same two-buffer pipeline as the interactive display.
+        if [i lt 179] [
+            if [not sweep_frame [i add 1]] [ = 1 ]
+        ]
+        if [render.draw pixels, [elapsed add m.to_float i mul 0.4], exposure] [ = 1 ]
+        int duration = clock.now_ms [] sub start
+        if [duration gt 16] [ late = late add 1 ]
+        total = total add duration
+        int j = i
+        while [j gt 0] [
+            if [times[j sub 1] le duration] [ break ]
+            times[j] = times[j sub 1]
+            j = j sub 1
+        ]
+        times[j] = duration
+        i = i add 1
+    ]
+    float mean = m.to_float total div 180.0
+    int median = times[89]
+    int p95 = times[170]
+    int worst = times[179]
+    if [render.grid eq 1] [ io.print 'Grid overlay enabled' ]
+    if [render.grid eq 2] [ io.print 'Isolated lattice enabled' ]
+    if [equator_test] [ io.print 'Equatorial path' ]
+    if [ring_test] [ io.print '1280x720 equatorial endpoint yaw sweep (180 frames, no X11)' ]
+    if [fall_test and not ring_test] [ io.print '1280x720 free fall through both horizons with yaw (180 pipelined frames, no X11)' ]
+    if [travel_test] [ io.print '1280x720 240 to 12 rg and back with spin, tilt and roll (180 pipelined frames, no X11)' ]
+    if [not fall_test and not travel_test] [ io.print '1280x720 simultaneous spin, tilt, zoom and roll (180 pipelined frames, no X11)' ]
+    io.print 'Mean [mean] ms  median [median] ms  p95 [p95] ms  max [worst] ms  over 16 ms [late]'
+    sys.free pixels
+    sys.free times
+    times = null
+    = 0
+]

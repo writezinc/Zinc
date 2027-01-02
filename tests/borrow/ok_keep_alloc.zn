@@ -1,0 +1,9 @@
+# sbc:keep
+extern fn putenv [ptr char s] int
+fn main [] int [
+    ptr char s = sys.alloc 8
+    s[0] = 65 as char
+    s[1] = 61 as char
+    s[2] = 0 as char
+    = putenv s
+]

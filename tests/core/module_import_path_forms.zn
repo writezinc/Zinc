@@ -1,0 +1,12 @@
+use './modules/math'
+use './modules/mathdir'
+use './modules/indexdir'
+use './modules/prefer_file'
+
+fn main [] int [
+    if [imported_value [] ne 21] [ = 1 ]
+    if [forty [] ne 40] [ = 2 ]
+    if [index_answer [] ne 42] [ = 3 ]
+    if [chosen_answer [] ne 7] [ = 4 ]
+    = 0
+]

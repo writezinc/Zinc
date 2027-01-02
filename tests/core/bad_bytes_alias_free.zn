@@ -1,0 +1,7 @@
+fn main [] int [
+    bytes owner = bytes.alloc 4
+    bytes alias = owner
+    bytes.free owner
+    bytes.free alias
+    = 0
+]

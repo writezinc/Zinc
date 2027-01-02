@@ -1,0 +1,49 @@
+# `zinc --profile`: every function notes its name on a stack that the sampling
+# timer of runtime/zinc_profile.c reads.
+
+fn llvm_profile_helpers [] int [
+    backend_emit_line '@zinc_prof_stack = external thread_local global [4096 x ptr]'
+    backend_emit_line '@zinc_prof_depth = external thread_local global i32'
+    backend_emit_line 'define internal void @zinc.prof.enter(ptr %name) alwaysinline {'
+    backend_emit_line 'entry:'
+    backend_emit_line '  %d = load volatile i32, ptr @zinc_prof_depth'
+    backend_emit_line '  %fits = icmp ult i32 %d, 4096'
+    backend_emit_line '  br i1 %fits, label %put, label %done'
+    backend_emit_line 'put:'
+    backend_emit_line '  %slot = getelementptr [4096 x ptr], ptr @zinc_prof_stack, i32 0, i32 %d'
+    backend_emit_line '  store volatile ptr %name, ptr %slot'
+    backend_emit_line '  br label %done'
+    backend_emit_line 'done:'
+    backend_emit_line '  %n = add i32 %d, 1'
+    backend_emit_line '  store volatile i32 %n, ptr @zinc_prof_depth'
+    backend_emit_line '  ret void'
+    backend_emit_line '}'
+    backend_emit_line 'define internal void @zinc.prof.leave() alwaysinline {'
+    backend_emit_line 'entry:'
+    backend_emit_line '  %d = load volatile i32, ptr @zinc_prof_depth'
+    backend_emit_line '  %n = sub i32 %d, 1'
+    backend_emit_line '  store volatile i32 %n, ptr @zinc_prof_depth'
+    backend_emit_line '  ret void'
+    backend_emit_line '}'
+    backend_emit_line ''
+    = 0
+]
+
+# Emitted at the start of the function `name`.
+fn llvm_profile_enter [str name] int [
+    str shown = ''
+    int i = 0
+    while [i lt str.len name] [
+        if [str.at name, i eq 36] [ shown = str.concat shown, '.' ]
+        else [ shown = str.concat shown, str.slice name, i, [i add 1] ]
+        i = i add 1
+    ]
+    str label = str.concat '@.prof.', int.str g_llvm_profile_count
+    g_llvm_profile_count = g_llvm_profile_count add 1
+    str text = str.concat label, ' = private constant ['
+    text = str.concat text, int.str [[str.len shown] add 1]
+    text = str.concat [str.concat text, ' x i8] c'], str.chr 34
+    text = str.concat [str.concat text, shown], [str.concat [str.chr 92], '00']
+    backend_emit_string_line str.concat text, str.chr 34
+    = backend_emit_line str.concat [str.concat '  call void @zinc.prof.enter(ptr ', label], ')'
+]

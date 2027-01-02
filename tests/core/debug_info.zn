@@ -1,0 +1,33 @@
+use io
+use './modules/debug_geo.zn' as geo
+
+struct Mob [
+    str name
+    float x
+    ptr Mob next
+    arr int 3 bag
+]
+
+int g_ticks = 7
+
+fn step [ptr Mob m, float dx] int [
+    m.x = m.x add dx
+    int hp = 20
+    str label = 'mob [m.name]'
+    io.print label
+    = hp add geo.count_up 1
+]
+
+fn main [] int [
+    ptr Mob m = sys.alloc 1
+    m[0] = Mob ['cow', 1.5, null, [4, 5, 6]]
+    int i = 0
+    while [i lt 3] [
+        int r = step m, 0.5
+        io.print r
+        i = i add 1
+    ]
+    g_ticks = g_ticks add 1
+    sys.free m
+    = 0
+]

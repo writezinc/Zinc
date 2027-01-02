@@ -1,0 +1,119 @@
+# The soil under the grass: a log-polar mesh around the camera whose colour
+# converges on the average turf colour with distance.
+use './vec.zn' as v
+use './noise.zn' as n
+use './terrain.zn' as land
+use './shots.zn' as look
+use './gl.zn'
+use './gl.zn' as gl
+use 'zinc-math' as m
+
+int spokes = 320
+int rings = 190
+int vbo = 0
+int ibo = 0
+pub float center_x = 0.0
+pub float center_z = 0.0
+
+fn byte [float x, float d] int [
+    int i = [x mul 255.0 add d] as int
+    if [i lt 0] [ = 0 ]
+    if [i gt 255] [ = 255 ]
+    = i
+]
+
+pub fn init [] int [
+    vbo = gl.buffer []
+    ibo = gl.buffer []
+    ptr int data = sys.alloc [spokes mul rings mul 6]
+    int k = 0
+    int r = 0
+    while [r lt rings sub 1] [
+        int s = 0
+        while [s lt spokes] [
+            int a = r mul spokes add s
+            int b = r mul spokes add [s add 1] mod spokes
+            data[k] = a
+            data[k add 1] = b
+            data[k add 2] = a add spokes
+            data[k add 3] = b
+            data[k add 4] = b add spokes
+            data[k add 5] = a add spokes
+            k = k add 6
+            s = s add 1
+        ]
+        r = r add 1
+    ]
+    glBindBuffer 34963, ibo
+    glBufferData 34963, [k mul 4], data, 35044
+    glBindBuffer 34963, 0
+    sys.free data
+    = 1
+]
+
+pub fn build [float cx, float cz] int [
+    center_x = cx
+    center_z = cz
+    ptr int out = sys.alloc [spokes mul rings mul 5]
+    int k = 0
+    int r = 0
+    float radius = 0.0
+    while [r lt rings] [
+        int s = 0
+        while [s lt spokes] [
+            float a = [s as float] mul 6.283185307 div [spokes as float]
+            float x = cx add radius mul m.cos a
+            float z = cz add radius mul m.sin a
+            float y = land.height x, z
+            v.V up = land.normal x, z, [0.05 add radius mul 0.01]
+            float far = v.ramp 4.0, 60.0, radius
+            float broad = n.flat [x mul 0.27], [z mul 0.27], 21
+            float wild = n.flat [x mul 0.045], [z mul 0.045], 23
+            float fine = n.flat [x mul 3.1], [z mul 3.1], 41
+            float tone = v.sat [0.46 add look.patchy mul [0.8 mul broad add 0.7 mul wild add 0.4 mul fine]]
+            v.V turf = v.mix look.lush[0], look.pale[0], tone
+            v.V soil = v.mix [v.of 0.030, 0.045, 0.010], [v.of 0.060, 0.060, 0.020], [0.5 add 0.5 mul fine]
+            v.V body = v.mix soil, turf, [m.max look.under, [0.30 add 0.62 mul far]]
+            float d = v.dot up, look.sun[0]
+            v.V sun = look.sun[0]
+            d = sun.y mul m.clamp [1.0 add look.relief mul [d div sun.y sub 1.0]], 0.45, 1.5
+            float lit = d mul [0.45 add 0.33 mul far] mul [look.floor_light add [1.05 sub look.floor_light] mul v.ramp 60.0, 200.0, radius]
+            float open = 0.16 add 0.42 mul far
+            float noise = n.chance s, r, 9
+            out[k] = gl.single x
+            out[k add 1] = gl.single [y sub 0.004 sub m.min [radius mul 0.0016], 0.06]
+            out[k add 2] = gl.single z
+            out[k add 3] = [byte [body.x mul lit mul look.sun_light[0].x], noise] bor [[byte [body.y mul lit mul look.sun_light[0].y], noise] shl 8] bor [[byte [body.z mul lit mul look.sun_light[0].z], noise] shl 16] bor [255 shl 24]
+            out[k add 4] = [byte [body.x mul open mul look.sky_light[0].x], noise] bor [[byte [body.y mul open mul look.sky_light[0].y], noise] shl 8] bor [[byte [body.z mul open mul look.sky_light[0].z], noise] shl 16] bor [255 shl 24]
+            k = k add 5
+            s = s add 1
+        ]
+        if [r lt 4] [ radius = radius add 0.12 ]
+        else [ radius = radius mul 1.0505 ]
+        r = r add 1
+    ]
+    glBindBuffer 34962, vbo
+    glBufferData 34962, [k mul 4], out, 35044
+    glBindBuffer 34962, 0
+    sys.free out
+    = 1
+]
+
+pub fn draw [bool colours] int [
+    glBindBuffer 34962, vbo
+    glBindBuffer 34963, ibo
+    glEnableClientState 32884
+    glVertexPointer 3, 5126, 20, 0
+    if [colours] [
+        glEnableClientState 32886
+        glEnableClientState 33886
+        glColorPointer 4, 5121, 20, 12
+        glSecondaryColorPointer 3, 5121, 20, 16
+    ]
+    glDrawElements 4, [spokes mul [rings sub 1] mul 6], 5125, 0
+    glDisableClientState 32884
+    glDisableClientState 32886
+    glDisableClientState 33886
+    glBindBuffer 34962, 0
+    = glBindBuffer 34963, 0
+]

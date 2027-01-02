@@ -1,0 +1,6 @@
+use './modules/math.zn' as math
+use './modules/bridge.zn' as bridge
+
+fn main [] int [
+    = math.bridged_value []
+]

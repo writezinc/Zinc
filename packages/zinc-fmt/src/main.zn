@@ -1,0 +1,66 @@
+use 'zinc-cli' as cli
+use './format.zn' as fmt
+
+fn main [int argc, ptr str argv] int [
+    ptr cli.Parser p = cli.new_parser 'zinc-fmt', 'Formats Zinc source files in place.'
+    cli.flag p, 'help', 'h', 'show this help'
+    cli.flag p, 'check', 'c', 'list unformatted files without changing them'
+    cli.flag p, 'stdout', '', 'print the formatted file instead of writing it'
+    cli.positional p, 'file', 'one or more .zn files'
+    bool ok = cli.parse_args p, argc, argv
+    if [cli.has p, 'help'] [
+        str text = cli.help p
+        io.print '[text]'
+        cli.close p
+        = 0
+    ]
+    if [not ok] [
+        str message = cli.error p
+        str text = cli.help p
+        io.print 'error: [message]'
+        io.print '[text]'
+        cli.close p
+        = 2
+    ]
+    bool check = cli.has p, 'check'
+    bool to_stdout = cli.has p, 'stdout'
+    bool windows_stdout = to_stdout and str.eq [process.env 'OS'], 'Windows_NT'
+    int status = 0
+    int i = 0
+    while [i lt cli.arg_count p] [
+        str path = cli.arg p, i
+        str source = io.read_text path
+        if [not source] [
+            io.print 'error: cannot read [path]'
+            status = 1
+            i = i add 1
+            continue
+        ]
+        str formatted = fmt.format_text source, [windows_stdout and not check]
+        if [not str.eq source, formatted] [
+            if [check] [
+                io.print 'needs formatting: [path]'
+                status = 1
+            ]
+            else [
+                if [not to_stdout] [
+                    int written = io.write_text path, formatted
+                    if [written eq 0] [
+                        io.print 'error: cannot write [path]'
+                        status = 1
+                    ]
+                ]
+            ]
+        ]
+        if [to_stdout] [
+            str shown = formatted
+            if [windows_stdout and check] [ shown = fmt.format_text source, true ]
+            int n = str.len shown
+            if [n gt 0] [ shown = str.slice shown, 0, [n sub 1] ]
+            io.print '[shown]'
+        ]
+        i = i add 1
+    ]
+    cli.close p
+    = status
+]

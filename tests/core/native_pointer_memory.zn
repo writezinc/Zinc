@@ -1,0 +1,8 @@
+fn main [] int [
+    ptr int memory = sys.alloc 2
+    memory[0] = 20
+    memory[1] = 22
+    int total = memory[0] add memory[1]
+    sys.free memory
+    = total
+]

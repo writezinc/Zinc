@@ -1,0 +1,28 @@
+# expect: not set again
+# A call that may replace a global loses sight of a freed field under it.
+struct Node [
+    # sbc:own
+    str name
+    # sbc:own
+    ptr Node next
+]
+# sbc:own
+ptr Node g = null
+fn mk [] ptr Node [
+    ptr Node n = sys.alloc 1
+    n.name = str.slice 'abc', 0, 3
+    = n
+]
+fn touch [int n] int [
+    if [n eq 0] [ g = null ]
+    = 0
+]
+fn main [] int [
+    ptr Node x = mk []
+    x.next = mk []
+    g = x
+    sys.free g.next.name
+    touch 1
+    if [g] [ if [g.next] [ io.print g.next.name ] ]
+    = 0
+]

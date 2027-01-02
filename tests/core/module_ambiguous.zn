@@ -1,0 +1,5 @@
+use './modules/names_a.zn'
+use './modules/names_b.zn'
+fn main [] int [
+    = update []
+]

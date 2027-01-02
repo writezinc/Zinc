@@ -1,0 +1,9 @@
+use './modules/point_a.zn' as a
+use './modules/point_facade.zn' as b
+
+fn main [] int [
+    a.Point left = a.point_a []
+    b.Point right = b.point_b []
+    if [left.x ne 17 or right.y ne 25] [ = 1 ]
+    = 0
+]

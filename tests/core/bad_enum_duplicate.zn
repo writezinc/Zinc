@@ -1,0 +1,2 @@
+enum Mode [ Ready, Ready ]
+fn main [] int [ = 0 ]

@@ -1,0 +1,10 @@
+pub struct First [
+    pub int value
+]
+
+pub struct Second [
+    pub int value
+]
+
+pub int first_value = 1
+pub int second_value = 2

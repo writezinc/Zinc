@@ -1,0 +1,9 @@
+# expect: cannot release 'b': it may already have been released
+fn main [] int [
+    str a = str.concat 'x', 'y'
+    str b = a
+    sys.free a
+    io.print 'between'
+    sys.free b
+    = 0
+]

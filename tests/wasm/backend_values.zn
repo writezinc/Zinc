@@ -1,0 +1,89 @@
+# Values the WebAssembly backend once got wrong. Runs in tests/wasm_backend.sh.
+struct Pair [ int x int y ]
+struct Line [ Pair from Pair to ]
+arr int 6 table = [11, 22, 33, 44, 55, 66]
+Pair origin = Pair [5, 9]
+
+fn sum_until [int limit] int [
+    int total = 0
+    int previous = 0
+    int i = 0
+    while [1] [
+        i = i add 1
+        if [i gt limit] [ break ]
+        if [i mod 3 eq 0] [ continue ]
+        # The old value has to survive the assignment to the variable it came from.
+        int old = previous
+        previous = i
+        total = total add old mul previous
+    ]
+    = total
+]
+
+fn swap_rounds [int rounds] int [
+    int a = 1
+    int b = 1000
+    int i = 0
+    while [i lt rounds] [
+        int keep = a
+        a = b
+        b = keep
+        i = i add 1
+    ]
+    = a mul 3 add b
+]
+
+fn build_lines [int n] int [
+    int total = 0
+    int i = 0
+    while [i lt n] [
+        Line line = Line [Pair [i, 2], Pair [3, i mul i]]
+        Line copy = line
+        copy.to.y = copy.to.y add 1
+        total = total add copy.to.y sub line.from.x
+        i = i add 1
+    ]
+    = total
+]
+
+fn count_up [] int [
+    declared_later = declared_later add 1
+    = declared_later
+]
+int declared_later = 41
+
+fn main [] int [
+    int answer = count_up []
+    io.print '[answer]'
+    float pi = 3.141592653589793
+    float scaled = pi mul 100000.0
+    float large = 12345678901.5
+    float rest = large sub 12345678900.0
+    float zero = -0.0
+    float below = 1.0 div zero
+    io.print '[scaled] [rest] [below]'
+
+    ptr int none = sys.alloc 0
+    if [none] [ io.print 'zero elements: buffer' ] else [ io.print 'zero elements: null' ]
+    ptr int kept = sys.alloc 4
+    kept[0] = 42
+    ptr int moved = sys.realloc kept, 0
+    int first = kept[0]
+    if [moved] [ io.print 'rejected realloc: buffer' ] else [ io.print 'rejected realloc: null [first]' ]
+    sys.free kept
+
+    int head = table[0]
+    int tail = table[5]
+    int y = origin.y
+    io.print '[head] [tail] [y]'
+
+    int sum = sum_until 10
+    int odd = swap_rounds 7
+    int even = swap_rounds 8
+    int lines = build_lines 9
+    io.print '[sum] [odd] [even] [lines]'
+
+    str filled = '[pi] and [sum]'
+    io.print filled
+    = 0
+]

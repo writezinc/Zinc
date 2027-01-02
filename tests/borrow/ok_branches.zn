@@ -1,0 +1,15 @@
+fn run [bool flag] int [
+    ptr int p = sys.alloc 1
+    p[0] = 1
+    if [flag] [
+        sys.free p
+        = 1
+    ]
+    p[0] = 2
+    sys.free p
+    = 0
+]
+fn main [] int [
+    run true
+    = run false
+]

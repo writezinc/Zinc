@@ -1,0 +1,14 @@
+use './modules/point_a.zn' as a
+use './modules/point_b.zn' as b
+
+fn main [] int [
+    a.Point left = a.point_a []
+    b.Point right = b.point_b []
+    if [left.x ne 17] [ = 1 ]
+    if [right.y ne 25] [ = 2 ]
+    a.Point local_left = a.Point [31]
+    b.Point local_right = b.Point [41]
+    if [local_left.x ne 31] [ = 3 ]
+    if [local_right.y ne 41] [ = 4 ]
+    = 0
+]

@@ -1,0 +1,7 @@
+fn main [] int [
+    int left = 50
+    int right = 8
+    int difference = left sub right
+    int result = difference mul 1
+    = result
+]

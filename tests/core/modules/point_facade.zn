@@ -1,0 +1,1 @@
+pub use './point_b.zn' only [Point, point_b]

@@ -1,0 +1,17 @@
+fn main [] int [
+    int direct = add_two 19, 23
+    if [direct ne 42] [ = 1 ]
+    = reverse_subtract 1, 43
+]
+
+fn add_two [int a, int b] int [
+    = a add b
+]
+
+fn reverse_subtract [int a, int b] int [
+    = subtract b, a
+]
+
+fn subtract [int a, int b] int [
+    = a sub b
+]

@@ -1,0 +1,49 @@
+# String functions with literal arguments, and byte indexes out of range. The C
+# backend writes these in a shorter form, which has to give the same answers.
+fn yes [str label, bool value] int [
+    if [value] [ io.print str.concat label, ' yes' ]
+    else [ io.print str.concat label, ' no' ]
+    = 0
+]
+
+fn check [str label, str text] int [
+    io.print label
+    yes 'starts ab', str.starts text, 'ab'
+    yes 'starts nothing', str.starts text, ''
+    yes 'starts accented', str.starts text, 'é'
+    yes 'starts long', str.starts text, 'abcdefghijklmnopqrstuvwxyz0123456789'
+    yes 'is ab', str.eq text, 'ab'
+    yes 'ab is', str.eq 'ab', text
+    yes 'is nothing', str.eq text, ''
+    yes 'is accented', str.eq text, 'é'
+    yes 'is long', str.eq text, 'abcdefghijklmnopqrstuvwxyz0123456789'
+    io.print str.concat 'before ', text
+    io.print str.concat text, ' after'
+    io.print str.concat '', text
+    io.print str.concat text, ''
+    io.print int.str str.len str.concat 'né', text
+    = 0
+]
+
+fn main [] int [
+    check 'empty', ''
+    check 'a', 'a'
+    check 'ab', 'ab'
+    check 'abc', 'abc'
+    check 'accented', 'é'
+    check 'long', 'abcdefghijklmnopqrstuvwxyz0123456789'
+    check 'longer', 'abcdefghijklmnopqrstuvwxyz0123456789!'
+    check 'missing', io.read_text 'no-such-file-here'
+
+    bytes data = bytes.alloc 3
+    int index = 0 sub 2
+    while [index lt 5] [
+        int stored = bytes.set data, index, [index add 250]
+        io.print str.concat 'set ', int.str stored
+        io.print str.concat 'at ', int.str bytes.at data, index
+        index = index add 1
+    ]
+    io.print str.concat 'length ', int.str bytes.len data
+    bytes.free data
+    = 0
+]

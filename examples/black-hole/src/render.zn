@@ -1,0 +1,834 @@
+use './lattice' as space
+use './torus' as gas
+use './volume' as volume
+use './motion' as mesh
+use './kerr' as kr
+use 'zinc-math' as m
+use './physics' as gr
+use './light' as light
+use './glare' as glare
+use 'zinc-time' as clock
+
+pub int emission_ms = 0
+pub int bloom_ms = 0
+pub int compose_ms = 0
+pub fn samples [] int [ = count ]
+
+# A camera move rebuilds this cache. While the camera is stationary only
+# emission changes, so frames need no ray integration or trigonometry.
+struct Surface [
+    int pixel
+    int row
+    float fraction
+    float angle
+    float travel
+    float delay
+    float power
+]
+
+# Tabulate flux between the spin-dependent ISCO and the outer edge.
+# Each ray still supplies its own direction, Doppler factor and delay.
+ptr float profile = null
+ptr Surface surface = null
+ptr int background = null
+ptr int small = null
+ptr float intensity = null
+int count = 0
+int capacity = 0
+int full_w = 0
+int full_h = 0
+float frame_time = 285.0
+float frame_exposure = 1.1
+bool live = false
+bool fresh = false
+bool direct = false
+int mesh_ms = 0
+int published_ms = 0
+pub fn parameters [float time, float exposure] int [
+    frame_time = time
+    frame_exposure = exposure
+    = 0
+]
+bool rain = false
+float yaw = 0.0
+float psi = 0.0
+
+pub fn fall_view [bool active, float angle, float longitude] int [
+    rain = active
+    yaw = angle
+    psi = longitude
+    = 0
+]
+
+float distance = 0.0
+pub fn observer [float radius] int [
+    distance = radius
+    = 0
+]
+
+pub int width = 0
+int height = 0
+
+pub fn prepare [int w, int h] int [
+    full_w = w
+    full_h = h
+    capacity = w mul h
+    profile = sys.alloc 6001
+    if [not profile] [ = 0 ]
+    intensity = [shared [capacity mul 8]] as ptr float
+    small = sys.alloc [capacity div 4]
+    if [not intensity or not small] [ = 0 ]
+    if [not glare.prepare w, h] [ = 0 ]
+    if [not gr.prepare []] [ = 0 ]
+    if [not light.prepare []] [ = 0 ]
+    = start_pool []
+]
+
+pub fn release [] int [
+    light.release []
+    gr.release []
+    glare.release []
+    # sbc:trust
+    sys.free profile
+    stop_pool []
+    # sbc:trust
+    sys.free small
+    # sbc:trust
+    if [intensity] [ munmap [intensity as ptr int], [full_w mul full_h mul 8] ]
+    = 0
+]
+
+fn cache [int pixel, float r, float angle, float delay, float g, float weight] int [
+    float index = [r sub kr.inner] mul 6000.0 div [36.0 sub kr.inner]
+    int at = m.clamp_int [index as int], 0, 5999
+    float flux = m.lerp profile[at], profile[at add 1], [index sub m.to_float at]
+    float power = weight mul flux mul g mul g mul g mul g
+    float row = light.disk_row r
+    float units = 512.0 div gr.pi
+    int j = row as int
+    float travel = 81.0 mul units mul kr.omega r
+    if [streaming] [
+        float knots = light.emission [j mul 1024], [row sub m.to_float j], [angle mul units], travel, [stream_phase sub delay div 81.0]
+        intensity[pixel] = intensity[pixel] add power mul knots mul stream_gain
+        = 1
+    ]
+    if [count ge capacity] [ = 0 ]
+    surface[count] = Surface [pixel, j mul 1024, row sub [m.to_float j], angle mul units, travel, delay div 81.0, power]
+    count = count add 1
+
+    = 1
+]
+
+float wire = 0.0
+fn rotating [int pixel, float x, float y, mesh.Camera cam, float weight, bool sky] int [
+    kr.Launch start = kr.launch x, y, cam.ci, cam.si, cam.distance
+    kr.Ray ray = kr.integrate start, cam.ci, cam.si, cam.disk, 0.055
+    if [space.overlay] [ wire = wire add weight mul space.brightness ]
+    float opacity = 1.0
+    if [ray.radius gt 0.0] [
+        float g = 1.0
+        if [cam.shifts] [ g = [kr.shift ray.radius, [0.0 sub start.x mul cam.si]] div start.energy ]
+        if [not cache pixel, ray.radius, ray.angle, ray.delay, g, weight] [ = 0 ]
+        if [not sky or ray.radius le 26.0] [ = 1 ]
+        opacity = m.smoothstep [[ray.radius sub 26.0] div 10.0]
+        ray = kr.integrate start, cam.ci, cam.si, false, 0.055
+    ]
+    if [sky and [ray.sx ne 0.0 or ray.sy ne 0.0 or ray.sz ne 0.0]] [
+        background[pixel] = light.sky ray.sx, ray.sy, ray.sz, opacity, false
+    ]
+    = 1
+]
+
+fn project [int pixel, float x, float y, mesh.Camera cam, float weight, bool sky] int [
+    if [kr.a ne 0.0 or cam.distance gt 0.0] [ = rotating pixel, x, y, cam, weight, sky ]
+    float b = m.sqrt [x mul x add y mul y]
+    float nx = x div b
+    float ny = y div b
+    # n = (sin i, 0, cos i), e = (-ny cos i, nx, ny sin i).
+    # Solve z = 0 along n cos(phi) + e sin(phi) in the ray plane.
+    float first = m.atan2 cam.ci, [0.0 sub ny mul cam.si]
+    gr.Hit hit = gr.trace b, first, cam.disk
+    float r = hit.radius
+    if [r gt 0.0] [
+        float angle = m.atan2 [nx mul cam.ci], [0.0 sub ny] add gr.pi mul m.to_float hit.order
+        float g = 1.0
+        if [cam.shifts] [ g = gr.redshift r, x, cam.si ]
+        if [not cache pixel, r, angle, hit.delay, g, weight] [ = 0 ]
+    ]
+    # Use one sample for the sky, fading it in at the outer rim.
+    if [not sky] [ = 1 ]
+    float opacity = 1.0
+    if [r gt gr.outer sub 10.0] [
+        opacity = m.smoothstep [[r sub gr.outer add 10.0] div 10.0]
+        hit = gr.trace b, first, false
+    ]
+    if [hit.escape gt 0.0] [
+        float c = m.cos hit.escape
+        float s = m.sin hit.escape
+        background[pixel] = light.sky [cam.si mul c sub ny mul cam.ci mul s], [nx mul s], [cam.ci mul c add ny mul cam.si mul s], opacity, false
+    ]
+    = 1
+]
+
+# A higher-order image can be thinner than one pixel. Integrate over
+# the footprint here instead of amplifying one sample at the ring.
+float volume_gain = 1.0
+fn sample_pixel [int pixel, float x, float y, mesh.Camera cam] int [
+    background[pixel] = 0
+    if [not space.overlay] [ = sample_scene pixel, x, y, cam ]
+    wire = 0.0
+    int ok = sample_scene pixel, x, y, cam
+    if [gas.mode gt 0 and cam.disk] [ wire = space.brightness ]
+    background[pixel] = space.tint background[pixel], wire
+    = ok
+]
+
+fn sample_scene [int pixel, float x, float y, mesh.Camera cam] int [
+    if [space.isolated] [
+        background[pixel] = volume.grid_pixel x, y, cam.ci, cam.si, cam.distance, 0.055
+        = 1
+    ]
+    if [gas.mode gt 0 and cam.disk] [
+        background[pixel] = volume.pixel x, y, cam.ci, cam.si, cam.distance, volume_gain, 0.055, false
+        = 1
+    ]
+    if [cam.rain and cam.disk and cam.ci eq 0.0 and cam.distance lt 0.1] [
+        int taps = kr.line_samples x, y, cam.distance, cam.scale
+        if [taps gt 1] [
+            float fraction = 1.0 div m.to_float taps
+            int sample = 0
+            while [sample lt taps] [
+                float sx = x add cam.scale mul [[m.to_float sample add 0.5] mul fraction sub 0.5]
+                if [not project pixel, sx, y, cam, fraction, [sample eq taps div 2]] [ = 0 ]
+                sample = sample add 1
+            ]
+            = 1
+        ]
+    ]
+    if [not cam.disk or cam.rain] [ = project pixel, x, y, cam, 1.0, true ]
+    float b = m.sqrt [x mul x add y mul y]
+    int n = 1
+    if [kr.a ne 0.0 or cam.distance gt 0.0] [
+        # Broad region for extra subpixel samples only. The Kerr
+        # integrator determines capture independently for every sample.
+        float dx = x sub 2.0 mul kr.a mul cam.si
+        b = m.sqrt [dx mul dx add y mul y]
+        if [b gt 3.9 and b lt 6.2] [ n = 2 ]
+    ] else [
+        if [m.fabs [b sub gr.critical] lt 0.14 add cam.scale] [ n = 4 ]
+        else [
+            if [b gt gr.critical and b lt 6.25] [ n = 2 ]
+            if [cam.ci lt 0.20 and y lt 0.0 and y gt 0.0 sub 20.0 mul cam.ci] [ n = 2 ]
+        ]
+    ]
+    if [n eq 1] [ = project pixel, x, y, cam, 1.0, true ]
+    float step = cam.scale div m.to_float n
+    float weight = 1.0 div m.to_float [n mul n]
+    int j = 0
+    while [j lt n] [
+        float dy = [m.to_float j add 0.5] mul step sub cam.scale mul 0.5
+        int i = 0
+        while [i lt n] [
+            float dx = [m.to_float i add 0.5] mul step sub cam.scale mul 0.5
+            float sx = x add dx mul cam.cr add dy mul cam.sr
+            float sy = y add dy mul cam.cr sub dx mul cam.sr
+            if [not project pixel, sx, sy, cam, weight, [i eq 0 and j eq 0]] [ = 0 ]
+            i = i add 1
+        ]
+        j = j add 1
+    ]
+    = 1
+]
+
+# Linux process workers inherit the read-only sky, texture and orbit
+# tables. Only the two ray caches and the current request are shared.
+# Detail workers own interleaved rows. Mesh workers claim screen strips.
+# sbc:borrow
+extern fn memcpy [ptr int dest, ptr int source, long size] ptr int
+# sbc:borrow
+extern fn mmap [ptr int base, long size, int protection, int flags, int fd, long offset] ptr int
+# sbc:borrow
+extern fn madvise [ptr int base, long size, int advice] int
+extern fn munmap [ptr int base, long size] int
+# sbc:borrow
+extern fn socketpair [int domain, int kind, int protocol, ptr int pair] int
+# sbc:borrow
+extern fn send [int fd, ptr int data, long size, int flags] long
+# sbc:borrow
+extern fn recv [int fd, ptr int data, long size, int flags] long
+extern fn close [int fd] int
+extern fn fork [] int
+# sbc:borrow
+extern fn waitpid [int pid, ptr int status, int options] int
+extern fn _exit [int code] int
+extern fn get_nprocs [] int
+
+struct Request [
+    mesh.Camera cam
+    float spin
+    int w
+    int h
+    int stride
+    float time
+    float exposure
+    bool second
+    int model
+    int band
+    int grid
+]
+
+ptr Request job = null
+ptr int queue = null
+ptr int coarse = null
+ptr int flags_grid = null
+ptr Surface detail = null
+# Ping-pong the sky and linear disk buffers. Workers can trace the next
+# view while the main process resolves the last complete view.
+ptr int sky_a = null
+ptr int sky_b = null
+ptr float energy_a = null
+ptr float energy_b = null
+ptr int motion_frame = null
+ptr float motion_energy = null
+bool alternate = false
+ptr int detail_sky = null
+ptr int sockets = null
+ptr int children = null
+ptr int message = null
+ptr int pending = null
+int lanes = 0
+int started = 0
+int remaining = 0
+bool cancelling = false
+int stride = 0
+int detail_bytes = 0
+
+fn shared [int size] ptr int [
+    # PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS. MADV_NORMAL
+    # validates the mapping (MAP_FAILED is a non-null pointer).
+    ptr int p = mmap null, size, 3, 33, [0 sub 1], 0
+    if [madvise p, size, 0 ne 0] [ = null ]
+    = p
+]
+
+# Publish camera parameters with the completed image. The next job can
+# already be in flight when the foreground diagram is projected.
+pub float view_ci = 0.0
+pub float view_si = 0.0
+pub float view_cr = 1.0
+pub float view_sr = 0.0
+pub float view_span = 55.0
+pub float view_spin = 0.0
+pub float view_radius = 0.0
+pub bool view_rain = false
+pub int grid = 0
+pub int view_grid = 0
+pub int view_model = 0
+
+fn select_map [Request request] int [
+    width = request.w
+    height = request.h
+    stride = request.stride
+    surface = detail
+    background = detail_sky
+    live = request.cam.preview
+    fresh = live
+    direct = request.cam.rain or request.model gt 0
+    if [live] [
+        motion_frame = sky_a
+        motion_energy = energy_a
+        if [request.second] [
+            motion_frame = sky_b
+            motion_energy = energy_b
+        ]
+        mesh.target motion_frame, motion_energy
+    ]
+    = 0
+]
+
+# Each worker owns the same interleaved rows for a map's lifetime.
+int overflow = 0
+bool streaming = false
+float stream_phase = 0.0
+float stream_gain = 0.0
+
+fn worker [int lane, int fd] int [
+    float previous = 2.0
+    while [recv fd, message, 4, 0 eq 4] [
+        if [message[0] eq 0] [ continue ]
+        Request request = job[0]
+        if [message[0] eq 2] [
+            illuminate lane, request.time, request.exposure, request.cam
+            if [send fd, message, 4, 16384 ne 4] [ break ]
+            continue
+        ]
+        select_map request
+        if [previous ne request.spin] [
+            kr.set_spin request.spin
+            kr.profile profile
+            previous = request.spin
+        ]
+        mesh.Camera cam = request.cam
+        kr.frame cam.rain, cam.yaw, cam.psi
+        gas.configure kr.a, request.model
+        gas.shifts = cam.shifts
+        gas.select_band request.band
+        light.grid [request.grid eq 3]
+        space.configure request.grid, cam.rain
+        volume_gain = request.exposure
+        if [cam.preview] [
+            int trace_start = clock.now_ms []
+            mesh.animation request.time, request.exposure
+            message[0] = mesh.trace cam
+            queue[1 add lane] = clock.now_ms [] sub trace_start
+            if [send fd, message, 4, 16384 ne 4] [ break ]
+            continue
+        ]
+        overflow = width mul height
+        count = lane mul stride
+        capacity = count add stride
+        int j = lane
+        while [j lt height] [
+            float y = [m.to_float [height div 2 sub j] sub 0.5] mul cam.scale
+            int i = 0
+            while [i lt width] [
+                # Peek for cancellation at bounded intervals, including
+                # inside expensive, heavily supersampled photon-ring rows.
+                if [[i band 127] eq 0] [
+                    if [recv fd, message, 4, 66 ge 0] [ break ]
+                ]
+                float x = [m.to_float [i sub width div 2] add 0.5] mul cam.scale
+                int before = count
+                if [not sample_pixel [j mul width add i], [x mul cam.cr add y mul cam.sr], [y mul cam.cr sub x mul cam.sr], cam] [
+                    count = before
+                    overflow = j mul width add i
+                    break
+                ]
+                i = i add 1
+            ]
+            if [i lt width] [ break ]
+            j = j add lanes
+        ]
+        message[0] = count
+        if [send fd, message, 4, 16384 ne 4] [ break ]
+    ]
+    = 0
+]
+
+int worker_limit = 12
+pub fn workers [int n] int [
+    worker_limit = m.clamp_int n, 1, 12
+    = 0
+]
+
+fn start_pool [] int [
+    # Leave CPU capacity for concurrent optical resolve and X11.
+    lanes = m.clamp_int [get_nprocs [] sub 2], 1, worker_limit
+    sockets = sys.alloc lanes
+    children = sys.alloc lanes
+    message = sys.alloc 2
+    pending = sys.alloc lanes
+    if [not sockets or not children or not message or not pending] [ = 0 ]
+    # Two hits per pixel on average. Dense supersampling beyond this
+    # budget is streamed from the original rays, never dropped.
+    detail_bytes = full_w mul [full_h add lanes] mul 2 mul 48
+    queue = shared 4096
+    coarse = shared [16 mul 552 mul 64]
+    flags_grid = shared 4096
+    if [not coarse or not flags_grid] [ = 0 ]
+    job = [shared 4096] as ptr Request
+    detail = [shared detail_bytes] as ptr Surface
+    sky_a = shared [full_w mul full_h mul 4]
+    sky_b = shared [full_w mul full_h mul 4]
+    energy_a = [shared [full_w mul full_h mul 8]] as ptr float
+    energy_b = [shared [full_w mul full_h mul 8]] as ptr float
+    detail_sky = shared [full_w mul full_h mul 4]
+    if [not queue or not job or not detail or not sky_a or not sky_b or not energy_a or not energy_b or not detail_sky] [ = 0 ]
+    if [not mesh.prepare profile, queue, coarse, flags_grid] [ = 0 ]
+    while [started lt lanes] [
+        # AF_UNIX, SOCK_SEQPACKET. One command and one reply per pass.
+        if [socketpair 1, 5, 0, message ne 0] [ = 0 ]
+        int parent = message[0]
+        int child = message[1]
+        int pid = fork []
+        if [pid eq 0] [
+            close parent
+            int i = 0
+            while [i lt started] [
+                close sockets[i]
+                i = i add 1
+            ]
+            _exit [worker started, child]
+        ]
+        close child
+        if [pid lt 0] [
+            close parent
+            = 0
+        ]
+        sockets[started] = parent
+        children[started] = pid
+        started = started add 1
+    ]
+    = 1
+]
+
+fn stop_pool [] int [
+    int i = 0
+    while [i lt started] [
+        close sockets[i]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt started] [
+        waitpid children[i], message, 0
+        i = i add 1
+    ]
+    mesh.release []
+    # sbc:trust
+    if [coarse] [ munmap coarse, [16 mul 552 mul 64] ]
+    # sbc:trust
+    if [flags_grid] [ munmap flags_grid, 4096 ]
+    # sbc:trust
+    if [queue] [ munmap queue, 4096 ]
+    # sbc:trust
+    if [job] [ munmap [job as ptr int], 4096 ]
+    # sbc:trust
+    if [detail] [ munmap [detail as ptr int], detail_bytes ]
+    # sbc:trust
+    if [sky_a] [ munmap sky_a, [full_w mul full_h mul 4] ]
+    # sbc:trust
+    if [sky_b] [ munmap sky_b, [full_w mul full_h mul 4] ]
+    # sbc:trust
+    if [energy_a] [ munmap [energy_a as ptr int], [full_w mul full_h mul 8] ]
+    # sbc:trust
+    if [energy_b] [ munmap [energy_b as ptr int], [full_w mul full_h mul 8] ]
+    # sbc:trust
+    if [detail_sky] [ munmap detail_sky, [full_w mul full_h mul 4] ]
+    # sbc:trust
+    sys.free sockets
+    # sbc:trust
+    sys.free children
+    # sbc:trust
+    sys.free message
+    # sbc:trust
+    sys.free pending
+    = 0
+]
+
+# Return -1 on worker failure, 0 while tracing, 1 on publication.
+pub fn finish [bool wait] int [
+    int flags = 64
+    if [wait] [ flags = 0 ]
+    int i = 0
+    while [i lt lanes] [
+        if [pending[i] lt 0] [
+            int got = recv sockets[i], message, 4, flags
+            if [got eq 4] [
+                pending[i] = message[0]
+                remaining = remaining sub 1
+            ] else [
+                if [wait or got ge 0] [ = 0 sub 1 ]
+            ]
+        ]
+        i = i add 1
+    ]
+    if [remaining gt 0] [ = 0 ]
+    if [cancelling] [
+        cancelling = false
+        = 1
+    ]
+    Request completed = job[0]
+    select_map completed
+    view_ci = completed.cam.ci
+    view_si = completed.cam.si
+    view_cr = completed.cam.cr
+    view_sr = completed.cam.sr
+    view_span = completed.cam.scale mul m.to_float completed.w
+    view_spin = completed.spin
+    view_radius = completed.cam.distance
+    view_rain = completed.cam.rain
+    view_grid = completed.grid
+    view_model = completed.model
+    count = 0
+    i = 0
+    while [i lt lanes] [
+        if [live] [
+            count = count add pending[i]
+            if [queue[1 add i] gt mesh_ms] [ mesh_ms = queue[1 add i] ]
+        ]
+        else [ count = count add pending[i] sub i mul stride ]
+        i = i add 1
+    ]
+    published_ms = mesh_ms
+    = 1
+]
+
+# Drain acknowledgements without publishing a partially traced map.
+# The UI continues polling input until the old request can be reused.
+pub fn cancel [] int [
+    if [not cancelling] [
+        int i = 0
+        message[0] = 0
+        while [i lt lanes] [
+            if [pending[i] lt 0] [
+                if [send sockets[i], message, 4, 16384 ne 4] [ = 0 sub 1 ]
+            ]
+            i = i add 1
+        ]
+        cancelling = true
+    ]
+    = finish false
+]
+
+pub fn begin_map [float inclination, float roll, float span, bool disk, bool shifts, bool preview, bool fast] int [
+    if [remaining gt 0] [ = 0 ]
+    int i = 0
+    int w = full_w
+    int h = full_h
+    if [fast and not preview] [
+        w = w div 2
+        h = h div 2
+    ]
+    int limit = w mul [[h add lanes sub 1] div lanes] mul 2
+    if [preview] [
+        queue[0] = 0
+        flags_grid[0] = 0
+    ]
+    float ci = m.cos [inclination mul gr.pi div 180.0]
+    float si = m.sin [inclination mul gr.pi div 180.0]
+    float cr = m.cos [roll mul gr.pi div 180.0]
+    float sr = m.sin [roll mul gr.pi div 180.0]
+    if [rain and inclination eq 90.0] [ ci = 0.0 ]
+    mesh.Camera cam = mesh.Camera [ci, si, cr, sr, span div [m.to_float w], disk, shifts, rain, yaw, psi, distance, preview]
+    if [preview] [ alternate = not alternate ]
+    job[0] = Request [cam, kr.a, w, h, limit, frame_time, frame_exposure, alternate, gas.mode, gas.band, grid]
+    if [preview] [ mesh_ms = 0 ]
+    message[0] = 1
+    while [i lt lanes] [
+        pending[i] = 0 sub 1
+        if [send sockets[i], message, 4, 16384 ne 4] [ = 0 ]
+        i = i add 1
+    ]
+    remaining = lanes
+    = 1
+]
+
+pub fn camera [float inclination, float roll, float span, bool disk, bool shifts, bool preview, bool fast] int [
+    if [not begin_map inclination, roll, span, disk, shifts, preview, fast] [ = 0 ]
+    if [finish true ne 1] [ = 0 ]
+    = 1
+]
+
+# Sample pixel centers in groups of eight. The four outermost pixels on
+# each edge use the clamped boundary value. No division in the inner loop.
+fn compose [ptr int out, int w, int h, ptr float power, ptr int sky] int [
+    # Free fall displays the ray radiance without a simulated lens halo.
+    # With large g^4 a single sample can saturate the entire glow kernel.
+    if [direct] [
+        int pixel = 0
+        while [pixel lt w mul h] [
+            if [power[pixel] gt 0.0] [ out[pixel] = light.combine sky[pixel], power[pixel] ]
+            else [ out[pixel] = sky[pixel] ]
+            pixel = pixel add 1
+        ]
+        = 0
+    ]
+    int y = 0
+    int i = 0
+    int end = 0
+    int k = 0
+    float a = 0.0
+    float step = 0.0
+    while [y lt h] [
+        ptr float row = glare.row y
+        end = i add w
+        a = row[1]
+        out[i] = light.combine sky[i], [power[i] add a]
+        out[i add 1] = light.combine sky[i add 1], [power[i add 1] add a]
+        out[i add 2] = light.combine sky[i add 2], [power[i add 2] add a]
+        out[i add 3] = light.combine sky[i add 3], [power[i add 3] add a]
+        i = i add 4
+        k = 2
+        while [i lt end sub 4] [
+            step = [row[k] sub a] mul 0.0625
+            # Outside the halo, the nonnegative blur vanishes only if
+            # all samples in the source neighborhood were dark.
+            if [a le 0.00000001 and row[k] le 0.00000001] [
+                out[i] = sky[i]
+                out[i add 1] = sky[i add 1]
+                out[i add 2] = sky[i add 2]
+                out[i add 3] = sky[i add 3]
+                out[i add 4] = sky[i add 4]
+                out[i add 5] = sky[i add 5]
+                out[i add 6] = sky[i add 6]
+                out[i add 7] = sky[i add 7]
+            ] else [
+                out[i] = light.combine sky[i], [power[i] add a add 1.0 mul step]
+                out[i add 1] = light.combine sky[i add 1], [power[i add 1] add a add 3.0 mul step]
+                out[i add 2] = light.combine sky[i add 2], [power[i add 2] add a add 5.0 mul step]
+                out[i add 3] = light.combine sky[i add 3], [power[i add 3] add a add 7.0 mul step]
+                out[i add 4] = light.combine sky[i add 4], [power[i add 4] add a add 9.0 mul step]
+                out[i add 5] = light.combine sky[i add 5], [power[i add 5] add a add 11.0 mul step]
+                out[i add 6] = light.combine sky[i add 6], [power[i add 6] add a add 13.0 mul step]
+                out[i add 7] = light.combine sky[i add 7], [power[i add 7] add a add 15.0 mul step]
+            ]
+            a = row[k]
+            k = k add 1
+            i = i add 8
+        ]
+        out[i] = light.combine sky[i], [power[i] add a]
+        out[i add 1] = light.combine sky[i add 1], [power[i add 1] add a]
+        out[i add 2] = light.combine sky[i add 2], [power[i add 2] add a]
+        out[i add 3] = light.combine sky[i add 3], [power[i add 3] add a]
+        i = i add 4
+        y = y add 1
+    ]
+    = 0
+]
+
+# Linear 2x display scaling. Red and blue fit in separate 16-bit lanes.
+fn quarter [int a, int b] int [
+    int rb = [a band 16711935] mul 3 add [b band 16711935]
+    int green = [a band 65280] mul 3 add [b band 65280]
+    = [[[rb add 131074] shr 2] band 16711935] bor [[[green add 512] shr 2] band 65280]
+]
+
+pub fn expand [ptr int pixels, ptr int src, int w, int h] int [
+    int y = 0
+    int x = 0
+    int dst = 0
+    int left = 0
+    int right = 0
+    while [y lt h mul 2] [
+        int j = y div 2
+        int neighbor = m.clamp_int [j add 2 mul [y band 1] sub 1], 0, [h sub 1]
+        int a = j mul w
+        int b = neighbor mul w
+        left = quarter src[a], src[b]
+        pixels[dst] = left
+        dst = dst add 1
+        x = 1
+        while [x lt w] [
+            right = quarter src[a add x], src[b add x]
+            pixels[dst] = quarter left, right
+            pixels[dst add 1] = quarter right, left
+            dst = dst add 2
+            left = right
+            x = x add 1
+        ]
+        pixels[dst] = left
+        dst = dst add 1
+        y = y add 1
+    ]
+    = 0
+]
+
+# A settled map keeps the same pixel ownership as the trace. Each
+# worker clears and illuminates only its own rows, preserving the
+# accumulation order of all subpixel samples without a per-pixel lock.
+fn illuminate [int lane, float time, float exposure, mesh.Camera cam] int [
+    ptr float output = intensity
+    ptr Surface hits = surface
+    int row = lane
+    while [row lt height] [
+        int p = row mul width
+        int stop = p add width
+        while [p lt stop] [
+            output[p] = 0.0
+            p = p add 1
+        ]
+        row = row add lanes
+    ]
+    if [kr.inner lt 6.0] [
+        float ratio = kr.inner div 6.0
+        exposure = exposure mul ratio mul m.sqrt ratio
+    ]
+    float phase = time div 81.0
+    int j = lane mul stride
+    while [j lt count] [
+        float knots = light.emission hits[j].row, hits[j].fraction, hits[j].angle, hits[j].travel, [phase sub hits[j].delay]
+        int i = hits[j].pixel
+        output[i] = output[i] add hits[j].power mul knots mul exposure
+        j = j add 1
+    ]
+    if [overflow lt width mul height] [
+        streaming = true
+        stream_phase = phase
+        stream_gain = exposure
+        int line = overflow div width
+        int col = overflow mod width
+        while [line lt height] [
+            float y = [m.to_float [height div 2 sub line] sub 0.5] mul cam.scale
+            while [col lt width] [
+                float x = [m.to_float [col sub width div 2] add 0.5] mul cam.scale
+                sample_pixel [line mul width add col], [x mul cam.cr add y mul cam.sr], [y mul cam.cr sub x mul cam.sr], cam
+                col = col add 1
+            ]
+            col = 0
+            line = line add lanes
+        ]
+        streaming = false
+    ]
+    = 0
+]
+
+bool hardware_scale = false
+pub fn scale_layer [bool use_gl] ptr int [
+    hardware_scale = use_gl and not live and width ne full_w
+    if [hardware_scale] [ = small ]
+    = null
+]
+
+pub fn draw [ptr int pixels, float time, float exposure] int [
+    int start = clock.now_ms []
+    if [live] [
+        if [fresh] [
+            emission_ms = emission_ms add published_ms
+            fresh = false
+        ]
+        # No ray saw the disk, so every input to the glow kernel is zero.
+        if [count eq 0] [
+            int copy_start = clock.now_ms []
+            memcpy pixels, motion_frame, [width mul height mul 4]
+            compose_ms = compose_ms add clock.now_ms [] sub copy_start
+            = 0
+        ]
+        int spread_start = clock.now_ms []
+        if [not direct] [ glare.spread motion_energy, width, height ]
+        int combine_start = clock.now_ms []
+        compose pixels, width, height, motion_energy, motion_frame
+        bloom_ms = bloom_ms add combine_start sub spread_start
+        compose_ms = compose_ms add clock.now_ms [] sub combine_start
+        = 0
+    ]
+    if [count eq 0 and width eq full_w] [
+        memcpy pixels, background, [width mul height mul 4]
+        = 0
+    ]
+    ptr float output = intensity
+    job[0].time = time
+    job[0].exposure = exposure
+    message[0] = 2
+    int lane = 0
+    while [lane lt lanes] [
+        if [send sockets[lane], message, 4, 16384 ne 4] [ = 1 ]
+        lane = lane add 1
+    ]
+    lane = 0
+    while [lane lt lanes] [
+        if [recv sockets[lane], message, 4, 0 ne 4] [ = 1 ]
+        lane = lane add 1
+    ]
+    int lit = clock.now_ms []
+    if [not direct] [ glare.spread intensity, width, height ]
+    int blurred = clock.now_ms []
+    if [width eq full_w] [ compose pixels, width, height, output, background ]
+    else [
+        compose small, width, height, output, background
+        if [not hardware_scale] [ expand pixels, small, [full_w div 2], [full_h div 2] ]
+    ]
+    emission_ms = emission_ms add lit sub start
+    bloom_ms = bloom_ms add blurred sub lit
+    compose_ms = compose_ms add clock.now_ms [] sub blurred
+    = 0
+]

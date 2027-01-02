@@ -1,0 +1,20 @@
+use io
+use 'std/list' [ptr int] as ptrs
+use 'std/list' [long] as longs
+use 'std/list' [ptrs.List] as nested
+fn main [] int [
+    ptr longs.List a = longs.new []
+    longs.push a, 9000000000
+    io.print longs.get a, 0
+    ptr nested.List n = nested.new []
+    ptr ptrs.List inner = ptrs.new []
+    ptr int x = sys.alloc 1
+    x[0] = 7
+    ptrs.push inner, x
+    nested.push n, inner[0]
+    ptrs.List copy = nested.get n, 0
+    ptr int got = ptrs.get inner, 0
+    io.print got[0]
+    io.print copy.len
+    = 0
+]

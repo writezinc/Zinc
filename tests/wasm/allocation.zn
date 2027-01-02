@@ -1,0 +1,33 @@
+fn main [int argc, ptr str argv] int [
+    ptr int values = sys.alloc 2
+    if [not values] [ = 1 ]
+    values[0] = 11
+    values[1] = 22
+    values = sys.realloc values, 8
+    if [not values] [ = 2 ]
+    if [values[0] ne 11 or values[1] ne 22] [ = 3 ]
+    values[7] = 77
+    if [values[7] ne 77] [ = 4 ]
+
+    # On wasm32 this positive count of four-byte ints would wrap to
+    # one int if the element count were scaled in pointer-width math.
+    int too_many = 1073741824 add argc
+    ptr int oversized = sys.alloc too_many
+    if [oversized] [
+        sys.free oversized
+        sys.free values
+        = 5
+    ]
+    ptr int replacement = sys.realloc values, too_many
+    if [replacement] [
+        sys.free replacement
+        = 6
+    ]
+    if [values[0] ne 11 or values[1] ne 22 or values[7] ne 77] [
+        sys.free values
+        = 7
+    ]
+    sys.free values
+    io.print 'WASI allocation: @malloc( @realloc( passed'
+    = 0
+]

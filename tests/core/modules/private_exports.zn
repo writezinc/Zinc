@@ -1,0 +1,9 @@
+struct HiddenPoint [
+    int x
+]
+
+int hidden_value = 8
+
+pub fn make_hidden [] HiddenPoint [
+    = HiddenPoint [hidden_value]
+]

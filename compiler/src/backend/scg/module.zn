@@ -1,0 +1,574 @@
+# Whole-program selection for SCG. LLVM owns the functions where its optimizer
+# pays off, and the native backend emits everything else into one object.
+#
+# Every owner is fixed before any code is generated. Both sides share the
+# System V ABI for integers, booleans and pointers. Floats and aggregates are
+# passed differently, so a function that uses them in its signature must have
+# the same owner as all of its callers.
+struct ScgCall [
+    int target
+    bool in_loop
+    ptr ScgCall next
+]
+struct ScgNode [
+    ptr ScgFunction function
+    ptr ScgCall calls
+    int size
+    bool live
+    bool portable
+    # Native function with a caller in LLVM.
+    bool exported
+    # Set for LLVM. An empty reason means the native backend owns it.
+    str reason
+]
+ptr ScgNode g_scg_nodes = null
+int g_scg_node_count = 0
+# True while a program with both owners is emitted.
+bool g_scg_mixed = false
+str g_scg_module_dir = null
+bool g_scg_prefer_native = false
+
+fn scg_node_index [str name] int [
+    str text = fn_index_get 12, name
+    int index = 0 sub 1
+    if [not str.eq text, ''] [ index = native_decimal text ]
+    sys.free text
+    = index
+]
+
+fn scg_llvm_owned [str name] bool [
+    if [not g_scg_mixed] [ = false ]
+    int index = scg_node_index name
+    if [index lt 0] [ = false ]
+    = not str.eq g_scg_nodes[index].reason, ''
+]
+
+# Zinc functions get a private prefix in a mixed program. Otherwise one named
+# like a C function would replace it for the whole executable.
+fn scg_symbol [str name] str [
+    if [not g_scg_mixed or str.eq name, 'main'] [ = name ]
+    if [scg_node_index name lt 0] [ = name ]
+    = str.concat 'zs.', name
+]
+
+fn scg_exported [str name] bool [
+    if [not g_scg_mixed] [ = false ]
+    int index = scg_node_index name
+    if [index lt 0] [ = false ]
+    = g_scg_nodes[index].exported
+]
+
+fn scg_portable_type [str typ] bool [
+    if [str.eq typ, 'float'] [ = false ]
+    = not [is_aggregate_type typ]
+]
+
+fn scg_portable [ptr ScgFunction item] bool [
+    if [not [scg_portable_type item.result_type]] [ = false ]
+    int i = 0
+    while [i lt item.param_count] [
+        str typ = ir_param_type item.params, i
+        bool portable = scg_portable_type typ
+        sys.free typ
+        if [not portable] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# The native backend converts decimal literals exactly up to 15 digits.
+fn scg_long_float [str text] bool [
+    bytes raw = bytes.from_str text
+    int n = bytes.len raw
+    int digits = 0
+    bool point = false
+    bool found = false
+    int i = 0
+    while [i lt n and not found] [
+        int c = bytes.at raw, i
+        if [c ge 48 and c le 57] [ digits = digits add 1 ]
+        else [ if [c eq 46 and digits gt 0] [ point = true ]
+        else [
+            digits = 0
+            point = false
+        ] ]
+        if [point and digits gt 15] [ found = true ]
+        i = i add 1
+    ]
+    bytes.free raw
+    = found
+]
+
+fn scg_add_call [int self, int target, bool in_loop] int [
+    if [target lt 0] [ = 0 ]
+    ptr ScgCall call = sys.alloc 1
+    if [not call] [ = fatal 'SCG could not allocate a call edge' ]
+    call[0] = ScgCall [target, in_loop, g_scg_nodes[self].calls]
+    g_scg_nodes[self].calls = call
+    = 1
+]
+
+# A branch to a label that was already emitted closes a loop.
+fn scg_mark_loop [ptr IrNameTable labels, str target, int record, ptr int in_loop] bool [
+    ptr IrNameNode seen = ir_names_find labels, target
+    if [not seen] [ = false ]
+    int i = seen.block
+    while [i le record] [
+        in_loop[i] = 1
+        i = i add 1
+    ]
+    = true
+]
+
+fn scg_analyze [int self] int [
+    ptr ScgFunction function = g_scg_nodes[self].function
+    str code = function.code
+    int count = ir_index_record_count code
+    ptr int starts = sys.alloc [count add 1]
+    ptr int in_loop = sys.alloc [count add 1]
+    if [not starts or not in_loop] [ = fatal 'SCG could not allocate function analysis' ]
+    ir_index_fill code, count, starts
+    ptr IrNameTable labels = ir_names_new [count div 8]
+    int i = 0
+    while [i le count] [
+        in_loop[i] = 0
+        i = i add 1
+    ]
+    bool loops = false
+    i = 0
+    while [i lt count] [
+        str op = ir_index_field code, starts, i, 0
+        if [str.eq op, 'label'] [
+            str label = ir_index_field code, starts, i, 1
+            ir_names_add labels, label, i
+            sys.free label
+        ]
+        if [str.eq op, 'branch'] [
+            str target = ir_index_field code, starts, i, 1
+            if [scg_mark_loop labels, target, i, in_loop] [ loops = true ]
+            sys.free target
+        ]
+        if [str.eq op, 'cbranch'] [
+            str yes = ir_index_field code, starts, i, 2
+            str no = ir_index_field code, starts, i, 3
+            if [scg_mark_loop labels, yes, i, in_loop] [ loops = true ]
+            if [scg_mark_loop labels, no, i, in_loop] [ loops = true ]
+            sys.free yes
+            sys.free no
+        ]
+        sys.free op
+        i = i add 1
+    ]
+    bool recursive = false
+    i = 0
+    while [i lt count] [
+        str op = ir_index_field code, starts, i, 0
+        if [str.eq op, 'call'] [
+            str name = ir_index_field code, starts, i, 3
+            if [str.eq name, function.name] [ recursive = true ]
+            bool looped = in_loop[i] ne 0
+            scg_add_call self, [scg_node_index name], looped
+            sys.free name
+        ]
+        sys.free op
+        i = i add 1
+    ]
+    g_scg_nodes[self].size = count
+    if [scg_long_float code] [ g_scg_nodes[self].reason = 'long float literal' ]
+    else [ if [not g_scg_prefer_native] [
+        if [loops] [ g_scg_nodes[self].reason = 'loop' ]
+        else [ if [recursive] [ g_scg_nodes[self].reason = 'recursion' ] ]
+    ] ]
+    ir_names_free labels
+    ir_index_free starts
+    sys.free in_loop
+    = 0
+]
+
+fn scg_mark_live [int root] int [
+    ptr int work = sys.alloc g_scg_node_count
+    if [not work] [ = fatal 'SCG could not allocate the reachability list' ]
+    int pending = 1
+    work[0] = root
+    g_scg_nodes[root].live = true
+    while [pending gt 0] [
+        pending = pending sub 1
+        ptr ScgCall call = g_scg_nodes[work[pending]].calls
+        while [call] [
+            int target = call.target
+            if [not g_scg_nodes[target].live] [
+                g_scg_nodes[target].live = true
+                work[pending] = target
+                pending = pending add 1
+            ]
+            call = call.next
+        ]
+    ]
+    sys.free work
+    = 0
+]
+
+# Small functions called from a hot loop follow their caller, so that LLVM can
+# inline them. The limit is in IR records.
+fn scg_promote_callees [] bool [
+    bool changed = false
+    int i = 0
+    while [i lt g_scg_node_count] [
+        str reason = g_scg_nodes[i].reason
+        if [g_scg_nodes[i].live and not str.eq reason, ''] [
+            ptr ScgCall call = g_scg_nodes[i].calls
+            while [call] [
+                int target = call.target
+                bool hot = call.in_loop or str.eq reason, 'called in a loop' or str.eq reason, 'recursion'
+                if [hot and str.eq g_scg_nodes[target].reason, '' and g_scg_nodes[target].size le 40] [
+                    g_scg_nodes[target].reason = 'called in a loop'
+                    changed = true
+                ]
+                call = call.next
+            ]
+        ]
+        i = i add 1
+    ]
+    = changed
+]
+
+# Keep callers and callees together when their call cannot cross backends.
+fn scg_join_abi [] bool [
+    bool changed = false
+    int i = 0
+    while [i lt g_scg_node_count] [
+        ptr ScgCall call = g_scg_nodes[i].calls
+        while [call and g_scg_nodes[i].live] [
+            int target = call.target
+            if [not g_scg_nodes[target].portable] [
+                bool caller = not str.eq g_scg_nodes[i].reason, ''
+                bool callee = not str.eq g_scg_nodes[target].reason, ''
+                if [caller and not callee] [
+                    g_scg_nodes[target].reason = 'float or struct ABI'
+                    changed = true
+                ]
+                if [callee and not caller] [
+                    g_scg_nodes[i].reason = 'float or struct ABI'
+                    changed = true
+                ]
+            ]
+            call = call.next
+        ]
+        i = i add 1
+    ]
+    = changed
+]
+
+fn scg_nodes_close [] int [
+    int i = 0
+    while [i lt g_scg_node_count] [
+        ptr ScgCall call = g_scg_nodes[i].calls
+        while [call] [
+            ptr ScgCall next = call.next
+            sys.free call
+            call = next
+        ]
+        i = i add 1
+    ]
+    if [g_scg_nodes] [ sys.free g_scg_nodes ]
+    g_scg_nodes = null
+    g_scg_node_count = 0
+    = 0
+]
+
+# Returns how many live functions LLVM owns, or -1 after an error.
+fn scg_select [ptr ScgPlan plan] int [
+    if [plan.sealed or plan.count eq 0] [
+        fatal 'SCG needs an open plan with a main function'
+        = 0 sub 1
+    ]
+    g_scg_nodes = sys.alloc plan.count
+    if [not g_scg_nodes] [
+        fatal 'SCG could not allocate the call graph'
+        = 0 sub 1
+    ]
+    int main_index = 0 sub 1
+    ptr ScgFunction item = plan.first
+    while [item] [
+        int index = g_scg_node_count
+        g_scg_nodes[index] = ScgNode [item, null, 0, false, [scg_portable item], false, '']
+        str number = int.str index
+        fn_index_put 12, item.name, number
+        sys.free number
+        if [str.eq item.name, 'main'] [ main_index = index ]
+        g_scg_node_count = index add 1
+        item = item.next
+    ]
+    int i = 0
+    while [i lt g_scg_node_count and not g_fatal_error] [
+        scg_analyze i
+        i = i add 1
+    ]
+    if [main_index lt 0] [ fatal 'main function is required' ]
+    if [g_fatal_error] [ = 0 sub 1 ]
+    scg_mark_live main_index
+    ptr ScgDeclaration decl = plan.first_decl
+    while [decl] [
+        if [not str.eq decl.kind, 'string'] [
+            if [scg_long_float decl.value] [ g_scg_nodes[main_index].reason = 'long float literal' ]
+        ]
+        decl = decl.next
+    ]
+    if [not g_scg_prefer_native] [
+        while [scg_promote_callees []] [ continue ]
+    ]
+    while [scg_join_abi []] [ continue ]
+    int llvm = 0
+    i = 0
+    while [i lt g_scg_node_count] [
+        int owner = 2
+        if [not str.eq g_scg_nodes[i].reason, ''] [ owner = 1 ]
+        if [not g_scg_nodes[i].live] [ owner = 0 ]
+        g_scg_nodes[i].function.owner = owner
+        if [owner eq 1] [
+            llvm = llvm add 1
+            ptr ScgCall call = g_scg_nodes[i].calls
+            while [call] [
+                int target = call.target
+                g_scg_nodes[target].exported = str.eq g_scg_nodes[target].reason, ''
+                call = call.next
+            ]
+        ]
+        i = i add 1
+    ]
+    plan.sealed = true
+    = llvm
+]
+
+# Mark the string IDs that text refers to.
+fn scg_note_strings [str text, ptr int used, int limit] int [
+    bytes raw = bytes.from_str text
+    int n = bytes.len raw
+    int i = 0
+    while [i add 3 lt n] [
+        if [[bytes.at raw, i] eq 36 and [bytes.at raw, [i add 1]] eq 115 and [bytes.at raw, [i add 2]] eq 58] [
+            i = i add 3
+            int id = 0
+            int c = bytes.at raw, i
+            while [c ge 48 and c le 57] [
+                id = id mul 10 add c sub 48
+                i = i add 1
+                c = bytes.at raw, i
+            ]
+            if [id lt limit] [ used[id] = 1 ]
+        ] else [ i = i add 1 ]
+    ]
+    bytes.free raw
+    = 0
+]
+
+# Register the strings used by one owner, and by the globals it defines.
+fn scg_register_strings [ptr ScgPlan plan, int owner, bool globals] int [
+    int limit = g_string_id add 1
+    ptr int used = sys.alloc limit
+    if [not used] [ = fatal 'SCG could not allocate the string list' ]
+    int i = 0
+    while [i lt limit] [
+        used[i] = 0
+        i = i add 1
+    ]
+    ptr ScgFunction item = plan.first
+    while [item] [
+        if [item.owner eq owner] [ scg_note_strings item.code, used, limit ]
+        item = item.next
+    ]
+    ptr ScgDeclaration decl = plan.first_decl
+    while [decl and globals] [
+        if [not str.eq decl.kind, 'string'] [ scg_note_strings decl.value, used, limit ]
+        decl = decl.next
+    ]
+    decl = plan.first_decl
+    while [decl] [
+        if [str.eq decl.kind, 'string'] [
+            if [used[decl.count]] [
+                if [owner eq 1] [ backend_register_string decl.count, decl.value ]
+                else [ native_register_string decl.count, decl.value ]
+            ]
+        ]
+        decl = decl.next
+    ]
+    sys.free used
+    = 0
+]
+
+fn scg_native_constant [ptr ScgPlan plan, str value] str [
+    if [not str.starts value, '$a:'] [ = str.slice value, 0, str.len value ]
+    ptr ScgDeclaration node = plan.first_decl
+    while [node] [
+        if [str.eq node.name, value] [ break ]
+        node = node.next
+    ]
+    if [not node] [
+        fatal 'SCG aggregate constant handle is missing'
+        = str.slice '', 0, 0
+    ]
+    str values = str.slice '', 0, 0
+    int i = 0
+    while [i lt node.count and not g_fatal_error] [
+        str key = int.str i
+        str child = map_get node.value, key
+        str resolved = scg_native_constant plan, child
+        str next = map_put values, key, resolved
+        sys.free values
+        sys.free key
+        sys.free child
+        sys.free resolved
+        values = next
+        i = i add 1
+    ]
+    = native_const_aggregate values
+]
+
+fn scg_native_begin [] int [
+    native_module_begin 0
+    g_native_fast_calls = true
+    g_native_cc = true
+    = 0
+]
+
+fn scg_native_functions [ptr ScgPlan plan] int [
+    ptr ScgFunction item = plan.first
+    while [item and not g_fatal_error] [
+        if [item.owner eq 2] [ native_lower_function item.name, item.result_type, item.params, item.param_count, item.code ]
+        item = item.next
+    ]
+    = 0
+]
+
+fn scg_module_path [str name] str [
+    str prefix = str.concat g_scg_module_dir, '/'
+    str path = str.concat prefix, name
+    sys.free prefix
+    = path
+]
+
+fn scg_module_report [int llvm] int [
+    if [not process.env 'ZINC_SCG_TRACE'] [ = 0 ]
+    int native = 0
+    int unused = 0
+    int i = 0
+    while [i lt g_scg_node_count] [
+        str name = g_scg_nodes[i].function.name
+        str reason = g_scg_nodes[i].reason
+        if [g_scg_nodes[i].function.owner eq 0] [ unused = unused add 1 ]
+        if [g_scg_nodes[i].function.owner eq 1] [ io.print 'SCG owner [name]: llvm ([reason])' ]
+        if [g_scg_nodes[i].function.owner eq 2] [
+            native = native add 1
+            io.print 'SCG owner [name]: native'
+        ]
+        i = i add 1
+    ]
+    io.print 'SCG plan: native [native], llvm [llvm], unused [unused]'
+    = 0
+]
+
+# No function needs LLVM. Link one native object with the Zinc runtime.
+fn scg_emit_native_program [ptr ScgPlan plan] int [
+    scg_native_begin []
+    scg_register_strings plan, 2, true
+    ptr ScgDeclaration decl = plan.first_decl
+    while [decl and not g_fatal_error] [
+        if [str.eq decl.kind, 'global'] [
+            str value = scg_native_constant plan, decl.value
+            if [not g_fatal_error] [ native_global_decl decl.name, decl.typ, value ]
+        ]
+        decl = decl.next
+    ]
+    scg_native_functions plan
+    if [g_fatal_error] [ = 0 ]
+    str path = scg_module_path 'native-executable'
+    int wrote = native_write_output path
+    sys.free path
+    if [not wrote or g_fatal_error] [ = 0 ]
+    path = scg_module_path 'mode'
+    if [not io.write_text path, 'native\n'] [ = fatal 'SCG could not write the mode marker' ]
+    sys.free path
+    g_scg_direct_done = true
+    = 1
+]
+
+# Native code in a mixed program allocates and prints through these, so both
+# sides share one allocator policy and one stdout buffer.
+fn scg_emit_support [] int [
+    backend_emit_line 'define ptr @zinc_scg_alloc(i32 %count, i32 %width, ptr %old) {'
+    backend_emit_line 'entry:'
+    backend_emit_line '  %wide = zext i32 %width to i64'
+    backend_emit_line '  %value = call ptr @zinc.checked.realloc(ptr %old, i32 %count, i64 %wide)'
+    backend_emit_line '  ret ptr %value'
+    backend_emit_line '}'
+    backend_emit_line 'define i32 @zinc_scg_print(ptr %text) {'
+    backend_emit_line 'entry:'
+    backend_emit_line '  %missing = icmp eq ptr %text, null'
+    backend_emit_line '  %safe = select i1 %missing, ptr @.zinc.empty, ptr %text'
+    backend_emit_line '  %result = call i32 @puts(ptr %safe)'
+    backend_emit_line '  ret i32 %result'
+    backend_emit_line '}'
+    = 0
+]
+
+fn scg_emit_mixed_program [ptr ScgPlan plan] int [
+    g_scg_mixed = true
+    # LLVM side: every struct and global, and the functions it owns.
+    scg_register_strings plan, 1, true
+    ptr ScgDeclaration decl = plan.first_decl
+    while [decl and not g_fatal_error] [
+        if [str.eq decl.kind, 'struct'] [ backend_struct_decl decl.name, decl.value, decl.count ]
+        if [str.eq decl.kind, 'global'] [
+            str value = scg_llvm_constant plan, decl.value
+            if [not g_fatal_error] [ backend_global_decl decl.name, decl.typ, value ]
+            sys.free value
+        ]
+        decl = decl.next
+    ]
+    scg_emit_support []
+    int native = 0
+    int i = 0
+    while [i lt g_scg_node_count and not g_fatal_error] [
+        ptr ScgFunction item = g_scg_nodes[i].function
+        if [item.owner eq 1] [ ir_lower_optimized item.name, item.result_type, item.params, item.param_count, item.code ]
+        if [item.owner eq 2] [
+            native = native add 1
+            if [g_scg_nodes[i].exported] [ backend_declare_function item.name, item.result_type, item.params, item.param_count ]
+        ]
+        i = i add 1
+    ]
+    str objects = ''
+    if [native and not g_fatal_error] [
+        scg_native_begin []
+        g_native_emit_object = true
+        scg_register_strings plan, 2, false
+        scg_native_functions plan
+        if [g_fatal_error] [ = 0 ]
+        str path = scg_module_path '0.o'
+        int wrote = native_write_output path
+        sys.free path
+        if [not wrote or g_fatal_error] [ = 0 ]
+        objects = '0.o\n'
+    ]
+    if [g_fatal_error] [ = 0 ]
+    str list = scg_module_path 'objects.list'
+    if [not io.write_text list, objects] [ = fatal 'SCG could not write the object list' ]
+    sys.free list
+    = 1
+]
+
+fn scg_emit_module [ptr ScgPlan plan] int [
+    # A small integer program needs no runtime, so it skips the linker too.
+    if [scg_direct_candidate plan] [
+        g_scg_split_dir = g_scg_module_dir
+        = scg_emit_direct plan
+    ]
+    int llvm = scg_select plan
+    if [llvm lt 0 or g_fatal_error] [ = 0 ]
+    scg_module_report llvm
+    if [llvm eq 0] [ scg_emit_native_program plan ]
+    else [ scg_emit_mixed_program plan ]
+    g_scg_mixed = false
+    scg_nodes_close []
+    = 0
+]

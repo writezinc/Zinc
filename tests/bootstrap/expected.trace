@@ -1,0 +1,9 @@
+seed -> build/zincc-stage1.ll
+link -> build/zincc-stage1
+zincc-stage1 -> build/zincc-stage2.ll
+link -> build/zincc-stage2
+zincc-stage2 -> build/zincc-stage3.ll
+link -> build/zincc.next
+zincc.next -> build/zincc-stage4.ll
+zincc.next -> build/zinc-driver.ll
+link -> build/zinc-driver.next

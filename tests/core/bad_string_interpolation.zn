@@ -1,0 +1,7 @@
+struct Point [ int x int y ]
+fn main [] int [
+    Point p = Point [1, 2]
+    str text = 'at [p]'
+    io.print text
+    = 0
+]

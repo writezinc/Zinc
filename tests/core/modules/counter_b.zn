@@ -1,0 +1,6 @@
+pub int value = 30
+
+pub fn counter_b [] int [
+    value = value add 2
+    = value
+]

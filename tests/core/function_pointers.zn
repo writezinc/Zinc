@@ -1,0 +1,96 @@
+use io
+use './modules/fn_geo.zn' as geo
+
+struct Hooks [
+    fn [] int tick
+]
+
+Hooks g_hooks = Hooks [null]
+
+struct Block [
+    str name
+    fn [int, int] int on_use
+    fn [] int on_break
+]
+
+struct Pair [
+    int a
+    int b
+]
+
+fn add_up [int x, int y] int [
+    = x add y
+]
+
+fn times [int x, int y] int [
+    = x mul y
+]
+
+fn seven [] int [
+    = 7
+]
+
+fn swap [Pair p] Pair [
+    = Pair [p.b, p.a]
+]
+
+fn apply [fn [int, int] int op, int x, int y] int [
+    = op.call x, y
+]
+
+fn pick [bool product] fn [int, int] int [
+    if [product] [ = &times ]
+    = &add_up
+]
+
+fn hello [str who] str [
+    = 'hi [who]'
+]
+
+fn main [] int [
+    fn [int, int] int f = &add_up
+    io.print f.call 2, 3
+    f = &times
+    io.print f.call 2, 3 add 1
+    io.print apply &add_up, 10, 20
+    io.print apply f, 10, 20
+    io.print apply [pick false], 4, 4
+
+    Block stone = Block ['stone', &add_up, &seven]
+    io.print stone.on_use.call 5, 6
+    io.print stone.on_break.call []
+
+    ptr Block blocks = sys.alloc 2
+    blocks[0] = stone
+    blocks[1] = Block ['dirt', &times, null]
+    int i = 0
+    while [i lt 2] [
+        io.print blocks[i].on_use.call 4, 5
+        i = i add 1
+    ]
+    if [blocks[1].on_break eq null] [ io.print 'dirt has no break' ]
+    if [f ne &add_up and f eq &times] [ io.print 'f is times' ]
+
+    arr fn [int, int] int 2 table = [&add_up, &times]
+    io.print table[1].call 9, 9
+
+    fn [int] int g = &geo.triple
+    io.print g.call 14
+
+    fn [Pair] Pair h = &swap
+    Pair one = Pair [1, 2]
+    Pair two = h.call one
+    io.print two.a
+
+    fn [str] str greet = &hello
+    int k = 0
+    while [k lt 3] [
+        str s = greet.call 'bob'
+        io.print s
+        k = k add 1
+    ]
+    g_hooks.tick = &seven
+    io.print g_hooks.tick.call []
+    sys.free blocks
+    = 0
+]

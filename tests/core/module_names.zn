@@ -1,0 +1,15 @@
+use io
+use './names/other.zn' as other
+use './names/words.zn' as words
+use './names/named.zn' as named
+
+fn draw [float t] int [ = [t mul 2.0] as int ]
+
+fn main [] int [
+    if [[words.total []] ne 10] [ io.print 'own function' = 1 ]
+    if [[draw 3.0] ne 6] [ io.print 'entry function' = 1 ]
+    if [not [str.eq [named.shown []], 'other']] [ io.print 'own alias' = 1 ]
+    if [other.alias ne 4 or not [str.eq other.text, 'other']] [ io.print 'global' = 1 ]
+    io.print 'module names: ok'
+    = 0
+]

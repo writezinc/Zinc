@@ -1,0 +1,20 @@
+fn main [] int [
+    if [factorial 5 ne 120] [ = 1 ]
+    if [even 10 ne 1] [ = 2 ]
+    = 42
+]
+
+fn factorial [int value] int [
+    if [value le 1] [ = 1 ]
+    = value mul factorial [value sub 1]
+]
+
+fn even [int value] int [
+    if [value eq 0] [ = 1 ]
+    = odd [value sub 1]
+]
+
+fn odd [int value] int [
+    if [value eq 0] [ = 0 ]
+    = even [value sub 1]
+]

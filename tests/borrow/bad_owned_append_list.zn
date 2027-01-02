@@ -1,0 +1,23 @@
+# expect: may already own that block
+# A block that owns others, put at a place found by walking a list.
+struct Node [
+    # sbc:own
+    str name
+    # sbc:own
+    ptr Node next
+]
+fn mk [] ptr Node [
+    ptr Node n = sys.alloc 1
+    n.name = str.slice 'abc', 0, 3
+    = n
+]
+fn main [] int [
+    ptr Node head = mk []
+    head.next = mk []
+    ptr Node other = mk []
+    other.next = mk []
+    ptr Node at = head
+    while [at.next] [ at = at.next ]
+    at.next = other
+    = 0
+]

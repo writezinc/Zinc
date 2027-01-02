@@ -1,0 +1,457 @@
+fn emit_struct_ir [int unused] int [
+    expect_id 'struct'
+    str name = module_struct_symbol g_tok_file, g_text
+    next_tok 0
+    expect_kind 'lb'
+    skip_nl 0
+    str fields = ''
+    int count = 0
+    while [not str.eq g_kind, 'rb' and not str.eq g_kind, 'eof' and g_fatal_error eq 0] [
+        if [str.eq g_kind, 'id' and str.eq g_text, 'pub'] [ next_tok 0 ]
+        str typ = parse_type 0
+        next_tok 0
+        fields = ir_fields_add fields, count, typ
+        count = count add 1
+        skip_nl 0
+    ]
+    if [g_fatal_error eq 0] [ expect_kind 'rb' ]
+    ir_struct_decl name, fields, count
+    = 0
+]
+
+fn emit_global_ir [int unused] int [
+    str typ = parse_type 0
+    str name = module_global_symbol g_tok_file, g_text
+    next_tok 0
+    expect_kind 'assign'
+    str value = parse_global_constant typ
+    ir_global_decl name, typ, value
+    = 0
+]
+
+fn skip_declaration_line [int unused] int [
+    if [g_scg_defer and str.eq g_text, 'extern'] [
+        if [not scg_plan_add_data g_scg_trace_plan, 'extern', '', '', '', 0] [ fatal 'SCG could not retain extern declaration' ]
+    ]
+    while [not str.eq g_kind, 'nl' and not str.eq g_kind, 'eof'] [ next_tok 0 ]
+    = 0
+]
+
+fn emit_function_ir [int unused] int [
+    if [g_sbc] [ g_sbc_fn_trusted = str.eq [sbc_pragma_above g_tok_file, g_tok_line], 'trust' ]
+    expect_id 'fn'
+    str name = module_function_symbol g_tok_file, g_text
+    next_tok 0
+    expect_kind 'lb'
+
+    str params = ''
+    int param_count = 0
+    while [not str.eq g_kind, 'rb' and g_fatal_error eq 0] [
+        str typ = parse_type 0
+        str pname = g_text
+        next_tok 0
+        params = ir_params_add params, param_count, typ, pname
+        param_count = param_count add 1
+        if [str.eq g_kind, 'comma'] [ next_tok 0 ]
+        else [ break ]
+    ]
+    if [g_fatal_error] [ = 0 ]
+    expect_kind 'rb'
+
+    str ret = 'int'
+    if [str.eq g_kind, 'id'] [ ret = parse_type 0 ]
+    g_current_ret = ret
+    g_locals = ''
+    g_local_addrs = ''
+    g_temp = 0
+    g_label = 0
+    g_terminated = 0
+    g_current_label = ''
+    g_break_label = ''
+    g_continue_label = ''
+    g_temp_depth = 0
+    g_loop_temp_depth = 0
+    g_decls = ''
+    g_decl_count = 0
+
+    ir_begin_function name, ret, params, param_count
+
+    int i = 0
+    while [i lt param_count] [
+        str ptype = ir_param_type params, i
+        str pname2 = ir_param_name params, i
+        str paddr = ir_stack_alloc ptype
+        str pvalue = ir_param_value pname2
+        ir_store ptype, pvalue, paddr
+        g_locals = map_put g_locals, pname2, ptype
+        g_local_addrs = map_put g_local_addrs, pname2, paddr
+        if [g_sbc] [ sbc_name_local paddr, pname2 ]
+        if [g_debug] [
+            g_dbg_locals = map_put g_dbg_locals, paddr, pname2
+            g_dbg_params = map_put g_dbg_params, paddr, [int.str [i add 1]]
+        ]
+        i = i add 1
+    ]
+
+    parse_block_ir 0
+    if [g_fatal_error] [ = 0 ]
+    if [g_terminated eq 0] [
+        if [function_falls_off []] [
+            fail_prev 'this function can end without returning a value; end it with = value'
+        ]
+        str fallback = ir_default_value ret
+        ir_return ret, fallback
+    ]
+    warn_unused_locals []
+    ir_end_function 0
+    = 0
+]
+
+fn compile_source [str source] str [
+    g_error = 0
+    g_error_count = 0
+    g_fatal_error = 0
+    g_error_message = ''
+    g_diagnostic_json = ''
+    g_warning_json = ''
+    g_warning_count = 0
+    g_out = str.slice '', 0, 0
+    g_types = str.slice '', 0, 0
+    g_string_id = 0
+    scg_trace_close []
+    g_scg_defer = false
+    g_scg_direct_done = false
+    g_uses_temp = false
+    g_uses_wide = false
+    g_auto_temp = false
+    g_makes_strings = false
+    sbc_begin_module []
+    if [g_fatal_error] [ = '' ]
+    source = expand_declarations source
+    if [g_fatal_error] [ = '' ]
+    scan_top source
+    if [g_fatal_error] [ = '' ]
+
+    if [not g_check_mode and [process.env 'ZINC_SCG_DEFER' or g_scg_object_name or g_scg_split_dir or g_scg_module_dir]] [
+        if [not str.eq g_target_name, 'llvm'] [
+            fatal 'SCG deferred emission currently requires the LLVM backend'
+            = ''
+        ]
+        g_scg_defer = true
+    ]
+    # The native backend and SCG emission have no temp blocks. The switch only
+    # changes when memory is given back, so they build without it.
+    # ZINC_AUTO_TEMP=0 turns automatic temp blocks off.
+    if [g_makes_strings and not str.eq [process.env 'ZINC_AUTO_TEMP'], '0' and not str.eq g_target_name, 'native' and not g_scg_defer] [
+        g_auto_temp = true
+        g_uses_temp = true
+        g_string_free = map_new []
+    ]
+    if [not g_check_mode and [g_scg_defer or process.env 'ZINC_SCG_TRACE']] [
+        g_scg_trace_plan = scg_plan_new []
+        if [not g_scg_trace_plan] [
+            fatal 'SCG preflight could not allocate a plan'
+            = ''
+        ]
+    ]
+    ir_module_begin 0
+    reset source
+    skip_nl 0
+    while [not str.eq g_kind, 'eof' and g_fatal_error eq 0] [
+        if [str.eq g_kind, 'id' and str.eq g_text, 'pub'] [
+            next_tok 0
+            if [str.eq g_kind, 'id' and str.eq g_text, 'fn'] [
+                bool entry_file = str.eq g_tok_file, g_module_entry_path
+                emit_function_ir 0
+                if [entry_file] [ ir_export_function g_ir_function_name ]
+            ]
+            else [
+                if [str.eq g_kind, 'id' and str.eq g_text, 'extern'] [ skip_declaration_line 0 ]
+                else [
+                    if [str.eq g_kind, 'id' and str.eq g_text, 'struct'] [ emit_struct_ir 0 ]
+                    else [
+                        if [str.eq g_kind, 'id' and is_type_start g_text] [ emit_global_ir 0 ]
+                        else [
+                            if [str.eq g_kind, 'id' and str.eq g_text, 'use'] [
+                                while [not str.eq g_kind, 'nl' and not str.eq g_kind, 'eof'] [ next_tok 0 ]
+                            ]
+                            else [
+                                fatal 'pub applies to functions, structs, globals, and imports'
+                                = ''
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        else [
+            if [str.eq g_kind, 'id' and str.eq g_text, 'use'] [
+                next_tok 0
+                while [not str.eq g_kind, 'nl' and not str.eq g_kind, 'eof'] [ next_tok 0 ]
+            ]
+            else [
+                if [str.eq g_kind, 'id' and str.eq g_text, 'struct'] [ emit_struct_ir 0 ]
+                else [
+                    if [str.eq g_kind, 'id' and str.eq g_text, 'fn'] [ emit_function_ir 0 ]
+                    else [
+                        if [str.eq g_kind, 'id' and [str.eq g_text, 'extern' or str.eq g_text, 'link']] [ skip_declaration_line 0 ]
+                        else [
+                            if [str.eq g_kind, 'id' and is_type_start g_text] [ emit_global_ir 0 ]
+                            else [
+                                fatal 'unsupported top level item'
+                                = ''
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        skip_nl 0
+    ]
+    if [g_sbc and not g_fatal_error] [ sbc_finish 0 ]
+    if [g_fatal_error or g_error or g_check_mode] [
+        scg_trace_close []
+        = ''
+    ]
+    if [g_scg_defer] [
+        if [g_scg_object_name] [ scg_emit_object g_scg_trace_plan, g_scg_object_name, g_scg_object_path ]
+        else [ if [g_scg_module_dir] [ scg_emit_module g_scg_trace_plan ] else [ ir_emit_plan g_scg_trace_plan ] ]
+    ]
+    if [g_fatal_error or g_error] [
+        scg_trace_close []
+        = ''
+    ]
+    if [process.env 'ZINC_SCG_TRACE' and not g_scg_module_dir] [ scg_trace_report [] ]
+    else [ scg_trace_close [] ]
+    = ir_module_finish 0
+]
+
+fn compiler_check_overlay_path [str path, int snapshot] int [
+    if [not str.starts path, '/'] [ = 0 ]
+    int i = 0
+    while [i lt str.len path] [
+        int c = str.at path, i
+        if [c eq 10 or c eq 13] [ = 0 ]
+        if [snapshot and c eq 61] [ = 0 ]
+        i = i add 1
+    ]
+    = 1
+]
+
+fn compiler_check_json [int argc, ptr str argv] int [
+    if [argc lt 3 or argc gt 132] [ = 2 ]
+    g_check_mode = 1
+    g_target_name = 'llvm'
+    if [argc ge 4 and str.eq argv[3], '--overlays'] [
+        int pairs = argc sub 4
+        if [pairs mod 2 ne 0] [ = 2 ]
+        int i = 4
+        while [i lt argc] [
+            str original = argv[i]
+            int next = i add 1
+            str snapshot = argv[next]
+            int original_ok = compiler_check_overlay_path original, 0
+            int snapshot_ok = compiler_check_overlay_path snapshot, 1
+            if [not original_ok or not snapshot_ok] [ = 2 ]
+            original = path_normalize original
+            str key = module_key original
+            str existing = map_get g_check_overlays, key
+            if [not str.eq existing, ''] [ = 2 ]
+            g_check_overlays = map_put g_check_overlays, key, snapshot
+            i = i add 2
+        ]
+    ]
+    else [
+        if [argc gt 4] [ = 2 ]
+        if [argc eq 4] [ g_check_overlay = argv[3] ]
+    ]
+    str source = load_program argv[2]
+    if [g_module_error] [
+        str item = diagnostic_json_item g_module_error_message, argv[2], 0, 0, 0, 1
+        str result = str.concat '{"version":1,"ok":false,"diagnostics":[', item
+        result = str.concat result, ']}'
+        io.print '[result]'
+        = 1
+    ]
+    compile_source source
+    if [g_error] [
+        str result = str.concat '{"version":1,"ok":false,"diagnostics":[', g_diagnostic_json
+        result = str.concat result, ']}'
+        io.print '[result]'
+        = 1
+    ]
+    str result = str.concat '{"version":1,"ok":true,"diagnostics":[', g_warning_json
+    result = str.concat result, ']}'
+    io.print '[result]'
+    = 0
+]
+
+# Says which file could not be written: the status alone tells nobody why.
+fn write_file [str file, str text] bool [
+    if [io.write_text file, text ne 0] [ = true ]
+    io.print 'error: cannot write [file]'
+    = false
+]
+
+fn main [int argc, ptr str argv] int [
+    if [argc ge 2 and str.starts argv[1], '--borrow='] [
+        g_sbc_flag = str.slice argv[1], 9, str.len argv[1]
+        int next = 1
+        while [next lt argc sub 1] [
+            argv[next] = argv[next add 1]
+            next = next add 1
+        ]
+        argc = argc sub 1
+    ]
+    if [argc ge 2 and str.eq argv[1], '--profile'] [
+        g_profile = true
+        int next = 1
+        while [next lt argc sub 1] [
+            argv[next] = argv[next add 1]
+            next = next add 1
+        ]
+        argc = argc sub 1
+    ]
+    if [argc ge 2 and str.eq argv[1], '--debug'] [
+        g_debug = true
+        int next = 1
+        while [next lt argc sub 1] [
+            argv[next] = argv[next add 1]
+            next = next add 1
+        ]
+        argc = argc sub 1
+    ]
+    if [argc ge 2 and str.eq argv[1], '--check-json'] [ = compiler_check_json argc, argv ]
+    if [argc lt 3] [ = 2 ]
+    # --emit-c writes C for GCC, which optimizes it as clang does for LLVM IR.
+    if [str.eq argv[1], '--emit-c'] [ g_emit_c = true ]
+    if [str.eq argv[1], '--quick'] [ g_ir_unchecked = true ]
+    if [g_emit_c or g_ir_unchecked or str.eq argv[1], '--for-clang'] [
+        g_ir_for_clang = true
+        int at = 1
+        while [at lt argc sub 1] [
+            argv[at] = argv[at add 1]
+            at = at add 1
+        ]
+        argc = argc sub 1
+        if [argc lt 3] [ = 2 ]
+    ]
+    g_target_name = process.env 'ZINC_BACKEND'
+    # Windows hosts do not require a Unix env command to select PE.
+    if [str.eq argv[1], '--native-windows'] [
+        if [argc lt 4 or argc gt 5] [ = 2 ]
+        g_target_name = 'native-windows'
+        argv[1] = argv[2]
+        argv[2] = argv[3]
+        if [argc eq 5] [ argv[3] = argv[4] ]
+        argc = argc sub 1
+    ]
+    g_native_windows = str.eq g_target_name, 'native-windows'
+    bool shared_runtime = str.eq g_target_name, 'native-runtime-shared'
+    g_native_runtime = shared_runtime or str.eq g_target_name, 'native-runtime'
+    g_native_emit_object = g_native_runtime or str.eq g_target_name, 'native-object'
+    g_native_dynamic = shared_runtime or str.eq g_target_name, 'native-dynamic'
+    g_native_ld = str.eq g_target_name, 'native-ld'
+    g_native_cc = g_native_windows or g_native_dynamic or g_native_ld or g_native_emit_object or str.eq g_target_name, 'native-cc'
+    if [g_native_cc] [
+        g_target_name = 'native'
+        int i = 4
+        while [i lt argc] [
+            g_native_link_args = str.concat g_native_link_args, '\n'
+            g_native_link_args = str.concat g_native_link_args, argv[i]
+            i = i add 1
+        ]
+    ]
+    if [not str.eq g_target_name, 'native' and not str.eq g_target_name, 'wasm'] [ g_target_name = 'llvm' ]
+    if [str.eq g_target_name, 'native'] [ g_native_output = argv[2] ]
+    g_scg_object_name = process.env 'ZINC_SCG_OBJECT'
+    if [g_scg_object_name and str.eq g_scg_object_name, ''] [ g_scg_object_name = null ]
+    if [g_scg_object_name] [ g_scg_object_path = argv[2] ]
+    g_scg_split_dir = process.env 'ZINC_SCG_SPLIT_DIR'
+    if [g_scg_split_dir and str.eq g_scg_split_dir, ''] [ g_scg_split_dir = null ]
+    g_scg_module_dir = process.env 'ZINC_SCG_MODULE_DIR'
+    if [g_scg_module_dir and str.eq g_scg_module_dir, ''] [ g_scg_module_dir = null ]
+    # Status 3 sends the driver to clang.
+    if [g_emit_c and [not str.eq g_target_name, 'llvm' or g_scg_object_name or g_scg_split_dir or g_scg_module_dir or process.env 'ZINC_SCG_DEFER']] [ = 3 ]
+    g_scg_prefer_native = false
+    if [process.env 'ZINC_SCG_PREFER_NATIVE'] [ g_scg_prefer_native = true ]
+    g_scg_batch_limit = 0
+    str batch_size = process.env 'ZINC_SCG_BATCH_SIZE'
+    if [batch_size and not str.eq batch_size, ''] [
+        if [not g_scg_split_dir or not scg_number batch_size or str.len batch_size gt 2] [
+            io.print 'error: SCG batch size must be between 2 and 64 in split mode'
+            = 2
+        ]
+        g_scg_batch_limit = native_decimal batch_size
+        if [g_scg_batch_limit lt 2 or g_scg_batch_limit gt 64] [
+            io.print 'error: SCG batch size must be between 2 and 64 in split mode'
+            = 2
+        ]
+    ]
+    if [g_native_cc and [g_scg_split_dir or g_scg_object_name or g_scg_module_dir or g_scg_defer]] [
+        io.print 'error: native-cc cannot emit SCG objects'
+        = 2
+    ]
+    if [g_scg_module_dir and [g_scg_split_dir or g_scg_object_name]] [
+        io.print 'error: SCG module mode cannot be combined with split or single-object mode'
+        = 1
+    ]
+    if [g_scg_split_dir and g_scg_object_name] [
+        io.print 'error: SCG split and single-object modes cannot be combined'
+        = 1
+    ]
+    str source = load_program argv[1]
+    if [g_native_windows and not g_module_error] [ source = win_load_runtime source ]
+    if [g_module_error] [
+        io.print 'error: [g_module_error_message]'
+        = 1
+    ]
+    # GCC takes longer than clang to optimize a large program, so one gets LLVM
+    # IR instead, and status 4 says so.
+    bool too_large_for_c = g_emit_c and str.len source gt 24000 and not str.eq [process.env 'ZINC_RELEASE_BACKEND'], 'gcc'
+    if [too_large_for_c] [ g_emit_c = false ]
+    str output = compile_source source
+    # ZINC_NATIVE_PROBE asks for status 3 and no message when only the native
+    # backend is at fault, so that the caller can use LLVM instead.
+    if [g_error and g_native_rejected and process.env 'ZINC_NATIVE_PROBE'] [ = 3 ]
+    if [g_error] [
+        io.print '[g_error_message]'
+        = 1
+    ]
+    if [g_scg_direct_done] [
+        if [argc ge 4] [
+            str deps = argv[3]
+            if [not write_file deps, g_module_source_paths] [ = 1 ]
+        ]
+        = 0
+    ]
+    if [g_scg_object_name] [ = 0 ]
+    if [str.eq g_target_name, 'wasm'] [
+        if [wasm_write_output argv[2] eq 0] [
+            io.print '[g_error_message]'
+            = 1
+        ]
+        = 0
+    ]
+    if [str.eq g_target_name, 'native'] [
+        if [native_write_output argv[2] eq 0] [
+            if [process.env 'ZINC_NATIVE_PROBE'] [ = 3 ]
+            io.print '[g_error_message]'
+            = 1
+        ]
+        if [argc ge 4] [
+            str deps = argv[3]
+            if [not write_file deps, g_module_source_paths] [ = 1 ]
+        ]
+        = 0
+    ]
+    if [g_c_unsupported] [ = 3 ]
+    str target = argv[2]
+    if [not write_file target, output] [ = 1 ]
+    if [argc ge 4] [
+        str deps = argv[3]
+        if [not write_file deps, g_module_source_paths] [ = 1 ]
+    ]
+    if [too_large_for_c] [ = 4 ]
+    = 0
+]

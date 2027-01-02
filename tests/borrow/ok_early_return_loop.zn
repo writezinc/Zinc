@@ -1,0 +1,24 @@
+fn find [int want] int [
+    ptr int p = sys.alloc 8
+    int i = 0
+    while [i lt 8] [
+        p[i] = i mul i
+        i = i add 1
+    ]
+    i = 0
+    while [i lt 8] [
+        if [p[i] eq want] [
+            sys.free p
+            = i
+        ]
+        if [p[i] gt want] [ break ]
+        i = i add 1
+    ]
+    sys.free p
+    = 0 sub 1
+]
+fn main [] int [
+    find 9
+    find 10
+    = 0
+]

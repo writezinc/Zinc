@@ -1,0 +1,183 @@
+# A hash map from text to any type.
+#
+#   use 'std/map' [int] as counts
+#   ptr counts.Map seen = counts.new []
+#   counts.set seen, 'stone', 1
+#   int n = counts.get seen, 'stone', 0
+#
+# The map keeps its own copy of each key. counts.free frees the map, not what
+# the values point to.
+generic module [V]
+
+pub struct Map [
+    ptr str keys
+    ptr V values
+    # 0 empty, 1 in use, 2 removed
+    ptr int states
+    pub int len
+    int filled
+    pub int capacity
+]
+
+pub fn new [] ptr Map [
+    ptr Map map = sys.alloc 1
+    map[0] = Map [null, null, null, 0, 0, 0]
+    resize map, 8
+    = map
+]
+
+fn hash [str key] int [
+    int h = 0 sub 2128831035
+    int n = str.len key
+    int i = 0
+    while [i lt n] [
+        h = [h bxor str.at key, i] mul 16777619
+        i = i add 1
+    ]
+    = h
+]
+
+# The slot holding `key`, or -1.
+fn find [ptr Map map, str key] int [
+    ptr str keys = map.keys
+    ptr int states = map.states
+    int mask = map.capacity sub 1
+    int i = [hash key] band mask
+    while [states[i] ne 0] [
+        if [states[i] eq 1 and str.eq keys[i], key] [ = i ]
+        i = [i add 1] band mask
+    ]
+    = 0 sub 1
+]
+
+# Puts a key the map does not hold into a free slot. The map takes the text.
+fn place [ptr Map map, str key, V value] int [
+    ptr str keys = map.keys
+    ptr V values = map.values
+    ptr int states = map.states
+    int mask = map.capacity sub 1
+    int i = [hash key] band mask
+    while [states[i] eq 1] [ i = [i add 1] band mask ]
+    if [states[i] eq 0] [ map.filled = map.filled add 1 ]
+    keys[i] = key
+    values[i] = value
+    states[i] = 1
+    map.len = map.len add 1
+    = 0
+]
+
+fn resize [ptr Map map, int capacity] int [
+    ptr str keys = map.keys
+    ptr V values = map.values
+    ptr int states = map.states
+    int old = map.capacity
+    ptr str new_keys = sys.alloc capacity
+    ptr V new_values = sys.alloc capacity
+    ptr int new_states = sys.alloc capacity
+    if [not new_keys or not new_values or not new_states] [ sys.panic 'map: out of memory' ]
+    int i = 0
+    while [i lt capacity] [
+        new_states[i] = 0
+        i = i add 1
+    ]
+    map.keys = new_keys
+    map.values = new_values
+    map.states = new_states
+    map.capacity = capacity
+    map.len = 0
+    map.filled = 0
+    i = 0
+    while [i lt old] [
+        if [states[i] eq 1] [ place map, keys[i], values[i] ]
+        i = i add 1
+    ]
+    if [old gt 0] [
+        sys.free keys
+        sys.free values
+        sys.free states
+    ]
+    = 0
+]
+
+pub fn set [ptr Map map, str key, V value] int [
+    int at = find map, key
+    if [at ge 0] [
+        ptr V values = map.values
+        values[at] = value
+        = 0
+    ]
+    # At most three quarters full, removed keys included.
+    if [[map.filled add 1] mul 4 gt map.capacity mul 3] [
+        int capacity = map.capacity
+        if [map.len mul 2 ge capacity] [ capacity = capacity mul 2 ]
+        resize map, capacity
+    ]
+    place map, [str.slice key, 0, [str.len key]], value
+    = 0
+]
+
+pub fn has [ptr Map map, str key] bool [
+    = [find map, key] ge 0
+]
+
+# The value of `key`, or `missing` when the map does not hold it.
+pub fn get [ptr Map map, str key, V missing] V [
+    int at = find map, key
+    if [at lt 0] [ = missing ]
+    ptr V values = map.values
+    = values[at]
+]
+
+# True when the key was there.
+pub fn remove [ptr Map map, str key] bool [
+    int at = find map, key
+    if [at lt 0] [ = false ]
+    ptr str keys = map.keys
+    ptr int states = map.states
+    sys.free keys[at]
+    states[at] = 2
+    map.len = map.len sub 1
+    = true
+]
+
+# Walks the map: the first slot in use at or after `from`, or -1.
+#
+#   int i = counts.next seen, 0
+#   while [i ge 0] [
+#       str name = counts.key_at seen, i
+#       i = counts.next seen, [i add 1]
+#   ]
+pub fn next [ptr Map map, int from] int [
+    ptr int states = map.states
+    int i = from
+    while [i lt map.capacity] [
+        if [states[i] eq 1] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+pub fn key_at [ptr Map map, int slot] str [
+    ptr str keys = map.keys
+    = keys[slot]
+]
+
+pub fn value_at [ptr Map map, int slot] V [
+    ptr V values = map.values
+    = values[slot]
+]
+
+pub fn free [ptr Map map] int [
+    ptr str keys = map.keys
+    ptr int states = map.states
+    int i = 0
+    while [i lt map.capacity] [
+        if [states[i] eq 1] [ sys.free keys[i] ]
+        i = i add 1
+    ]
+    sys.free map.keys
+    sys.free map.values
+    sys.free map.states
+    sys.free map
+    = 0
+]

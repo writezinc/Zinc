@@ -1,0 +1,206 @@
+fn store_typed_value [str addr, str typ, str value] int [
+    = ir_store typ, value, addr
+]
+
+fn emit_struct_literal [str name] str [
+    if [not module_struct_is_constructible name] [
+        str msg = str.concat 'cannot construct struct with private fields: ', name
+        fail_prev msg
+    ]
+    str addr = ir_stack_alloc name
+
+    expect_kind 'lb'
+    int index = 0
+    int too_many = 0
+    while [not str.eq g_kind, 'rb' and not str.eq g_kind, 'eof'] [
+        str field = struct_field_name name, index
+        if [str.eq field, ''] [
+            # Consume the extra value so diagnostics can recover at the next
+            # comma/closing bracket instead of desynchronizing the parser.
+            str ignored = parse_expr 0
+            if [too_many eq 0] [ fail_prev 'too many values in struct literal' ]
+            too_many = 1
+        ]
+        else [
+            str field_type = struct_field_type name, field
+            str field_index = struct_field_index name, field
+            str field_addr = ir_field_addr name, addr, field_index
+
+            if [str.starts field_type, 'arr ' and str.eq g_kind, 'lb'] [
+                parse_array_literal_into field_addr, field_type
+            ]
+            else [
+                str value = parse_expr 0
+                str value_type = g_expr_type
+                str value_addr = g_expr_addr
+                value = checked_cast value, value_type, field_type
+                value = materialize_array_value value, field_type, value_addr
+                store_typed_value field_addr, field_type, value
+            ]
+        ]
+        index = index add 1
+        if [str.eq g_kind, 'comma'] [ next_tok 0 ]
+        else [ break ]
+    ]
+    expect_kind 'rb'
+
+    str missing = struct_field_name name, index
+    if [not str.eq missing, ''] [
+        fail_prev 'not enough values in struct literal'
+        while [not str.eq missing, ''] [
+            str missing_type = struct_field_type name, missing
+            str missing_index = struct_field_index name, missing
+            str missing_addr = ir_field_addr name, addr, missing_index
+            str missing_value = ir_default_value missing_type
+            store_typed_value missing_addr, missing_type, missing_value
+            index = index add 1
+            missing = struct_field_name name, index
+        ]
+    ]
+
+    str loaded = ir_load name, addr
+    g_expr_type = name
+    g_expr_addr = addr
+    = loaded
+]
+
+fn emit_match_expr [int unused] str [
+    expect_id 'match'
+    str target = load_match_target 0
+    str target_type = g_expr_type
+    str snapshot = ''
+    if [payload_enum target_type] [
+        snapshot = ir_stack_alloc target_type
+        ir_store target_type, target, snapshot
+        str tag_addr = ir_field_addr target_type, snapshot, '0'
+        target = ir_load 'int', tag_addr
+    ]
+    expect_kind 'lb'
+    skip_nl 0
+
+    str merge_label = ir_new_label 'match.merge'
+    str values = ''
+    str predecessors = ''
+    str result_type = ''
+    int result_count = 0
+
+    while [str.eq g_kind, 'id' and str.eq g_text, 'is'] [
+        # All alternatives share one result block. Only evaluate the next
+        # pattern when the previous comparison failed.
+        bool multiple = false
+        str binding = ''
+        str field = ''
+        str case_label = ir_new_label 'match.case'
+        str next_label = ir_new_label 'match.next'
+        while [not g_fatal_error] [
+            int op_line = g_tok_line
+            int op_start = g_tok_start
+            int op_end = g_tok_end
+            next_tok 0
+            skip_nl 0
+            str pattern = ''
+            str pattern_type = 'int'
+            str compared = target_type
+            if [str.len snapshot] [
+                expect_id target_type
+                pattern = enum_constant target_type
+                compared = 'int'
+                if [str.eq g_kind, 'id' and str.eq g_text, 'as'] [
+                    if [multiple] [ fatal 'payload bindings require a single pattern' ]
+                    field = str.concat '__case', pattern
+                    if [not str.len struct_field_type target_type, field] [ fatal 'enum variant has no payload' ]
+                    next_tok 0
+                    if [not str.eq g_kind, 'id'] [ fatal 'expected payload binding name' ]
+                    binding = g_text
+                    next_tok 0
+                    if [str.eq g_kind, 'comma'] [ fatal 'payload bindings require a single pattern' ]
+                ]
+            ] else [
+                pattern = parse_expr 0
+                pattern_type = g_expr_type
+            ]
+            str cond = emit_binary 'eq', target, compared, pattern, pattern_type, op_line, op_start, op_end
+            if [not str.eq g_kind, 'comma'] [
+                ir_cbranch cond, case_label, next_label
+                break
+            ]
+            multiple = true
+            str alternative = ir_new_label 'match.alternative'
+            ir_cbranch cond, case_label, alternative
+            ir_label alternative
+        ]
+
+        if [g_fatal_error] [ = '0' ]
+        ir_label case_label
+        str saved_locals = g_locals
+        str saved_addrs = g_local_addrs
+        if [str.len binding] [
+            str member_type = struct_field_type target_type, field
+            str offset = struct_field_index target_type, field
+            str member = ir_field_addr target_type, snapshot, offset
+            g_locals = map_put g_locals, binding, member_type
+            g_local_addrs = map_put g_local_addrs, binding, member
+            if [g_sbc] [ sbc_name_local member, binding ]
+            if [g_debug] [ g_dbg_locals = map_put g_dbg_locals, member, binding ]
+        ]
+        expect_kind 'lb'
+        skip_nl 0
+        str value = parse_expr 0
+        str value_type = g_expr_type
+        str value_addr = g_expr_addr
+        g_locals = saved_locals
+        g_local_addrs = saved_addrs
+        if [str.eq result_type, ''] [ result_type = value_type ]
+        else [
+            value = checked_cast value, value_type, result_type
+            value_type = result_type
+        ]
+        value = materialize_array_value value, result_type, value_addr
+        skip_nl 0
+        expect_kind 'rb'
+        str predecessor = g_current_label
+        ir_branch merge_label
+        str key = int.str result_count
+        values = map_put values, key, value
+        predecessors = map_put predecessors, key, predecessor
+        result_count = result_count add 1
+
+        ir_label next_label
+        skip_nl 0
+    ]
+
+    expect_id 'else'
+    expect_kind 'lb'
+    skip_nl 0
+    str fallback = parse_expr 0
+    str fallback_type = g_expr_type
+    str fallback_addr = g_expr_addr
+    if [str.eq result_type, ''] [ result_type = fallback_type ]
+    else [
+        fallback = checked_cast fallback, fallback_type, result_type
+        fallback_type = result_type
+    ]
+    fallback = materialize_array_value fallback, result_type, fallback_addr
+    skip_nl 0
+    expect_kind 'rb'
+    str fallback_predecessor = g_current_label
+    ir_branch merge_label
+    str fallback_key = int.str result_count
+    values = map_put values, fallback_key, fallback
+    predecessors = map_put predecessors, fallback_key, fallback_predecessor
+    result_count = result_count add 1
+    skip_nl 0
+    expect_kind 'rb'
+
+    ir_label merge_label
+    str out = ir_phi result_type, values, predecessors, result_count
+    g_expr_type = result_type
+    g_expr_addr = ''
+
+    if [is_aggregate_type result_type] [
+        str result_addr = ir_stack_alloc result_type
+        store_typed_value result_addr, result_type, out
+        g_expr_addr = result_addr
+    ]
+    = out
+]

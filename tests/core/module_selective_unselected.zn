@@ -1,0 +1,5 @@
+use './modules/selective.zn' only [add]
+
+fn main [] int [
+    = subtract [5]
+]

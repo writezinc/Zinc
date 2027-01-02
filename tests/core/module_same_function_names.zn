@@ -1,0 +1,7 @@
+use './modules/math.zn' as first
+use './modules/math_two.zn' as second
+
+fn main [] int [
+    if [first.imported_value [] add second.imported_value [] ne 43] [ = 1 ]
+    = 0
+]

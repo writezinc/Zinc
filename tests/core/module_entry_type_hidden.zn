@@ -1,0 +1,7 @@
+use './modules/uses_entry_type.zn' as module
+
+struct OnlyInEntry [
+    int n
+]
+
+fn main [] int [ = module.read_entry null ]

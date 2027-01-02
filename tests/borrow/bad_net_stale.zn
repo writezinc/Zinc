@@ -1,0 +1,8 @@
+# expect: 'a' is a net.call result used after
+fn main [] int [
+    str a = net.call 'clock_ms', '', '', '', ''
+    str b = net.call 'clock_ms', '', '', '', ''
+    io.print a
+    io.print b
+    = 0
+]

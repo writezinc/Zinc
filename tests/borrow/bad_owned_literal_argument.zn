@@ -1,0 +1,26 @@
+# expect: may be a string literal
+struct Node [
+    # sbc:own
+    str name
+    int score
+    # sbc:own
+    ptr Node next
+]
+
+fn make [str name] ptr Node [
+    ptr Node node = sys.alloc 1
+    node.name = str.slice name, 0, [str.len name]
+    = node
+]
+
+fn set [ptr Node n, str s] int [
+    n.name = s
+    = 0
+]
+fn main [] int [
+    ptr Node n = sys.alloc 1
+    set n, 'abc'
+    sys.free n.name
+    n.name = null
+    = 0
+]

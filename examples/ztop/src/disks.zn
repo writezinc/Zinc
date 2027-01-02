@@ -1,0 +1,397 @@
+# Linux mount capacity data. All returned strings belong to this module.
+# sbc:borrow
+extern fn open [str path, int flags] int
+# sbc:borrow
+extern fn read [int fd, ptr char buffer, int size] int
+extern fn close [int fd] int
+# sbc:new
+extern fn calloc [int count, int size] ptr char
+# sbc:borrow
+extern fn statvfs [str path, ptr int data] int
+# sbc:handle
+extern fn fopen [str path, str mode] ptr char
+extern fn fclose [ptr char file] int
+# sbc:borrow
+extern fn fgets [ptr char buffer, int size, ptr char file] ptr char
+
+struct Mount [
+    # sbc:own
+    str path
+    # sbc:own
+    str source
+    float total
+    float available
+    int major
+    int minor
+    float read_rate
+    float write_rate
+]
+struct DeviceSample [
+    int major
+    int minor
+    float sectors_read
+    float sectors_written
+    int generation
+]
+# sbc:own
+ptr DeviceSample devices = null
+int device_count = 0
+int generation = 0
+int field_pos = 0
+# sbc:own
+ptr Mount mounts = null
+int mount_count = 0
+
+fn unsigned_word [int value] float [
+    float result = value as float
+    if [value lt 0] [ result = result add 4294967296.0 ]
+    = result
+]
+fn word64 [ptr int data, int offset] float [
+    = [unsigned_word data[offset]] add [[unsigned_word data[offset add 1]] mul 4294967296.0]
+]
+fn read_file [str path] str [
+    int fd = open path, 0
+    if [fd lt 0] [ = null ]
+    str result = str.concat '', ''
+    if [not result] [ close fd
+        = null ]
+    int total = 0
+    bool done = false
+    while [not done] [
+        ptr char chunk = calloc 16385, 1
+        if [not chunk] [ sys.free result
+            close fd
+            = null ]
+        int size = read fd, chunk, 16384
+        if [size lt 0 or total add size gt 8388608] [
+            sys.free chunk
+            sys.free result
+            close fd
+            = null
+        ]
+        if [size eq 0] [ done = true ] else [
+            str next = str.concat result, [chunk as str]
+            sys.free result
+            result = next
+            if [not result] [ sys.free chunk
+                close fd
+                = null ]
+            total = total add size
+        ]
+        sys.free chunk
+    ]
+    close fd
+    = result
+]
+# mount table paths use octal escape sequences for spaces and backslashes.
+fn unescape [str value] str [
+    str result = str.concat '', ''
+    if [not result] [ = null ]
+    int len = str.len value
+    int i = 0
+    while [i lt len] [
+        int c = str.at value, i
+        if [c eq 92 and i add 3 lt len] [
+            int a = str.at value, [i add 1]
+            int b = str.at value, [i add 2]
+            int d = str.at value, [i add 3]
+            if [a ge 48 and a le 55 and b ge 48 and b le 55 and d ge 48 and d le 55] [
+                c = [a sub 48] mul 64 add [b sub 48] mul 8 add [d sub 48]
+                i = i add 3
+            ]
+        ]
+        str letter = str.chr c
+        if [not letter] [ sys.free result
+            = null ]
+        str next = str.concat result, letter
+        sys.free letter
+        sys.free result
+        if [not next] [ = null ]
+        result = next
+        i = i add 1
+    ]
+    = result
+]
+fn keep [str source, str path, str filesystem] bool [
+    if [str.eq path, '/'] [ = true ]
+    if [str.eq filesystem, 'tmpfs'] [
+        if [str.starts path, '/run/' or str.eq path, '/run' or str.starts path, '/sys/' or str.starts path, '/proc/'] [ = false ]
+        if [str.starts path, '/dev/' and not str.eq path, '/dev/shm'] [ = false ]
+        = true
+    ]
+    if [str.starts source, '/dev/'] [ = true ]
+    if [str.starts source, '//'] [ = true ]
+    if [str.eq filesystem, 'nfs' or str.eq filesystem, 'nfs4' or str.eq filesystem, 'cifs'] [ = true ]
+    if [str.starts filesystem, 'fuse.'] [ = true ]
+    = false
+]
+fn add_mount [str source, str path, str filesystem] int [
+    if [not keep source, path, filesystem] [ = 0 ]
+    int i = 0
+    while [i lt mount_count] [
+        if [str.eq mounts[i].path, path] [ = 0 ]
+        if [not str.eq filesystem, 'tmpfs' and str.eq mounts[i].source, source] [ = 0 ]
+        i = i add 1
+    ]
+    ptr int data = sys.alloc 32
+    if [not data] [ = 0 ]
+    if [statvfs path, data ne 0] [ sys.free data
+        = 0 ]
+    float block_size = word64 data, 2
+    float blocks = word64 data, 4
+    float available = word64 data, 8
+    sys.free data
+    if [blocks le 0 or block_size le 0] [ = 0 ]
+    str owned_path = str.concat path, ''
+    str owned_source = str.concat source, ''
+    if [not owned_path or not owned_source] [
+        if [owned_path] [ sys.free owned_path ]
+        if [owned_source] [ sys.free owned_source ]
+        = 0
+    ]
+    mounts[mount_count].major = 0 sub 1
+    mounts[mount_count].minor = 0 sub 1
+    mounts[mount_count].read_rate = 0.0 sub 1.0
+    mounts[mount_count].write_rate = 0.0 sub 1.0
+    mounts[mount_count].path = owned_path
+    mounts[mount_count].source = owned_source
+    mounts[mount_count].total = blocks mul block_size
+    mounts[mount_count].available = available mul block_size
+    mount_count = mount_count add 1
+    = 0
+]
+pub fn clear [] int [
+    int i = 0
+    while [i lt mount_count] [
+        sys.free mounts[i].path
+        mounts[i].path = null
+        sys.free mounts[i].source
+        mounts[i].source = null
+        i = i add 1
+    ]
+    mount_count = 0
+    = 0
+]
+pub fn cleanup [] int [
+    clear []
+    if [mounts] [ sys.free mounts
+        mounts = null ]
+    if [devices] [ sys.free devices
+        devices = null ]
+    device_count = 0
+    generation = 0
+    = 0
+]
+pub fn sample [] int [
+    if [not mounts] [ mounts = sys.alloc 256 ]
+    if [not mounts] [ = 0 ]
+    str text = read_file '/proc/self/mounts'
+    if [not text] [ = mount_count ]
+    clear []
+    int pos = 0
+    int len = str.len text
+    while [pos lt len and mount_count lt 256] [
+        int source_end = pos
+        while [source_end lt len and str.at text, source_end ne 32 and str.at text, source_end ne 10] [ source_end = source_end add 1 ]
+        int path_start = source_end add 1
+        int path_end = path_start
+        while [path_end lt len and str.at text, path_end ne 32 and str.at text, path_end ne 10] [ path_end = path_end add 1 ]
+        int type_start = path_end add 1
+        int type_end = type_start
+        while [type_end lt len and str.at text, type_end ne 32 and str.at text, type_end ne 10] [ type_end = type_end add 1 ]
+        int end = type_end
+        while [end lt len and str.at text, end ne 10] [ end = end add 1 ]
+        if [source_end lt len and path_end lt len and type_end lt len and path_start lt path_end and type_start lt type_end] [
+            str source_raw = str.slice text, pos, source_end
+            str path_raw = str.slice text, path_start, path_end
+            str filesystem = str.slice text, type_start, type_end
+            if [source_raw and path_raw and filesystem] [
+                str source = unescape source_raw
+                str path = unescape path_raw
+                if [source and path] [ add_mount source, path, filesystem ]
+                if [source] [ sys.free source ]
+                if [path] [ sys.free path ]
+            ]
+            if [source_raw] [ sys.free source_raw ]
+            if [path_raw] [ sys.free path_raw ]
+            if [filesystem] [ sys.free filesystem ]
+        ]
+        pos = end add 1
+    ]
+    sys.free text
+    = mount_count
+]
+pub fn count [] int [ = mount_count ]
+pub fn path [int index] str [
+    if [index lt 0 or index ge mount_count] [ = null ]
+    = mounts[index].path
+]
+pub fn total_bytes [int index] float [
+    if [index lt 0 or index ge mount_count] [ = 0.0 ]
+    = mounts[index].total
+]
+pub fn available_bytes [int index] float [
+    if [index lt 0 or index ge mount_count] [ = 0.0 ]
+    = mounts[index].available
+]
+
+# Parse decimal fields from Linux-generated /proc text.
+fn decimal [str value] float [
+    int len = str.len value
+    while [field_pos lt len and [[str.at value, field_pos lt 48] or [str.at value, field_pos gt 57]]] [ field_pos = field_pos add 1 ]
+    float result = 0.0
+    while [field_pos lt len and str.at value, field_pos ge 48 and str.at value, field_pos le 57] [
+        result = result mul 10.0 add [[str.at value, field_pos sub 48] as float]
+        field_pos = field_pos add 1
+    ]
+    = result
+]
+fn mount_devices [] int [
+    str text = read_file '/proc/self/mountinfo'
+    if [not text] [ = 0 ]
+    int length = str.len text
+    int pos = 0
+    while [pos lt length] [
+        int end = pos
+        while [end lt length and str.at text, end ne 10] [ end = end add 1 ]
+        str line = str.slice text, pos, end
+        if [line] [
+            field_pos = 0
+            decimal line
+            decimal line
+            int major = [decimal line] as int
+            int minor = [decimal line] as int
+            int n = str.len line
+            # field 4 is the filesystem root; field 5 is the escaped mountpoint.
+            while [field_pos lt n and str.at line, field_pos eq 32] [ field_pos = field_pos add 1 ]
+            while [field_pos lt n and str.at line, field_pos ne 32] [ field_pos = field_pos add 1 ]
+            while [field_pos lt n and str.at line, field_pos eq 32] [ field_pos = field_pos add 1 ]
+            int begin = field_pos
+            while [field_pos lt n and str.at line, field_pos ne 32] [ field_pos = field_pos add 1 ]
+            if [field_pos gt begin] [
+                str escaped = str.slice line, begin, field_pos
+                if [escaped] [
+                    str path = unescape escaped
+                    if [path] [
+                        int i = 0
+                        while [i lt mount_count] [
+                            if [str.eq mounts[i].path, path] [ mounts[i].major = major
+                                mounts[i].minor = minor ]
+                            i = i add 1
+                        ]
+                        sys.free path
+                    ]
+                    sys.free escaped
+                ]
+            ]
+            sys.free line
+        ]
+        pos = end add 1
+    ]
+    sys.free text
+    = 1
+]
+fn disk_line [str line, float elapsed_ms] int [
+    field_pos = 0
+    int major = [decimal line] as int
+    int minor = [decimal line] as int
+    int length = str.len line
+    while [field_pos lt length and str.at line, field_pos eq 32] [ field_pos = field_pos add 1 ]
+    while [field_pos lt length and str.at line, field_pos ne 32] [ field_pos = field_pos add 1 ]
+    decimal line
+    decimal line
+    float read_sectors = decimal line
+    decimal line
+    decimal line
+    decimal line
+    float written_sectors = decimal line
+    int m = 0
+    bool matches = false
+    while [m lt mount_count] [
+        if [mounts[m].major eq major and mounts[m].minor eq minor] [ matches = true ]
+        m = m add 1
+    ]
+    if [not matches] [ = 0 ]
+    int i = 0
+    while [i lt device_count] [
+        if [devices[i].major eq major and devices[i].minor eq minor] [ = update_device i, major, minor, read_sectors, written_sectors, elapsed_ms ]
+        i = i add 1
+    ]
+    if [device_count ge 256] [ = 0 ]
+    i = device_count
+    device_count = device_count add 1
+    devices[i].generation = 0
+    = update_device i, major, minor, read_sectors, written_sectors, elapsed_ms
+]
+fn update_device [int index, int major, int minor, float read_sectors, float written_sectors, float elapsed_ms] int [
+    float reads = 0.0
+    float writes = 0.0
+    if [devices[index].generation eq generation sub 1 and devices[index].generation gt 0 and elapsed_ms gt 0.0] [
+        if [read_sectors ge devices[index].sectors_read] [ reads = [[read_sectors sub devices[index].sectors_read] mul 500.0] div elapsed_ms ]
+        if [written_sectors ge devices[index].sectors_written] [ writes = [[written_sectors sub devices[index].sectors_written] mul 500.0] div elapsed_ms ]
+    ]
+    devices[index].major = major
+    devices[index].minor = minor
+    devices[index].sectors_read = read_sectors
+    devices[index].sectors_written = written_sectors
+    devices[index].generation = generation
+    int i = 0
+    while [i lt mount_count] [
+        if [mounts[i].major eq major and mounts[i].minor eq minor] [
+            mounts[i].read_rate = reads
+            mounts[i].write_rate = writes
+        ]
+        i = i add 1
+    ]
+    = 1
+]
+# Call after sample(). Returns -1 for mounts without Linux block-device counters.
+pub fn sample_io [float elapsed_ms] int [
+    if [not devices] [ devices = sys.alloc 256 ]
+    if [not devices] [ = 0 ]
+    int i = 0
+    while [i lt mount_count] [
+        mounts[i].major = 0 sub 1
+        mounts[i].minor = 0 sub 1
+        mounts[i].read_rate = 0.0 sub 1.0
+        mounts[i].write_rate = 0.0 sub 1.0
+        i = i add 1
+    ]
+    if [mount_devices [] eq 0] [ = 0 ]
+    # Drop vanished devices so the fixed-size history can be reused after hotplug.
+    int kept = 0
+    i = 0
+    while [i lt device_count] [
+        int m = 0
+        bool active = false
+        while [m lt mount_count] [
+            if [mounts[m].major eq devices[i].major and mounts[m].minor eq devices[i].minor] [ active = true ]
+            m = m add 1
+        ]
+        if [active] [ devices[kept] = devices[i]
+            kept = kept add 1 ]
+        i = i add 1
+    ]
+    device_count = kept
+    ptr char file = fopen '/proc/diskstats', 'r'
+    if [not file] [ = 0 ]
+    ptr char line = calloc 8192, 1
+    # sbc:trust
+    if [not line] [ fclose file
+        = 0 ]
+    generation = generation add 1
+    while [fgets line, 8192, file] [ disk_line [line as str], elapsed_ms ]
+    sys.free line
+    # sbc:trust
+    fclose file
+    = 1
+]
+pub fn read_kib_s [int index] float [
+    if [index lt 0 or index ge mount_count] [ = 0.0 sub 1.0 ]
+    = mounts[index].read_rate
+]
+pub fn write_kib_s [int index] float [
+    if [index lt 0 or index ge mount_count] [ = 0.0 sub 1.0 ]
+    = mounts[index].write_rate
+]

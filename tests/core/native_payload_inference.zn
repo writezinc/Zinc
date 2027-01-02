@@ -1,0 +1,29 @@
+enum Result [ Empty, Ok [int], Error [str] ]
+Result initial_result = Result.Ok [41]
+
+generic T [int, float, Result] fn identity [T x] T [ = x ]
+generic T [int, float] fn choose [bool first, T a, T b] T [
+    if [first] [ = a ]
+    = b
+]
+
+fn decode [Result r] int [
+    = match r [
+        is Result.Ok as n [ n add 1 ]
+        is Result.Error as message [ str.len message ]
+        is Result.Empty [ 7 ]
+        else [ 0 ]
+    ]
+]
+
+fn main [] int [
+    Result ok = identity Result.Ok [41]
+    if [decode initial_result ne 42] [ = 6 ]
+    Result err = Result.Error ['hello']
+    if [decode err ne 5] [ = 1 ]
+    if [decode Result.Empty ne 7] [ = 2 ]
+    if [identity 2.5 ne 2.5] [ = 3 ]
+    if [choose false, 1, 2 ne 2] [ = 4 ]
+    if [choose true, 1.25, 2.5 ne 1.25] [ = 5 ]
+    = decode ok
+]

@@ -1,0 +1,8 @@
+# expect: after its buffer was freed
+fn main [] int [
+    bytes b = bytes.from_str 'hello'
+    ptr char v = bytes.ptr b
+    ptr char w = v
+    bytes.free b
+    = w[0] as int
+]

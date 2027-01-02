@@ -1,0 +1,27 @@
+# expect: may already own that block
+# A getter hides that the destination is under the value being stored.
+struct Node [
+    # sbc:own
+    str name
+    # sbc:own
+    ptr Node next
+]
+fn mk [] ptr Node [
+    ptr Node n = sys.alloc 1
+    n.name = str.slice 'abc', 0, 3
+    = n
+]
+fn second [ptr Node n] ptr Node [ = n.next ]
+fn main [] int [
+    ptr Node x = mk []
+    x.next = mk []
+    ptr Node y = second x
+    if [y] [ y.next = x ]
+    ptr Node z = x.next
+    if [z] [
+        sys.free z.next
+        z.next = null
+    ]
+    io.print x.name
+    = 0
+]

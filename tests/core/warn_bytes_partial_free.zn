@@ -1,0 +1,17 @@
+fn read_byte [int release] int [
+    bytes data = bytes.from_str 'a'
+    if [release] [
+        bytes.free data
+    ]
+    = bytes.at data, 0
+]
+
+fn release_buffer [int release] int [
+    bytes data = bytes.alloc 1
+    if [release] [
+        bytes.free data
+    ]
+    = bytes.free data
+]
+
+fn main [] int [ = 0 ]

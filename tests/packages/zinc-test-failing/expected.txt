@@ -1,0 +1,14 @@
+ok    int ok
+FAIL  int bad
+      expected 3, got 2
+FAIL  text: str bad
+      expected 'abd', got 'abc'
+FAIL  text: contains bad
+      expected 'hello' to contain 'xyz'
+FAIL  text: ne bad
+      expected anything but 'same'
+FAIL  not_ok bad
+      expected false
+FAIL  custom
+      explicit failure
+failing: 1 passed, 6 failed

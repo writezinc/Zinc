@@ -1,0 +1,21 @@
+# Aggregates returned inside a loop must reuse a fixed stack slot.
+struct Sample [
+    int sequence
+    str name
+    str body
+    int received
+]
+
+fn sample [int sequence] Sample [
+    = Sample [sequence, 'dispatch', '{}', sequence add 1]
+]
+
+fn main [] int [
+    int i = 0
+    while [i lt 1000000] [
+        Sample current = sample i
+        if [current.sequence ne i] [ = 1 ]
+        i = current.received
+    ]
+    = 0
+]

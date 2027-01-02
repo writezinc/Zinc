@@ -1,0 +1,26 @@
+# expect: was released or moved out and not set again
+struct Node [
+    # sbc:own
+    str name
+    int score
+    # sbc:own
+    ptr Node next
+]
+
+fn make [str name] ptr Node [
+    ptr Node node = sys.alloc 1
+    node.name = str.slice name, 0, [str.len name]
+    = node
+]
+
+fn two [ptr Node a, ptr Node b] int [
+    sys.free a.name
+    io.print b.name
+    a.name = null
+    = 0
+]
+fn main [] int [
+    ptr Node n = make 'a'
+    two n, n
+    = 0
+]

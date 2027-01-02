@@ -1,0 +1,14 @@
+struct Box [
+    ptr int data
+]
+# sbc:trust
+fn drop [ptr Box box] int [
+    sys.free box.data
+    sys.free box
+    = 0
+]
+fn main [] int [
+    ptr Box box = sys.alloc 1
+    box.data = sys.alloc 1
+    = drop box
+]

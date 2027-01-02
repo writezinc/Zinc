@@ -1,0 +1,73 @@
+# Both loop phis must read their old values before either is replaced.
+fn exchange [int a, int b, int n] int [
+    int i = 0
+    while [i lt n] [
+        int t = a
+        a = b
+        b = t
+        i = i add 1
+    ]
+    = a mul 10 add b
+]
+
+# The local is allocated before the match and initialized at the merge.
+fn samples [int n] int [
+    int choice = match [n mod 4] [
+        is 0 [ 9 ]
+        is 1 [ 10 ]
+        is 2 [ 11 ]
+        else [ 12 ]
+    ]
+    = choice
+]
+
+fn sum [int n] int [
+    int i = 0
+    int value = 0
+    while [i lt n] [
+        value = value add i
+        i = i add 1
+    ]
+    = value
+]
+
+fn bits [int value] int [
+    = [[[value shr 2] band 255] bxor 1] bor 2
+]
+
+fn signed_shift [int value] int [ = value shr 1 ]
+
+fn main [int argc, ptr str argv] int [
+    if [argc ne 1 or not argv[0] or argv[1]] [ = 1 ]
+    if [samples argc ne 10 or samples 3 ne 12] [ = 12 ]
+    if [exchange 1, 2, 5 ne 21 or exchange 1, 2, 0 ne 12] [ = 13 ]
+    if [sum 10 ne 45] [ = 2 ]
+    if [signed_shift [0 sub 8] ne [0 sub 4]] [ = 3 ]
+    if [bits 32 ne 11] [ = 4 ]
+    int smallest = 0 sub 2147483647 sub 1
+    int largest = 2147483647
+    if [not str.eq [int.str smallest], '-2147483648'] [ = 5 ]
+    bool valid = true
+    io.print '[smallest] [largest] [valid]'
+    io.print 0
+    io.print false
+    str missing = null
+    io.print missing
+    str middle = str.slice 'first', argc, [argc add 2]
+    if [not str.eq middle, 'ir'] [ = 6 ]
+    sys.free middle
+    str trimmed = str.trim '\n\t  one two  \r\n'
+    if [not str.eq trimmed, 'one two'] [ = 7 ]
+    if [not str.starts trimmed, 'one' or str.starts trimmed, 'one two three'] [ = 8 ]
+    if [str.starts null, '' or str.starts trimmed, null or not str.starts trimmed, ''] [ = 9 ]
+    if [str.len [str.trim null] or str.len [str.trim '  \t']] [ = 10 ]
+    if [str.at [str.chr 511], 0 ne 255] [ = 11 ]
+    str joined = str.concat 'line\n', 'two'
+    io.print joined
+    sys.free joined
+    sys.free trimmed
+    if [false] [
+        = [0 sub 2147483647 sub 1] div [0 sub 1]
+    ]
+    = 42
+]

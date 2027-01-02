@@ -1,0 +1,24 @@
+# expect: not set again
+# A literal written over a block leaves a freed field in what it held before.
+struct Node [
+    # sbc:own
+    str name
+    # sbc:own
+    ptr Node next
+]
+# sbc:own
+ptr Node g = null
+fn mk [] ptr Node [
+    ptr Node n = sys.alloc 1
+    n.name = str.slice 'abc', 0, 3
+    = n
+]
+fn main [] int [
+    ptr Node x = mk []
+    x.next = mk []
+    ptr Node q = x.next
+    sys.free x.next.name
+    x[0] = Node [[str.slice 'z', 0, 1], null]
+    io.print q.name
+    = 0
+]

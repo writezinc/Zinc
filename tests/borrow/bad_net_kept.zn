@@ -1,0 +1,6 @@
+# expect: cannot keep the result of net.call
+str g = ''
+fn main [] int [
+    g = net.call 'clock_ms', '', '', '', ''
+    = 0
+]

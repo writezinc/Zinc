@@ -1,0 +1,17 @@
+fn greet [str name] str [
+    = str.concat 'hi ', name
+]
+
+fn main [] int [
+    str name = 'zinc'
+    int count = 42
+    bool ready = true
+    io.print name
+    io.print count
+    io.print count add 1
+    io.print ready
+    io.print greet name
+    io.print str.concat name, '!'
+    io.print 'literal [count]'
+    = 0
+]

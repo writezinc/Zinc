@@ -1,0 +1,11 @@
+# expect: use after free
+# sbc:new
+extern fn calloc [int count, int size] ptr char
+fn make [] ptr char [ = calloc 4, 1 ]
+fn main [] int [
+    ptr char p = make []
+    ptr char q = p
+    sys.free p
+    q[0] = 1 as char
+    = 0
+]

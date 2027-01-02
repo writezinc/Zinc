@@ -1,0 +1,52 @@
+name: Verify and refresh trusted Zinc seed
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap-seed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make clang python3 bubblewrap util-linux coreutils libcurl4-openssl-dev libssl-dev openssl
+      - name: Let Bubblewrap create its sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build and test from the bundled seed
+        run: make -j2 test
+      - name: Export verified seed candidate
+        run: build/zinc-seed
+      - name: Verify candidate in a fresh source tree
+        run: |
+          CANDIDATE_CHECKOUT=$(mktemp -d "$RUNNER_TEMP/zinc-seed-check.XXXXXX")
+          git archive HEAD | tar -x -C "$CANDIDATE_CHECKOUT"
+          cp bootstrap/seed/zinc-linux-x86_64 "$CANDIDATE_CHECKOUT/bootstrap/seed/zinc-linux-x86_64"
+          cp bootstrap/seed/manifest.txt "$CANDIDATE_CHECKOUT/bootstrap/seed/manifest.txt"
+          make -C "$CANDIDATE_CHECKOUT" -j2 test
+      - name: Record seed SHA-256
+        run: |
+          cd bootstrap/seed
+          sha256sum zinc-linux-x86_64 > SHA256SUMS
+      - name: Upload bootstrap diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zinc-bootstrap-diagnostics-${{ github.sha }}
+          path: |
+            build/zincc.zn
+            build/zincc-stage*.ll
+          if-no-files-found: ignore
+      - name: Upload verified seed candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: zinc-trusted-seed-linux-x86_64
+          path: |
+            bootstrap/seed/zinc-linux-x86_64
+            bootstrap/seed/manifest.txt
+            bootstrap/seed/SHA256SUMS
+          if-no-files-found: error

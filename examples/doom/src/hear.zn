@@ -1,0 +1,40 @@
+# How loud a sound is for the player, and from which side it comes.
+use './num.zn' as num
+use './wad.zn' as wad
+use './things.zn' as th
+
+# The recording of the last sound placed: its lump, its bytes and its speed.
+pub int lump = 0
+pub int count = 0
+pub int rate = 0
+# From 0 to 1.6.
+pub float left = 0.0
+pub float right = 0.0
+
+# Work out noise n of this tic. Returns 0 when it cannot be heard.
+pub fn place [int n] int [
+    lump = wad.find th.noises[n].name
+    if [lump lt 0] [ = 0 ]
+    count = wad.i32 lump, 4
+    if [count gt wad.size lump sub 8] [ count = wad.size lump sub 8 ]
+    if [count le 32] [ = 0 ]
+    # The first and last sixteen samples are padding.
+    count = count sub 32
+    rate = wad.u16 lump, 2
+    float volume = 1.0
+    float pan = 0.0
+    if [not th.noises[n].near and th.player gt 0] [
+        int p = th.player
+        float dx = th.noises[n].x sub th.all[p].x
+        float dy = th.noises[n].y sub th.all[p].y
+        float d = num.sqrt [dx mul dx add dy mul dy]
+        if [d ge 1200.0] [ = 0 ]
+        if [d gt 160.0] [
+            volume = [1200.0 sub d] div 1040.0
+            pan = num.sin [num.atan2 dy, dx sub th.all[p].angle]
+        ]
+    ]
+    left = volume mul [1.0 add pan mul 0.6]
+    right = volume mul [1.0 sub pan mul 0.6]
+    = 1
+]

@@ -1,0 +1,12 @@
+# expect: cannot let foreign code keep 's'
+# sbc:keep
+extern fn putenv [ptr char s] int
+fn main [] int [
+    int i = 0
+    while [i lt 3] [
+        str s = str.concat 'A=', int.str i
+        putenv s as ptr char
+        i = i add 1
+    ]
+    = 0
+]

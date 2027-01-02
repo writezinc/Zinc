@@ -1,0 +1,12 @@
+# expect: cannot release 'p': it was read from memory
+ptr int g = null
+fn make [] ptr int [
+    ptr int p = sys.alloc 1
+    g = p
+    = p
+]
+fn main [] int [
+    ptr int p = make []
+    sys.free p
+    = g[0]
+]

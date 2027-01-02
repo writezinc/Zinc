@@ -1,0 +1,421 @@
+# Collision and traces: where things may stand, what a shot hits, who can see whom.
+use './num.zn' as num
+use './gfx.zn' as gfx
+use './level.zn' as level
+use './things.zn' as th
+
+# Results of the last check.
+pub float at_floor = 0.0
+pub float at_ceil = 0.0
+pub float at_drop = 0.0
+pub int hit_line = 0
+pub int hit_thing = 0
+int stamp = 0
+
+# Special lines under the last checked position.
+pub ptr int near_lines = null
+pub int near_count = 0
+
+# Items the player touched, and lines things stepped over, for the game to act on.
+pub ptr int touched = null
+pub int touched_count = 0
+pub ptr int crossed = null
+pub ptr int crosser = null
+pub ptr int crossed_side = null
+pub int crossed_count = 0
+
+pub fn setup [] int [
+    if [near_lines] [ = 0 ]
+    near_lines = sys.alloc 64
+    touched = sys.alloc 64
+    crossed = sys.alloc 256
+    crosser = sys.alloc 256
+    crossed_side = sys.alloc 256
+    = 0
+]
+
+# The gap a two-sided line leaves.
+pub float gap_top = 0.0
+pub float gap_bottom = 0.0
+pub float gap_low = 0.0
+pub fn gap [int l] int [
+    int f = level.lines[l].front
+    int b = level.lines[l].back
+    gap_top = num.min level.sectors[f].ceil, level.sectors[b].ceil
+    float ff = level.sectors[f].floor
+    float bf = level.sectors[b].floor
+    gap_bottom = num.max ff, bf
+    gap_low = num.min ff, bf
+    = 0
+]
+
+# Could thing t be at x, y? Fills in the floor and ceiling there and what is in the way.
+pub fn check [int t, float x, float y] int [
+    int k = th.all[t].kind
+    int missile = th.kinds[k].missile
+    int is_player = 0
+    if [t eq th.player] [ is_player = 1 ]
+    float r = th.all[t].radius
+    hit_line = 0 sub 1
+    hit_thing = 0
+    near_count = 0
+    if [is_player and th.ghost] [
+        at_floor = level.sectors[level.sector_at x, y].floor
+        at_ceil = level.sectors[level.sector_at x, y].ceil
+        at_drop = at_floor
+        = 1
+    ]
+
+    # Other things first: a missile must know what it struck.
+    if [th.all[t].solid or missile or is_player] [
+        int i = 1
+        while [i lt th.used] [
+            if [th.all[i].kind ge 0 and i ne t] [
+                float reach = th.all[i].radius add r
+                if [num.abs [th.all[i].x sub x] lt reach and num.abs [th.all[i].y sub y] lt reach] [
+                    int ik = th.all[i].kind
+                    if [missile] [
+                        if [i ne th.all[t].target and [th.all[i].shootable or th.all[i].solid]] [
+                            if [th.all[t].z le th.all[i].z add th.all[i].height and th.all[t].z add th.all[t].height ge th.all[i].z] [
+                                hit_thing = i
+                                = 0
+                            ]
+                        ]
+                    ] else [
+                        if [th.kinds[ik].item] [
+                            if [is_player and touched_count lt 64] [
+                                touched[touched_count] = i
+                                touched_count = touched_count add 1
+                            ]
+                        ] else [
+                            if [th.all[i].solid and th.all[t].solid] [
+                                hit_thing = i
+                                = 0
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+            i = i add 1
+        ]
+    ]
+
+    = measure t, x, y
+]
+
+# The part of check that looks only at the walls and floors around x, y.
+pub fn measure [int t, float x, float y] int [
+    int k = th.all[t].kind
+    int missile = th.kinds[k].missile
+    float r = th.all[t].radius
+    int s = level.sector_at x, y
+    at_floor = level.sectors[s].floor
+    at_ceil = level.sectors[s].ceil
+    at_drop = at_floor
+    hit_line = 0 sub 1
+    near_count = 0
+    int ok = 1
+    float x0 = x sub r
+    float y0 = y sub r
+    float x1 = x add r
+    float y1 = y add r
+    int cx0 = num.max_int 0, [num.floor_int [[x0 sub level.grid_x] div 128.0]]
+    int cy0 = num.max_int 0, [num.floor_int [[y0 sub level.grid_y] div 128.0]]
+    int cx1 = num.min_int [level.grid_w sub 1], [num.floor_int [[x1 sub level.grid_x] div 128.0]]
+    int cy1 = num.min_int [level.grid_h sub 1], [num.floor_int [[y1 sub level.grid_y] div 128.0]]
+    stamp = stamp add 1
+    int cy = cy0
+    while [cy le cy1] [
+        int cx = cx0
+        while [cx le cx1] [
+            int e = level.grid_head[cy mul level.grid_w add cx]
+            while [e ge 0] [
+                int l = level.grid_line[e]
+                e = level.grid_next[e]
+                if [level.lines[l].stamp ne stamp] [
+                    level.lines[l].stamp = stamp
+                    if [touches l, x0, y0, x1, y1] [
+                        int flags = level.lines[l].flags
+                        if [level.lines[l].back lt 0] [
+                            hit_line = l
+                            ok = 0
+                        ] else [
+                            if [not missile and [flags band 1 or [flags band 2 and th.kinds[k].monster]]] [
+                                hit_line = l
+                                ok = 0
+                            ]
+                            gap l
+                            at_ceil = num.min at_ceil, gap_top
+                            if [gap_bottom gt at_floor] [
+                                at_floor = gap_bottom
+                                if [ok] [ hit_line = l ]
+                            ]
+                            at_drop = num.min at_drop, gap_low
+                            if [level.lines[l].special ne 0 and near_count lt 64] [
+                                near_lines[near_count] = l
+                                near_count = near_count add 1
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+            cx = cx add 1
+        ]
+        cy = cy add 1
+    ]
+    = ok
+]
+
+fn touches [int l, float x0, float y0, float x1, float y1] int [
+    if [num.max level.lines[l].x1, level.lines[l].x2 le x0] [ = 0 ]
+    if [num.min level.lines[l].x1, level.lines[l].x2 ge x1] [ = 0 ]
+    if [num.max level.lines[l].y1, level.lines[l].y2 le y0] [ = 0 ]
+    if [num.min level.lines[l].y1, level.lines[l].y2 ge y1] [ = 0 ]
+    = level.box_crosses l, x0, y0, x1, y1
+]
+
+# Set when a flying monster could get through at another height.
+pub int fits_higher = 0
+
+pub fn try_move [int t, float x, float y] int [
+    fits_higher = 0
+    int ok = check t, x, y
+    int k = th.all[t].kind
+    int free = 0
+    if [t eq th.player and th.ghost] [ free = 1 ]
+    if [not ok] [ = 0 ]
+    if [not free] [
+        if [at_ceil sub at_floor lt th.all[t].height] [ = 0 ]
+        fits_higher = 1
+        if [at_ceil sub th.all[t].z lt th.all[t].height] [ = 0 ]
+        if [at_floor sub th.all[t].z gt 24.0] [ = 0 ]
+        if [th.kinds[k].monster and not th.kinds[k].flies and th.all[t].state lt th.s_dying] [
+            if [at_floor sub at_drop gt 24.0] [ = 0 ]
+        ]
+    ]
+    float ox = th.all[t].x
+    float oy = th.all[t].y
+    th.all[t].floor = at_floor
+    th.all[t].ceil = at_ceil
+    th.all[t].drop = at_drop
+    th.all[t].x = x
+    th.all[t].y = y
+    th.all[t].sector = level.sector_at x, y
+    if [th.kinds[k].missile] [ = 1 ]
+    int i = near_count sub 1
+    while [i ge 0] [
+        int l = near_lines[i]
+        int before = level.line_side l, ox, oy
+        int after = level.line_side l, x, y
+        if [before ne after and crossed_count lt 256] [
+            crossed[crossed_count] = l
+            crosser[crossed_count] = t
+            crossed_side[crossed_count] = before
+            crossed_count = crossed_count add 1
+        ]
+        i = i sub 1
+    ]
+    = 1
+]
+
+# Move the player, sliding along whatever is in the way.
+pub fn slide [int t, float vx, float vy] int [
+    float x = th.all[t].x
+    float y = th.all[t].y
+    if [try_move t, [x add vx], [y add vy]] [ = 1 ]
+    int l = hit_line
+    int blocker = hit_thing
+    if [l ge 0 and blocker eq 0] [
+        float dx = level.lines[l].dx
+        float dy = level.lines[l].dy
+        float len = dx mul dx add dy mul dy
+        if [len gt 0.0] [
+            float along = [vx mul dx add vy mul dy] div len
+            float sx = dx mul along
+            float sy = dy mul along
+            if [try_move t, [x add sx], [y add sy]] [
+                th.all[t].vx = sx
+                th.all[t].vy = sy
+                = 1
+            ]
+        ]
+    ]
+    if [num.abs vx gt num.abs vy] [
+        if [try_move t, [x add vx], y] [
+            th.all[t].vy = 0.0
+            = 1
+        ]
+        if [try_move t, x, [y add vy]] [
+            th.all[t].vx = 0.0
+            = 1
+        ]
+    ] else [
+        if [try_move t, x, [y add vy]] [
+            th.all[t].vx = 0.0
+            = 1
+        ]
+        if [try_move t, [x add vx], y] [
+            th.all[t].vy = 0.0
+            = 1
+        ]
+    ]
+    th.all[t].vx = 0.0
+    th.all[t].vy = 0.0
+    = 0
+]
+
+# ---- Traces --------------------------------------------------------------------------------
+# How far along x, y -> x + dx, y + dy line l is crossed, 0 to 1, or -1.
+pub fn cross_at [int l, float x, float y, float dx, float dy] float [
+    float ax = level.lines[l].x1 sub x
+    float ay = level.lines[l].y1 sub y
+    float lx = level.lines[l].dx
+    float ly = level.lines[l].dy
+    float s1 = ax mul dy sub ay mul dx
+    float s2 = [ax add lx] mul dy sub [ay add ly] mul dx
+    if [s1 gt 0.0 and s2 gt 0.0] [ = 0.0 sub 1.0 ]
+    if [s1 lt 0.0 and s2 lt 0.0] [ = 0.0 sub 1.0 ]
+    float d = dx mul ly sub dy mul lx
+    if [d eq 0.0] [ = 0.0 sub 1.0 ]
+    float t = [ax mul ly sub ay mul lx] div d
+    if [t lt 0.0 or t gt 1.0] [ = 0.0 sub 1.0 ]
+    = t
+]
+
+# Can anything at x, y, z see any part of thing b?
+pub fn sees [float x, float y, float z, int b] int [
+    float dx = th.all[b].x sub x
+    float dy = th.all[b].y sub y
+    float high = th.all[b].z add th.all[b].height sub z
+    float low = th.all[b].z sub z
+    float x0 = num.min x, th.all[b].x
+    float x1 = num.max x, th.all[b].x
+    float y0 = num.min y, th.all[b].y
+    float y1 = num.max y, th.all[b].y
+    int l = 0
+    while [l lt level.line_count] [
+        if [[level.lines[l].x1 ge x0 or level.lines[l].x2 ge x0] and [level.lines[l].x1 le x1 or level.lines[l].x2 le x1] and [level.lines[l].y1 ge y0 or level.lines[l].y2 ge y0] and [level.lines[l].y1 le y1 or level.lines[l].y2 le y1]] [
+            float t = cross_at l, x, y, dx, dy
+            if [t gt 0.0] [
+                if [level.lines[l].back lt 0] [ = 0 ]
+                gap l
+                if [gap_top le gap_bottom] [ = 0 ]
+                high = num.min high, [[gap_top sub z] div t]
+                low = num.max low, [[gap_bottom sub z] div t]
+                if [high le low] [ = 0 ]
+            ]
+        ]
+        l = l add 1
+    ]
+    = 1
+]
+
+pub fn thing_sees [int a, int b] int [ = sees th.all[a].x, th.all[a].y, [th.all[a].z add th.all[a].height mul 0.75], b ]
+
+# What a shot struck: 0 nothing, 1 a wall, 2 a thing.
+pub int shot_line = 0
+pub int shot_thing = 0
+pub float shot_x = 0.0
+pub float shot_y = 0.0
+pub float shot_z = 0.0
+pub int shot_sky = 0
+
+pub fn shoot [int from, float x, float y, float z, float angle, float slope, float range] int [
+    float dx = [num.cos angle] mul range
+    float dy = [num.sin angle] mul range
+    float rise = slope mul range
+    float best = 1.0
+    shot_line = 0 sub 1
+    shot_thing = 0
+    shot_sky = 0
+    int l = 0
+    while [l lt level.line_count] [
+        float t = cross_at l, x, y, dx, dy
+        if [t gt 0.0 and t lt best] [
+            int stops = 1
+            if [level.lines[l].back ge 0] [
+                gap l
+                float at = z add rise mul t
+                if [at gt gap_bottom and at lt gap_top] [ stops = 0 ]
+            ]
+            if [stops] [
+                best = t
+                shot_line = l
+            ]
+        ]
+        l = l add 1
+    ]
+    int i = 1
+    while [i lt th.used] [
+        if [th.all[i].kind ge 0 and i ne from and th.all[i].shootable] [
+            float t = ray_thing i, x, y, dx, dy, range
+            if [t gt 0.0 and t lt best] [
+                float at = z add rise mul t
+                if [at ge th.all[i].z and at le th.all[i].z add th.all[i].height] [
+                    best = t
+                    shot_thing = i
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    if [shot_thing eq 0 and shot_line lt 0] [ = 0 ]
+    # Stand back a little so the puff shows.
+    float back = best sub 4.0 div range
+    if [shot_thing ne 0] [ back = best sub 10.0 div range ]
+    shot_x = x add dx mul back
+    shot_y = y add dy mul back
+    shot_z = z add rise mul back
+    if [shot_thing ne 0] [ = 2 ]
+    int f = level.lines[shot_line].front
+    if [level.sectors[f].cpic eq gfx.sky_flat] [
+        if [shot_z gt level.sectors[f].ceil] [ shot_sky = 1 ]
+        int b = level.lines[shot_line].back
+        if [b ge 0 and level.sectors[b].cpic eq gfx.sky_flat and shot_z gt level.sectors[b].ceil] [ shot_sky = 1 ]
+    ]
+    = 1
+]
+
+# Where along a ray it comes nearest to a thing, if it passes within the thing's width.
+fn ray_thing [int i, float x, float y, float dx, float dy, float range] float [
+    float ax = th.all[i].x sub x
+    float ay = th.all[i].y sub y
+    float t = [ax mul dx add ay mul dy] div [range mul range]
+    if [t le 0.0] [ = 0.0 sub 1.0 ]
+    float off = num.abs [ax mul dy sub ay mul dx] div range
+    if [off gt th.all[i].radius] [ = 0.0 sub 1.0 ]
+    = t
+]
+
+# Find the nearest target a shot at this angle should tilt towards.
+pub int aimed = 0
+pub fn aim [int from, float angle, float range] float [
+    float x = th.all[from].x
+    float y = th.all[from].y
+    float z = th.all[from].z add th.all[from].height mul 0.5 add 8.0
+    float dx = [num.cos angle] mul range
+    float dy = [num.sin angle] mul range
+    float best = 1.0
+    aimed = 0
+    float slope = 0.0
+    int i = 1
+    while [i lt th.used] [
+        if [th.all[i].kind ge 0 and i ne from and th.all[i].shootable] [
+            float t = ray_thing i, x, y, dx, dy, range
+            if [t gt 0.0 and t lt best] [
+                float dist = t mul range
+                float up = [th.all[i].z add th.all[i].height sub z] div dist
+                float down = [th.all[i].z sub z] div dist
+                if [up gt 0.0 sub 0.7 and down lt 0.7 and sees x, y, z, i] [
+                    best = t
+                    aimed = i
+                    slope = [up add down] mul 0.5
+                    if [slope gt 0.7] [ slope = 0.7 ]
+                    if [slope lt 0.0 sub 0.7] [ slope = 0.0 sub 0.7 ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = slope
+]

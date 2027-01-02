@@ -1,0 +1,8 @@
+[package]
+name = "doom"
+version = "0.1.0"
+entry = "src/main.zn"
+
+[dependencies]
+zinc-time = { path = "../../packages/zinc-time", version = "^0.1.0" }
+zinc-x11 = { path = "../../packages/zinc-x11", version = "^0.1.0" }

@@ -1,0 +1,7 @@
+pub struct Point [
+    pub int y
+]
+
+pub fn point_b [] Point [
+    = Point [25]
+]

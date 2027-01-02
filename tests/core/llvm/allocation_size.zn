@@ -1,0 +1,26 @@
+fn check_size [int count] int [
+    ptr int invalid = sys.alloc count
+    if [invalid] [
+        sys.free invalid
+        = 1
+    ]
+    ptr int original = sys.alloc 1
+    if [not original] [ = 2 ]
+    original[0] = 42
+    ptr int replacement = sys.realloc original, count
+    if [replacement] [
+        sys.free replacement
+        = 3
+    ]
+    int previous = original[0]
+    sys.free original
+    if [previous ne 42] [ = 4 ]
+    = 0
+]
+
+fn main [int argc, ptr str argv] int [
+    int zero = argc sub argc
+    if [check_size zero ne 0] [ = 1 ]
+    if [check_size [zero sub 1] ne 0] [ = 2 ]
+    = 0
+]

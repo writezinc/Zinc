@@ -1,0 +1,64 @@
+# The entry file's names must not replace the ones a module declares or imports itself.
+use './modules/entry_names.zn' as names
+use './modules/entry_names_importer.zn' as importer
+
+struct Box [
+    str label
+    float weight
+    int value
+]
+
+struct Pair [
+    str only
+]
+
+struct note [
+    int n
+]
+
+struct Size [
+    float tall
+    str unit
+]
+
+struct label [
+    int n
+]
+
+struct size [
+    int n
+]
+
+enum Shape [
+    Empty
+    Circle [int]
+]
+
+int count = 900
+int shared = 901
+
+fn early [] int [ = 101 ]
+fn twice [int n] int [ = 102 ]
+fn half [] int [ = 103 ]
+fn joined [int a] int [ = 104 ]
+fn read [int n] int [ = 105 ]
+fn make [] str [ = 'mine' ]
+fn measure [str s] str [ = s ]
+
+fn main [] int [
+    int failed = names.check []
+    if [failed] [ = failed ]
+    failed = importer.check_imported []
+    if [failed] [ = failed ]
+    # The entry file still sees its own.
+    if [early [] ne 101 or twice 4 ne 102 or half [] ne 103 or joined 1 ne 104 or read 1 ne 105] [ = 40 ]
+    if [not str.eq [make []], 'mine' or not str.eq [measure 'm'], 'm'] [ = 41 ]
+    if [count ne 900 or shared ne 901] [ = 42 ]
+    Box box = Box ['box', 2.5, 7]
+    if [box.value ne 7 or not str.eq box.label, 'box'] [ = 43 ]
+    note n = note [3]
+    if [n.n ne 3] [ = 44 ]
+    Size size = Size [1.5, 'm']
+    if [not str.eq size.unit, 'm'] [ = 45 ]
+    = 0
+]

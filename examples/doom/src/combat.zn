@@ -1,0 +1,373 @@
+# Damage, death, bullets, missiles and explosions.
+use './num.zn' as num
+use './level.zn' as level
+use './things.zn' as th
+use './move.zn' as move
+
+pub fn angle_to [int a, int b] float [ = num.atan2 [th.all[b].y sub th.all[a].y], [th.all[b].x sub th.all[a].x] ]
+
+pub fn distance [int a, int b] float [
+    float dx = th.all[b].x sub th.all[a].x
+    float dy = th.all[b].y sub th.all[a].y
+    = num.sqrt [dx mul dx add dy mul dy]
+]
+
+# ---- Damage -------------------------------------------------------------------------------
+# `by` is what struck (0 for floors and crushers) and `who` is to blame for it.
+pub fn hurt [int t, int by, int who, int amount] int [
+    if [th.all[t].kind lt 0 or not th.all[t].shootable or th.all[t].health le 0] [ = 0 ]
+    int k = th.all[t].kind
+    if [th.all[t].charging] [
+        th.all[t].charging = 0
+        th.all[t].vx = 0.0
+        th.all[t].vy = 0.0
+        th.all[t].vz = 0.0
+    ]
+    int is_player = 0
+    if [t eq th.player] [ is_player = 1 ]
+    if [is_player and th.skill eq 1] [ amount = [amount add 1] div 2 ]
+    if [by gt 0 and by ne t and not [is_player and th.ghost]] [
+        int body = th.kinds[k].mass
+        if [body lt 1] [ body = 100 ]
+        # A barrel's mass slot names its explosion.
+        if [not th.kinds[k].monster] [ body = 100 ]
+        float push = amount mul 12.5 div body
+        float a = angle_to by, t
+        th.all[t].vx = th.all[t].vx add num.cos a mul push
+        th.all[t].vy = th.all[t].vy add num.sin a mul push
+    ]
+    if [is_player] [
+        if [[th.god or th.invulnerable gt 0] and amount lt 1000] [ = 0 ]
+        if [th.armor_kind gt 0] [
+            int saved = amount div 3
+            if [th.armor_kind eq 2] [ saved = amount div 2 ]
+            if [th.armor le saved] [
+                saved = th.armor
+                th.armor_kind = 0
+            ]
+            th.armor = th.armor sub saved
+            amount = amount sub saved
+        ]
+        th.hurt_flash = num.min_int 100, [th.hurt_flash add amount]
+        th.killer = who
+    ]
+    th.all[t].health = th.all[t].health sub amount
+    if [th.all[t].health le 0] [
+        kill t
+        = 1
+    ]
+    if [is_player] [
+        th.sound t, 'DSPLPAIN'
+        = 1
+    ]
+    if [th.kinds[k].monster eq 0] [ = 1 ]
+    th.all[t].wait = 0
+    if [num.rnd [] lt th.kinds[k].pain] [
+        th.all[t].just_hit = 1
+        th.set_state t, th.s_pain
+        str cry = 'DSPOPAIN'
+        if [th.kinds[k].mass ge 400] [ cry = 'DSDMPAIN' ]
+        th.sound t, cry
+    ]
+    if [who gt 0 and who ne t and th.all[who].kind ge 0 and th.all[t].grudge le 0 and th.all[who].shootable] [
+        th.all[t].target = who
+        th.all[t].grudge = 100
+        if [th.all[t].state eq th.s_idle] [ th.set_state t, th.s_walk ]
+    ]
+    = 1
+]
+
+fn drop [int t, int id] int [
+    int d = th.spawn id, th.all[t].x, th.all[t].y, th.all[t].floor
+    if [d] [ th.all[d].dropped = 1 ]
+    = 0
+]
+
+# Boss kinds that died this tic, which some maps wait for.
+pub int boss_died = 0
+
+fn kill [int t] int [
+    int k = th.all[t].kind
+    th.all[t].shootable = 0
+    th.all[t].solid = 0
+    th.all[t].charging = 0
+    th.all[t].height = th.all[t].height div 4.0
+    if [th.all[t].counts] [ th.kills = th.kills add 1 ]
+    if [th.kinds[k].monster] [ boss_died = th.kinds[k].id ]
+    if [th.all[t].health lt 0 sub th.kinds[k].health and str.len th.kinds[k].gib gt 0] [ th.all[t].gibbed = 1 ]
+    th.set_state t, th.s_dying
+    if [th.all[t].gibbed] [ th.sound t, 'DSSLOP' ]
+    else [ th.sound t, th.kinds[k].die_sound ]
+    int id = th.kinds[k].id
+    if [id eq 3004 or id eq 84] [ drop t, 2007 ]
+    if [id eq 9] [ drop t, 2001 ]
+    if [id eq 65] [ drop t, 2002 ]
+    if [id eq 71] [
+        # A pain elemental bursts into three lost souls.
+        int i = 0
+        while [i lt 3] [
+            soul t, [th.all[t].angle add num.pi mul [0.5 add i mul 0.5]]
+            i = i add 1
+        ]
+    ]
+    = 0
+]
+
+pub fn soul [int from, float angle] int [
+    float x = th.all[from].x add num.cos angle mul 52.0
+    float y = th.all[from].y add num.sin angle mul 52.0
+    if [not move.sees x, y, [th.all[from].z add 20.0], from] [ = 0 ]
+    int s = th.spawn 3006, x, y, [th.all[from].z add 8.0]
+    if [not s] [ = 0 ]
+    if [not move.try_move s, x, y] [
+        th.all[s].kind = 0 sub 1
+        = 0
+    ]
+    th.all[s].target = th.all[from].target
+    charge s
+    = s
+]
+
+# Launch a lost soul at its target.
+pub fn charge [int t] int [
+    int e = th.all[t].target
+    if [not e] [ = 0 ]
+    th.all[t].charging = 1
+    th.sound t, 'DSSKLATK'
+    float a = angle_to t, e
+    th.all[t].angle = a
+    th.all[t].vx = num.cos a mul 20.0
+    th.all[t].vy = num.sin a mul 20.0
+    float time = distance t, e div 20.0
+    if [time lt 1.0] [ time = 1.0 ]
+    th.all[t].vz = [th.all[e].z add th.all[e].height mul 0.5 sub th.all[t].z] div time
+    = 0
+]
+
+pub fn blast [int at, int who, int power] int [
+    int i = 1
+    while [i lt th.used] [
+        if [th.all[i].kind ge 0 and th.all[i].shootable and i ne at] [
+            int id = th.kinds[th.all[i].kind].id
+            float d = num.max [num.abs [th.all[i].x sub th.all[at].x]], [num.abs [th.all[i].y sub th.all[at].y]]
+            d = num.max 0.0, [d sub th.all[i].radius]
+            if [d lt power and id ne 16 and id ne 7] [
+                if [move.sees th.all[at].x, th.all[at].y, [th.all[at].z add 8.0], i] [ hurt i, at, who, [power sub [d as int]] ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# ---- Bullets ------------------------------------------------------------------------------
+# Returns the thing hit, or 0.
+pub fn bullet [int from, float angle, float slope, float range, int damage] int [
+    float z = th.all[from].z add th.all[from].height mul 0.5 add 8.0
+    int hit = move.shoot from, th.all[from].x, th.all[from].y, z, angle, slope, range
+    if [hit eq 0] [ = 0 ]
+    float x = move.shot_x
+    float y = move.shot_y
+    float at = move.shot_z add num.spread [] div 64.0
+    int t = move.shot_thing
+    int l = move.shot_line
+    if [hit eq 1] [
+        # Shot lines join the crossed ones, marked with side -1.
+        if [level.lines[l].special ne 0 and move.crossed_count lt 256] [
+            move.crossed[move.crossed_count] = l
+            move.crosser[move.crossed_count] = from
+            move.crossed_side[move.crossed_count] = 0 sub 1
+            move.crossed_count = move.crossed_count add 1
+        ]
+        if [not move.shot_sky] [ puff x, y, at, range ]
+        = 0
+    ]
+    if [th.kinds[th.all[t].kind].monster or t eq th.player] [
+        int b = th.spawn th.e_blood, x, y, at
+        if [b] [
+            th.all[b].vz = 2.0
+            if [damage lt 13] [ th.all[b].step = 1 ]
+            if [damage lt 9] [ th.all[b].step = 2 ]
+        ]
+    ] else [ puff x, y, at, range ]
+    hurt t, from, from, damage
+    = t
+]
+
+fn puff [float x, float y, float z, float range] int [
+    int p = th.spawn th.e_puff, x, y, z
+    if [not p] [ = 0 ]
+    th.all[p].vz = 1.0
+    if [range lt 100.0] [ th.all[p].step = 2 ]
+    = 0
+]
+
+# ---- Missiles -----------------------------------------------------------------------------
+fn launch [int from, int id, float angle, float vz] int [
+    int m = th.spawn id, th.all[from].x, th.all[from].y, [th.all[from].z add 32.0]
+    if [not m] [ = 0 ]
+    float speed = th.kinds[th.all[m].kind].speed
+    if [th.skill eq 5 and from ne th.player and speed lt 20.0] [ speed = 20.0 ]
+    th.all[m].target = from
+    th.all[m].angle = angle
+    th.all[m].vx = num.cos angle mul speed
+    th.all[m].vy = num.sin angle mul speed
+    th.all[m].vz = vz
+    th.sound m, th.kinds[th.all[m].kind].see_sound
+    # Start half a step out, and go off at once if there is no room.
+    if [not move.try_move m, [th.all[m].x add th.all[m].vx mul 0.5], [th.all[m].y add th.all[m].vy mul 0.5]] [ explode m ]
+    = m
+]
+
+pub fn throw [int from, int to, int id, float turned] int [
+    float a = angle_to from, to
+    int k = th.kind_of id
+    float speed = th.kinds[k].speed
+    if [to eq th.player and th.invisible gt 0] [ a = a add num.spread [] mul 0.00153 ]
+    float time = distance from, to div speed
+    if [time lt 1.0] [ time = 1.0 ]
+    = launch from, id, [a add turned], [[th.all[to].z sub th.all[from].z] div time]
+]
+
+pub fn fire [int from, int id] int [
+    float a = th.all[from].angle
+    float slope = aim_near from, 1024.0
+    float speed = th.kinds[th.kind_of id].speed
+    = launch from, id, aim_angle, [slope mul speed]
+]
+
+# Aim straight ahead, then a little to either side.
+pub float aim_angle = 0.0
+pub fn aim_near [int from, float range] float [
+    float a = th.all[from].angle
+    aim_angle = a
+    float slope = move.aim from, a, range
+    if [move.aimed] [ = slope ]
+    aim_angle = a add 0.098
+    slope = move.aim from, aim_angle, range
+    if [move.aimed] [ = slope ]
+    aim_angle = a sub 0.098
+    slope = move.aim from, aim_angle, range
+    if [move.aimed] [ = slope ]
+    aim_angle = a
+    = 0.0
+]
+
+pub fn explode [int m] int [
+    int k = th.all[m].kind
+    th.all[m].vx = 0.0
+    th.all[m].vy = 0.0
+    th.all[m].vz = 0.0
+    th.set_state m, th.s_dying
+    th.sound m, th.kinds[k].die_sound
+    int id = th.kinds[k].id
+    if [id eq th.m_rocket] [ blast m, th.all[m].target, 128 ]
+    if [id eq th.m_bfg and th.all[m].target eq th.player] [ spray m ]
+    = 0
+]
+
+# The BFG's second punch: forty rays from the player towards where the ball went.
+fn spray [int m] int [
+    int p = th.player
+    int i = 0
+    while [i lt 40] [
+        float a = th.all[m].angle sub 0.785 add i mul 0.0393
+        move.aim p, a, 1024.0
+        int t = move.aimed
+        if [t] [
+            th.spawn th.e_burst, th.all[t].x, th.all[t].y, [th.all[t].z add th.all[t].height mul 0.25]
+            int damage = 0
+            int j = 0
+            while [j lt 15] [
+                damage = damage add [num.rnd [] band 7] add 1
+                j = j add 1
+            ]
+            hurt t, p, p, damage
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn missile_hit [int m, int t] int [
+    int owner = th.all[m].target
+    int same = 0
+    if [owner gt 0 and owner ne th.player and th.all[owner].kind ge 0] [
+        int a = th.kinds[th.all[owner].kind].id
+        int b = th.kinds[th.all[t].kind].id
+        if [a eq b or [a eq 69 and b eq 3003] or [a eq 3003 and b eq 69]] [ same = 1 ]
+    ]
+    if [not same] [
+        int d = [num.rnd [] band 7] add 1
+        hurt t, m, owner, [d mul th.kinds[th.all[m].kind].damage]
+    ]
+    explode m
+    = 0
+]
+
+# ---- Noise --------------------------------------------------------------------------------
+# sbc:own
+ptr int queue = null
+int queue_room = 0
+int flood = 0
+# sbc:own
+ptr int flooded = null
+# sbc:own
+ptr int depth = null
+
+# Let every monster within earshot of the player know. Sound passes one sound-blocking line.
+pub fn alert [] int [
+    int n = level.sector_count
+    if [n gt queue_room] [
+        if [queue] [
+            sys.free queue
+            queue = null
+            sys.free flooded
+            flooded = null
+            sys.free depth
+            depth = null
+        ]
+        queue_room = n
+        queue = sys.alloc [n mul 2]
+        flooded = sys.alloc n
+        depth = sys.alloc n
+        int i = 0
+        while [i lt n] [
+            flooded[i] = 0
+            i = i add 1
+        ]
+    ]
+    flood = flood add 1
+    int start = th.all[th.player].sector
+    flooded[start] = flood
+    depth[start] = 0
+    level.sectors[start].heard = 1
+    queue[0] = start
+    int head = 0
+    int tail = 1
+    while [head lt tail and tail lt n mul 2] [
+        int s = queue[head]
+        head = head add 1
+        int i = 0
+        while [i lt level.sectors[s].walls] [
+            int l = level.sector_lines[level.sectors[s].first add i]
+            i = i add 1
+            int o = level.beyond l, s
+            if [o lt 0] [ continue ]
+            move.gap l
+            if [move.gap_top le move.gap_bottom] [ continue ]
+            int d = depth[s]
+            if [level.lines[l].flags band 64] [ d = d add 1 ]
+            if [d gt 1] [ continue ]
+            if [flooded[o] eq flood and depth[o] le d] [ continue ]
+            flooded[o] = flood
+            depth[o] = d
+            level.sectors[o].heard = 1
+            if [tail lt n mul 2] [
+                queue[tail] = o
+                tail = tail add 1
+            ]
+        ]
+    ]
+    = 0
+]

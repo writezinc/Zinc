@@ -1,0 +1,6 @@
+fn main [] int [
+    str value = process.env 'ZINC_WASI_TEST'
+    if [not str.eq value, 'wasi-env-ok'] [ = 1 ]
+    io.print 'WASI environment: [value]'
+    = 0
+]

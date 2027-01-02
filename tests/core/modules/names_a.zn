@@ -1,0 +1,11 @@
+pub struct Vec [
+    pub int x
+]
+int count = 10
+fn helper [] int [ = 1 ]
+pub fn update [] int [
+    Vec v = Vec [helper []]
+    count = count add v.x
+    = count
+]
+pub fn only_a [] int [ = 100 ]

@@ -1,0 +1,8 @@
+[package]
+name = "str-tests"
+version = "0.1.0"
+entry = "src/main.zn"
+
+[dependencies]
+zinc-test = { path = "../../../packages/zinc-test", version = "^0.1.0" }
+zinc-str = { path = "../../../packages/zinc-str", version = "^0.1.0" }

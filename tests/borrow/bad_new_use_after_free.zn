@@ -1,0 +1,9 @@
+# expect: use after free
+# sbc:new
+extern fn strdup [str text] str
+fn main [] int [
+    str copy = strdup 'abc'
+    sys.free copy
+    io.print copy
+    = 0
+]

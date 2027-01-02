@@ -1,0 +1,253 @@
+# The five framings. Everything art-directed lives here: camera, light, turf,
+# haze and the film grade.
+use './vec.zn' as v
+use './terrain.zn' as land
+use 'zinc-math' as m
+
+pub int shot = 1
+
+# Camera
+pub float eye_x = 0.0
+pub float eye_h = 1.0
+pub float eye_z = 0.0
+pub float yaw = 0.0
+pub float pitch = 0.0
+pub float roll = 0.0
+pub float fov = 30.0
+pub float focus = 15.0
+pub float aperture = 0.0
+pub float shutter = 0.02
+pub float travel = 0.9
+
+# Light, linear RGB radiance
+pub ptr v.V sun = null
+pub ptr v.V sun_light = null
+pub ptr v.V sky_light = null
+pub ptr v.V haze = null
+pub float haze_density = 0.001
+pub float exposure = 0.62
+
+# Clouds. cover below -0.9 is a clear day, distances in kilometres.
+pub float cloud_cover = 0.05
+pub float cloud_scale = 0.21
+pub int cloud_seed = 100
+pub float cloud_veil = 0.020
+pub float cirrus = 0.2
+# Wind aloft and rising billows in kilometres a second, hurried a little so
+# that a short take shows them. Reach is the distance of the main clouds.
+pub float cloud_speed = 0.060
+pub float cloud_boil = 0.012
+pub float cloud_reach = 12.4
+pub float cloud_base = 1.25
+pub float cloud_deep = 1.9
+pub bool towers = false
+pub float vivid = 0.94
+pub float azure = 0.0
+
+# Turf
+pub float tall = 0.06
+pub float vary = 0.4
+pub float wide = 0.003
+pub float dense = 3600.0
+pub float bend = 0.5
+pub float thin = 3.2
+pub float dry = 0.05
+pub float stalks = 0.0
+pub float clover = 0.0
+pub float flowers = 0.0
+pub float patchy = 0.5
+pub ptr v.V lush = null
+pub ptr v.V pale = null
+pub ptr v.V straw = null
+pub float gust = 0.12
+pub float fill = 0.10
+pub float relief = 1.0
+pub bool blade_shadows = true
+pub float under = 0.30
+pub float floor_light = 1.0
+
+fn rad [float d] float [ = d mul 0.017453292519943295 ]
+
+fn sunward [float azimuth, float elevation] v.V [
+    # Azimuth 0 is straight ahead, 90 to the right, 180 behind the camera.
+    float a = rad azimuth
+    float e = rad elevation
+    float c = m.cos e
+    = v.of [[m.sin a] mul c], [m.sin e], [0.0 sub [m.cos a] mul c]
+]
+
+pub fn init [] int [
+    sun = sys.alloc 1
+    sun_light = sys.alloc 1
+    sky_light = sys.alloc 1
+    haze = sys.alloc 1
+    lush = sys.alloc 1
+    pale = sys.alloc 1
+    straw = sys.alloc 1
+    = 1
+]
+
+pub fn select [int n] int [
+    if [not sun] [ init [] ]
+    shot = n
+    land.place = n
+    eye_x = 0.0
+    eye_z = 0.0 sub 0.3
+    yaw = 0.0
+    roll = 0.0
+    aperture = 0.0
+    shutter = 0.02
+    clover = 0.0
+    flowers = 0.0
+    stalks = 0.0
+    thin = 3.2
+    patchy = 0.5
+    dry = 0.05
+    gust = 0.12
+    fill = 0.10
+    relief = 1.0
+    blade_shadows = true
+    under = 0.30
+    floor_light = 1.0
+    lush[0] = v.V [0.046, 0.112, 0.014]
+    pale[0] = v.V [0.142, 0.232, 0.034]
+    straw[0] = v.V [0.340, 0.270, 0.100]
+    sun_light[0] = v.V [3.05, 2.85, 2.45]
+    sky_light[0] = v.V [0.42, 0.58, 0.82]
+    haze[0] = v.V [0.62, 0.74, 0.86]
+    haze_density = 0.0012
+    exposure = 0.62
+    cloud_cover = 0.0 sub 0.20
+    cloud_scale = 0.30
+    cloud_seed = 100 add n mul 17
+    cloud_veil = 0.020
+    cirrus = 0.35
+    cloud_base = 1.25
+    cloud_deep = 1.9
+    towers = false
+    vivid = 0.94
+    azure = 0.0
+    if [n eq 1] [
+        # Rolling lawns under towering cumulus.
+        eye_h = 2.36
+        fov = 30.0
+        pitch = 0.0 sub 0.10
+        focus = 15.4
+        aperture = 0.006
+        sun[0] = sunward [0.0 sub 62.0], 60.0
+        sun_light[0] = v.V [3.10, 2.92, 2.55]
+        sky_light[0] = v.V [0.46, 0.66, 0.95]
+        tall = 0.040
+        vary = 0.40
+        wide = 0.0030
+        dense = 24000.0
+        fill = 0.26
+        relief = 2.4
+        blade_shadows = false
+        under = 0.92
+        floor_light = 1.45
+        bend = 0.80
+        thin = 1.95
+        dry = 0.03
+        gust = 0.09
+        patchy = 0.42
+        lush[0] = v.V [0.062, 0.212, 0.012]
+        pale[0] = v.V [0.158, 0.392, 0.024]
+        haze_density = 0.0012
+        exposure = 0.66
+        vivid = 1.16
+        azure = 1.0
+        cloud_cover = 0.0 sub 0.34
+        cloud_base = 0.55
+        cloud_deep = 2.75
+        cloud_veil = 0.012
+        cirrus = 0.0
+        towers = true
+    ]
+    if [n eq 2] [
+        # Low in long grass below a rise.
+        eye_h = 0.34
+        fov = 46.0
+        pitch = 11.8
+        focus = 5.6
+        aperture = 0.012
+        sun[0] = sunward [0.0 sub 118.0], 48.0
+        tall = 0.20
+        vary = 0.75
+        wide = 0.0042
+        dense = 5200.0
+        bend = 0.95
+        dry = 0.10
+        stalks = 0.003
+        gust = 0.16
+        lush[0] = v.V [0.044, 0.100, 0.014]
+        pale[0] = v.V [0.150, 0.226, 0.036]
+    ]
+    if [n eq 3] [
+        # Open ground running to misty hills.
+        eye_h = 2.6
+        fov = 36.0
+        pitch = 0.0 sub 2.3
+        focus = 12.0
+        aperture = 0.010
+        sun[0] = sunward 152.0, 50.0
+        tall = 0.13
+        vary = 0.7
+        wide = 0.0038
+        dense = 14000.0
+        bend = 0.85
+        dry = 0.04
+        flowers = 0.0015
+        gust = 0.14
+        lush[0] = v.V [0.046, 0.122, 0.014]
+        pale[0] = v.V [0.136, 0.248, 0.034]
+        haze_density = 0.0013
+        blade_shadows = false
+        fill = 0.20
+        under = 0.85
+        floor_light = 1.35
+        relief = 1.8
+        thin = 2.0
+        exposure = 0.72
+    ]
+    if [n eq 4] [
+        # Clover on a long falling slope.
+        eye_h = 1.15
+        fov = 40.0
+        pitch = 14.5
+        focus = 27.0
+        aperture = 0.030
+        sun[0] = sunward 116.0, 46.0
+        tall = 0.075
+        vary = 0.6
+        wide = 0.0036
+        dense = 7600.0
+        bend = 0.9
+        thin = 2.7
+        dry = 0.03
+        clover = 0.42
+        flowers = 0.004
+        gust = 0.07
+        lush[0] = v.V [0.040, 0.106, 0.014]
+        pale[0] = v.V [0.124, 0.222, 0.030]
+    ]
+    if [n eq 5] [
+        # Down among the blades.
+        eye_h = 0.36
+        fov = 62.0
+        pitch = 0.0
+        focus = 1.6
+        aperture = 0.012
+        shutter = 0.030
+        sun[0] = sunward 62.0, 50.0
+        tall = 0.12
+        vary = 0.7
+        wide = 0.0038
+        dense = 7600.0
+        bend = 0.9
+        gust = 0.12
+        lush[0] = v.V [0.046, 0.116, 0.014]
+        pale[0] = v.V [0.146, 0.246, 0.036]
+    ]
+    = n
+]

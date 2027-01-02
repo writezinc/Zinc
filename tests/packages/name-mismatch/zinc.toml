@@ -1,0 +1,7 @@
+[package]
+name = "mismatch-app"
+version = "1.0.0"
+entry = "src/main.zn"
+
+[dependencies]
+math-utils = { path = "../dependency" }

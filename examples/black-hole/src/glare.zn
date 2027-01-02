@@ -1,0 +1,122 @@
+# Approximate the camera's point spread function with three soft kernels
+# on an eighth-size buffer. Accumulate light before applying the palette.
+use 'zinc-math' as m
+
+# sbc:own
+ptr float field = null
+# sbc:own
+ptr float scratch = null
+# sbc:own
+ptr float glow = null
+# sbc:own
+ptr float scan = null
+int w = 0
+int h = 0
+
+pub fn prepare [int width, int height] int [
+    int size = width mul height div 64
+    field = sys.alloc size
+    scratch = sys.alloc size
+    glow = sys.alloc size
+    scan = sys.alloc [width div 8 add 2]
+    if [not field or not scratch or not glow or not scan] [ = 0 ]
+    = 1
+]
+
+pub fn release [] int [
+    sys.free field
+    field = null
+    sys.free scratch
+    scratch = null
+    sys.free glow
+    glow = null
+    sys.free scan
+    scan = null
+    = 0
+]
+
+# Each pass transposes its result, so the same running sum works both ways.
+fn blur [ptr float src, ptr float dst, int nx, int ny, int radius] int [
+    float norm = 1.0 div m.to_float [radius mul 2 add 1]
+    int y = 0
+    while [y lt ny] [
+        int base = y mul nx
+        float total = src[base] mul m.to_float radius
+        int x = 0
+        while [x lt radius] [
+            total = total add src[base add x]
+            x = x add 1
+        ]
+        x = 0
+        while [x lt nx] [
+            total = total add src[base add m.clamp_int [x add radius], 0, [nx sub 1]]
+            dst[x mul ny add y] = total mul norm
+            total = total sub src[base add m.clamp_int [x sub radius], 0, [nx sub 1]]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = 0
+]
+
+fn layer [int radius, float gain] int [
+    int pass = 0
+    while [pass lt 2] [
+        blur field, scratch, w, h, radius
+        blur scratch, field, h, w, radius
+        pass = pass add 1
+    ]
+    int i = 0
+    while [i lt w mul h] [
+        glow[i] = glow[i] add field[i] mul gain
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn spread [ptr float src, int width, int height] int [
+    w = width div 8
+    h = height div 8
+    int y = 0
+    int j = 0
+    while [y lt height] [
+        int x = 0
+        while [x lt width] [
+            int base = y mul width add x
+            int end = base add 8 mul width
+            float total = 0.0
+            while [base lt end] [
+                float a = src[base] add src[base add 1] add src[base add 2] add src[base add 3]
+                float b = src[base add 4] add src[base add 5] add src[base add 6] add src[base add 7]
+                total = total add [a add b]
+                base = base add width
+            ]
+            field[j] = total mul 0.015625
+            glow[j] = 0.0
+            j = j add 1
+            x = x add 8
+        ]
+        y = y add 8
+    ]
+    layer 1, 0.18
+    layer [1 add width div 500], 0.12
+    layer [1 add width div 140], 0.07
+    = 0
+]
+
+# Interpolate vertically only once per column of the low-resolution
+# image. Extend the two edges so the compositor can read clean groups.
+pub fn row [int y] ptr float [
+    float v = m.clamp [[m.to_float y sub 3.5] mul 0.125], 0.0, [m.to_float h sub 1.001]
+    int j = v as int
+    float blend = v sub m.to_float j
+    int base = j mul w
+    int i = 0
+    while [i lt w] [
+        scan[i add 1] = m.lerp glow[base add i], glow[base add w add i], blend
+        i = i add 1
+    ]
+    scan[0] = scan[1]
+    scan[w add 1] = scan[w]
+    = scan
+]

@@ -1,0 +1,217 @@
+# Linux x86-64 storage layout. Struct sizes include tail padding so array
+# indexing, pointer arithmetic and allocation all use the same stride.
+fn native_align_up [int offset, int alignment] int [
+    if [offset gt [2147483647 sub alignment add 1]] [ = native_reject 'type layout overflow' ]
+    = [offset add alignment sub 1] band [0 sub alignment]
+]
+
+fn native_alignment [str typ] int [
+    if [str.eq typ, 'bool'] [ = 1 ]
+    if [native_is_integer_like typ] [ = 4 ]
+    if [str.starts typ, 'arr '] [ = native_alignment array_elem_type typ ]
+    if [not is_struct_type typ] [ = 8 ]
+    int count = native_decimal map_get g_struct_counts, typ
+    int alignment = 1
+    int i = 0
+    while [i lt count] [
+        str field = struct_field_name typ, i
+        int width = native_alignment struct_field_type typ, field
+        if [width gt alignment] [ alignment = width ]
+        i = i add 1
+    ]
+    = alignment
+]
+
+fn native_struct_offset [str typ, int index] int [
+    int count = native_decimal map_get g_struct_counts, typ
+    int offset = 0
+    int i = 0
+    while [i lt count and not g_fatal_error] [
+        str field = struct_field_name typ, i
+        str member = struct_field_type typ, field
+        offset = native_align_up offset, native_alignment member
+        if [i eq index] [ = offset ]
+        int width = native_type_size member
+        if [width gt [2147483647 sub offset]] [ = native_reject 'struct size overflow' ]
+        offset = offset add width
+        i = i add 1
+    ]
+    if [index ge 0] [ = native_reject 'invalid struct field index' ]
+    = native_align_up offset, native_alignment typ
+]
+
+fn native_type_size [str typ] int [
+    if [str.starts typ, 'arr '] [
+        int count = native_decimal array_count_text typ
+        int width = native_type_size array_elem_type typ
+        if [width le 0 or count le 0] [ = native_reject 'invalid array layout' ]
+        if [count gt [2147483647 div width]] [ = native_reject 'array size overflow' ]
+        = count mul width
+    ]
+    if [is_struct_type typ] [ = native_struct_offset typ, [0 sub 1] ]
+    = native_alignment typ
+]
+
+fn native_reserve_frame [int size] int [
+    int offset = g_native_next_slot mul 8
+    if [size lt 0 or size gt [2147483632 sub offset]] [ = native_reject 'stack frame exceeds x86-64 displacement range' ]
+    g_native_next_slot = g_native_next_slot add [[size add 7] div 8]
+    = offset
+]
+
+fn native_frame_address [bytes code, str out, str typ] int [
+    int offset = native_reserve_frame native_type_size typ
+    native_emit_bytes code, '72|141|132|36'
+    native_i32 code, offset
+    = native_store_rax code, out
+]
+
+fn native_field_address [bytes code, str out, str typ, str base, str index] int [
+    native_load_pointer code, base, 0
+    int offset = native_struct_offset typ, native_decimal index
+    if [offset] [
+        native_emit_bytes code, '72|5'
+        native_i32 code, offset
+    ]
+    native_store_rax code, out
+    native_mark_indirect out
+    = 1
+]
+
+fn native_load_value [bytes code, str typ, str value] int [
+    if [str.eq typ, 'float'] [ = native_float_bits code, value ]
+    if [native_is_pointer_like typ or is_aggregate_type typ] [ = native_load_pointer code, value, 0 ]
+    = native_load code, value, 0
+]
+
+fn native_copy_aggregate [bytes code, str typ, str value, str address] int [
+    native_load_pointer code, address, 0
+    native_emit_bytes code, '72|137|199|185'
+    native_i32 code, native_type_size typ
+    if [str.eq value, '$zero'] [ = native_emit_bytes code, '49|192|243|170' ]
+    native_load_pointer code, value, 0
+    = native_emit_bytes code, '72|137|198|243|164'
+]
+
+fn native_lower_store [bytes code, str typ, str value, str address] int [
+    if [is_aggregate_type typ] [ = native_copy_aggregate code, typ, value, address ]
+    native_load_value code, typ, value
+    bool wide = native_is_pointer_like typ or str.eq typ, 'float'
+    if [native_indirect_has address] [
+        native_load_pointer code, address, 1
+        if [str.eq typ, 'bool'] [ = native_emit_bytes code, '136|1' ]
+        if [wide] [ native_byte code, 72 ]
+        = native_emit_bytes code, '137|1'
+    ]
+    if [wide] [ = native_store_rax code, address ]
+    = native_store_eax code, address
+]
+
+fn native_lower_load [bytes code, str out, str typ, str address] int [
+    # An SSA load is a snapshot. Aliasing its source slot would let a
+    # subsequent store change a previously evaluated expression.
+    if [is_aggregate_type typ] [
+        native_frame_address code, out, typ
+        = native_copy_aggregate code, typ, address, out
+    ]
+    bool wide = native_is_pointer_like typ or str.eq typ, 'float'
+    if [native_indirect_has address] [
+        native_load_pointer code, address, 0
+        if [str.eq typ, 'bool'] [ native_emit_bytes code, '15|182|0' ]
+        else [
+            if [wide] [ native_byte code, 72 ]
+            native_emit_bytes code, '139|0'
+        ]
+    ] else [
+        if [wide] [ native_load_pointer code, address, 0 ]
+        else [ native_load code, address, 0 ]
+    ]
+    if [wide] [ = native_store_rax code, out ]
+    = native_store_eax code, out
+]
+
+# Nested global initializers are serialized children first. Retain the
+# element maps until the enclosing global's final address is known.
+struct NativeConstant [
+    str values
+    ptr NativeConstant next
+]
+ptr NativeConstant g_native_constants = null
+int g_native_constant_count = 0
+
+fn native_reset_constants [] int [
+    while [g_native_constants] [
+        ptr NativeConstant next = g_native_constants.next
+        sys.free g_native_constants
+        g_native_constants = next
+    ]
+    g_native_constant_count = 0
+    = 1
+]
+
+fn native_const_aggregate [str values] str [
+    ptr NativeConstant item = sys.alloc 1
+    if [not item] [
+        native_reject 'could not allocate aggregate constant'
+        = ''
+    ]
+    item[0] = NativeConstant [values, g_native_constants]
+    g_native_constants = item
+    g_native_constant_count = g_native_constant_count add 1
+    = int.str g_native_constant_count
+]
+
+fn native_pad_data [int end] int [
+    while [g_native_data_len lt end and not g_fatal_error] [ native_data_byte 0 ]
+    = not g_fatal_error
+]
+
+fn native_global_value [str typ, str value] int [
+    int start = g_native_data_len
+    if [is_aggregate_type typ] [
+        int size = native_type_size typ
+        if [size gt [2147483647 sub start]] [ = native_reject 'global data overflow' ]
+        if [str.eq value, '$zero'] [ = native_pad_data [start add size] ]
+        int id = native_decimal value
+        ptr NativeConstant item = g_native_constants
+        int pos = g_native_constant_count
+        while [item and pos gt id] [ item = item.next pos = pos sub 1 ]
+        if [not item] [ = native_reject 'missing aggregate initializer' ]
+        bool array = str.starts typ, 'arr '
+        int count = 0
+        if [array] [ count = native_decimal array_count_text typ ]
+        else [ count = native_decimal map_get g_struct_counts, typ ]
+        int i = 0
+        while [i lt count and not g_fatal_error] [
+            str member = array_elem_type typ
+            if [not array] [
+                str field = struct_field_name typ, i
+                member = struct_field_type typ, field
+                native_pad_data [start add native_struct_offset typ, i]
+            ]
+            native_global_value member, map_get item.values, int.str i
+            i = i add 1
+        ]
+        = native_pad_data [start add size]
+    ]
+    if [native_is_pointer_like typ] [
+        if [str.starts value, '$s:'] [
+            str target = str.slice value, 3, str.len value
+            native_add_data_pointer_patch target, start
+        ] else [
+            if [not str.eq value, 'null'] [ = native_reject 'invalid global pointer initializer' ]
+        ]
+        = native_data_i64 0
+    ]
+    if [str.eq typ, 'float'] [ = native_float_literal value, true ]
+    if [str.eq typ, 'bool'] [ = native_data_byte native_decimal value ]
+    = native_data_i32 ir_parse_int_constant value
+]
+
+fn native_global_decl [str name, str typ, str value] int [
+    if [not str.eq [map_get g_native_global_offsets, name], ''] [ = native_reject 'duplicate native global' ]
+    native_pad_data native_align_up g_native_data_len, native_alignment typ
+    g_native_global_offsets = map_put g_native_global_offsets, name, int.str g_native_data_len
+    native_global_value typ, value
+    = native_reset_constants []
+]

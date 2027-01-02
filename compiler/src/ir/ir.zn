@@ -1,0 +1,1582 @@
+# Zinc typed IR builder.
+#
+# Function bodies are stored as target-neutral typed records and lowered only
+# after parsing/type checking finishes. Record fields use `|`; call/phi lists
+# use `;` with `~` between pair elements. Source-level values never carry raw
+# string contents here: literals are opaque $s:<id> handles, so the separators
+# cannot collide with an operand.
+
+# Storage v2 keeps records in growable parallel arrays. The old serialized
+# representation is produced only at compatibility boundaries while validator
+# and optimizer migration is in progress.
+ptr str g_ir_ops = null
+ptr str g_ir_as = null
+ptr str g_ir_bs = null
+ptr str g_ir_cs = null
+ptr str g_ir_ds = null
+ptr str g_ir_es = null
+int g_ir_capacity = 0
+int g_ir_count = 0
+int g_ir_has_bytes_view = 0
+str g_ir_function_name = ''
+str g_ir_function_ret = 'int'
+str g_ir_function_params = ''
+int g_ir_function_param_count = 0
+
+fn ir_append_owned [str buffer, str text] str [
+    str next = str.concat buffer, text
+    sys.free buffer
+    = next
+]
+
+# Text built from many small pieces. Appending to one string copies all of it
+# every time, so keep a stack of parts that at least halve in size and join
+# neighbours of similar length. Each byte is then copied O(log n) times.
+struct IrTextPart [
+    str text
+    int length
+]
+struct IrText [
+    ptr IrTextPart parts
+    int count
+]
+
+fn ir_text_new [] ptr IrText [
+    ptr IrText out = sys.alloc 1
+    ptr IrTextPart parts = sys.alloc 64
+    if [not out or not parts] [ fatal 'could not allocate IR text' ]
+    out[0] = IrText [parts, 0]
+    = out
+]
+
+fn ir_text_join [ptr IrText out] int [
+    ptr IrTextPart parts = out.parts
+    int last = out.count sub 1
+    int before = last sub 1
+    parts[before].text = ir_append_owned parts[before].text, parts[last].text
+    parts[before].length = parts[before].length add parts[last].length
+    sys.free parts[last].text
+    out.count = last
+    = 0
+]
+
+# Takes ownership of text.
+fn ir_text_add [ptr IrText out, str text] int [
+    ptr IrTextPart parts = out.parts
+    parts[out.count].text = text
+    parts[out.count].length = str.len text
+    out.count = out.count add 1
+    while [out.count gt 1] [
+        int last = out.count sub 1
+        int before = last sub 1
+        if [parts[before].length div 2 ge parts[last].length] [ break ]
+        ir_text_join out
+    ]
+    = 0
+]
+
+# Returns the whole text and frees the builder.
+fn ir_text_finish [ptr IrText out] str [
+    ptr IrTextPart parts = out.parts
+    if [out.count eq 0] [ ir_text_add out, [str.slice '', 0, 0] ]
+    while [out.count gt 1] [ ir_text_join out ]
+    str text = parts[0].text
+    sys.free parts
+    sys.free out
+    = text
+]
+
+fn ir_arg_pair [str typ, str value] str [
+    str out = str.concat typ, '~'
+    out = str.concat out, value
+    = str.concat out, ';'
+]
+
+fn ir_args_add [str args, int index, str typ, str value] str [
+    str pair = ir_arg_pair typ, value
+    = str.concat args, pair
+]
+
+fn ir_list_item [str list, int wanted] str [
+    int n = str.len list
+    int i = 0
+    int index = 0
+    while [i lt n] [
+        int start = i
+        while [i lt n and str.at list, i ne 59] [ i = i add 1 ]
+        if [index eq wanted] [ = str.slice list, start, i ]
+        if [i lt n] [ i = i add 1 ]
+        index = index add 1
+    ]
+    = ''
+]
+
+fn ir_pair_left [str pair] str [
+    int n = str.len pair
+    int i = 0
+    while [i lt n and str.at pair, i ne 126] [ i = i add 1 ]
+    = str.slice pair, 0, i
+]
+
+fn ir_pair_right [str pair] str [
+    int n = str.len pair
+    int i = 0
+    while [i lt n and str.at pair, i ne 126] [ i = i add 1 ]
+    if [i ge n] [ = '' ]
+    int start = i add 1
+    = str.slice pair, start, n
+]
+
+fn ir_arg_type [str args, int index] str [
+    str pair = ir_list_item args, index
+    = ir_pair_left pair
+]
+
+fn ir_arg_value [str args, int index] str [
+    str pair = ir_list_item args, index
+    = ir_pair_right pair
+]
+
+fn ir_param_key [int index, str field] str [
+    str key = int.str index
+    key = str.concat key, '@'
+    = str.concat key, field
+]
+
+fn ir_params_add [str params, int index, str typ, str name] str [
+    str type_key = ir_param_key index, 'type'
+    str name_key = ir_param_key index, 'name'
+    params = map_put params, type_key, typ
+    = map_put params, name_key, name
+]
+
+fn ir_param_type [str params, int index] str [
+    str key = ir_param_key index, 'type'
+    = map_get params, key
+]
+
+fn ir_param_name [str params, int index] str [
+    str key = ir_param_key index, 'name'
+    = map_get params, key
+]
+
+fn ir_field_key [int index] str [ = int.str index ]
+
+fn ir_fields_add [str fields, int index, str typ] str [
+    str key = ir_field_key index
+    = map_put fields, key, typ
+]
+
+fn ir_field_type_at [str fields, int index] str [
+    str key = ir_field_key index
+    = map_get fields, key
+]
+
+fn ir_copy_text [str text] str [ = str.slice text, 0, str.len text ]
+
+fn ir_storage_release_records [int unused] int [
+    int i = 0
+    while [i lt g_ir_count] [
+        sys.free g_ir_ops[i]
+        sys.free g_ir_as[i]
+        sys.free g_ir_bs[i]
+        sys.free g_ir_cs[i]
+        sys.free g_ir_ds[i]
+        sys.free g_ir_es[i]
+        i = i add 1
+    ]
+    g_ir_count = 0
+    = 0
+]
+
+fn ir_storage_ensure [int wanted] int [
+    if [g_ir_capacity ge wanted] [ = 0 ]
+    int next = g_ir_capacity
+    if [next lt 64] [ next = 64 ]
+    while [next lt wanted] [ next = next mul 2 ]
+    if [g_ir_capacity eq 0] [
+        g_ir_ops = sys.alloc next
+        g_ir_as = sys.alloc next
+        g_ir_bs = sys.alloc next
+        g_ir_cs = sys.alloc next
+        g_ir_ds = sys.alloc next
+        g_ir_es = sys.alloc next
+        g_ir_lines = sys.alloc next
+    ]
+    else [
+        g_ir_ops = sys.realloc g_ir_ops, next
+        g_ir_as = sys.realloc g_ir_as, next
+        g_ir_bs = sys.realloc g_ir_bs, next
+        g_ir_cs = sys.realloc g_ir_cs, next
+        g_ir_ds = sys.realloc g_ir_ds, next
+        g_ir_es = sys.realloc g_ir_es, next
+        g_ir_lines = sys.realloc g_ir_lines, next
+    ]
+    g_ir_capacity = next
+    = 0
+]
+
+fn ir_storage_serialize [int with_lines] str [
+    ptr IrText out = ir_text_new []
+    int i = 0
+    while [i lt g_ir_count] [
+        str line = ir_encode_record g_ir_ops[i], g_ir_as[i], g_ir_bs[i], g_ir_cs[i], g_ir_ds[i], g_ir_es[i]
+        # A seventh field, read only by the debug information.
+        if [with_lines] [
+            str kept = str.slice line, 0, [str.len line sub 1]
+            kept = str.concat [str.concat kept, '|'], int.str g_ir_lines[i]
+            line = str.concat kept, g_newline
+        ]
+        ir_text_add out, line
+        i = i add 1
+    ]
+    = ir_text_finish out
+]
+
+fn ir_record [str op, str a, str b, str c, str d, str e] int [
+    int index = g_ir_count
+    int wanted = index add 1
+    ir_storage_ensure wanted
+    g_ir_ops[index] = ir_copy_text op
+    g_ir_as[index] = ir_copy_text a
+    g_ir_bs[index] = ir_copy_text b
+    g_ir_cs[index] = ir_copy_text c
+    g_ir_ds[index] = ir_copy_text d
+    g_ir_es[index] = ir_copy_text e
+    if [g_sbc] [ sbc_note_position index ]
+    g_ir_lines[index] = g_prev_line
+    if [g_ir_line_now gt 0] [ g_ir_lines[index] = g_ir_line_now ]
+    g_ir_count = wanted
+    = index
+]
+
+# Field wanted of the record at raw[start..stop], without its newline.
+fn ir_span_field [bytes raw, int start, int stop, int wanted] str [
+    int i = start
+    int field = 0
+    while [i lt stop and field lt wanted] [
+        if [bytes.at raw, i eq 124] [ field = field add 1 ]
+        i = i add 1
+    ]
+    if [field lt wanted] [ = str.slice '', 0, 0 ]
+    int end = i
+    while [end lt stop and bytes.at raw, end ne 124] [ end = end add 1 ]
+    = source_span raw, i, end
+]
+
+# The six fields of the record at raw[start..stop], read in one pass. out takes
+# the strings, which the caller frees.
+fn ir_split_span [bytes raw, int start, int stop, ptr str out] int [
+    int i = start
+    int field = 0
+    while [field lt 6] [
+        if [i le stop] [
+            int end = i
+            while [end lt stop and bytes.at raw, end ne 124] [ end = end add 1 ]
+            out[field] = source_span raw, i, end
+            i = end add 1
+        ]
+        else [ out[field] = str.slice '', 0, 0 ]
+        field = field add 1
+    ]
+    = 0
+]
+
+# Whether the line of raw that ends at stop and starts at start begins with text.
+fn ir_span_starts [bytes raw, int start, int stop, str text] bool [
+    int n = str.len text
+    if [stop sub start lt n] [ = false ]
+    int i = 0
+    while [i lt n] [
+        if [bytes.at raw, [start add i] ne [str.at text, i]] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+fn ir_record_field [str line, int wanted] str [
+    bytes raw = bytes.from_str line
+    str field = ir_span_field raw, 0, [bytes.len raw], wanted
+    bytes.free raw
+    = field
+]
+
+fn ir_new_value [int unused] str [
+    g_temp = g_temp add 1
+    = str.concat '$v', int.str g_temp
+]
+
+fn ir_new_label [str prefix] str [
+    g_label = g_label add 1
+    str out = str.concat prefix, '.'
+    = str.concat out, int.str g_label
+]
+
+fn ir_global_addr [str name] str [ = str.concat '$g:', name ]
+fn ir_param_value [str name] str [ = str.concat '$p:', name ]
+
+fn ir_ensure_live [int unused] int [
+    if [g_terminated] [
+        str dead = ir_new_label 'dead'
+        ir_label dead
+    ]
+    = 0
+]
+
+fn ir_record_inst [str op, str a, str b, str c, str d, str e] int [
+    ir_ensure_live 0
+    = ir_record op, a, b, c, d, e
+]
+
+fn ir_label [str name] int [
+    ir_record 'label', name, '', '', '', ''
+    g_current_label = name
+    g_terminated = 0
+    = 0
+]
+
+fn ir_branch [str label] int [
+    ir_record_inst 'branch', label, '', '', '', ''
+    g_terminated = 1
+    = 0
+]
+
+# A branch on an `and` or `or` that was only just joined does not need the
+# joined value: everything that went to the join can go on to `yes` or `no`.
+fn ir_thread_branch [str cond, str yes, str no] bool [
+    if [g_terminated] [ = false ]
+    int i = g_ir_count sub 1
+    str value = cond
+    bool flipped = false
+    while [i ge 3 and str.eq g_ir_ops[i], 'not_bool'] [
+        if [not str.eq g_ir_as[i], value] [ = false ]
+        value = g_ir_bs[i]
+        flipped = not flipped
+        i = i sub 1
+    ]
+    if [i lt 3] [ = false ]
+    if [not str.eq g_ir_ops[i], 'phi'] [ = false ]
+    if [not str.eq g_ir_as[i], value] [ = false ]
+    if [not str.eq g_ir_ops[i sub 1], 'label'] [ = false ]
+    if [not str.starts g_ir_as[i sub 1], 'logic.done.'] [ = false ]
+    if [not str.eq g_ir_ops[i sub 2], 'branch'] [ = false ]
+    if [not str.eq g_ir_as[i sub 2], g_ir_as[i sub 1]] [ = false ]
+
+    if [flipped] [
+        str other = yes
+        yes = no
+        no = other
+    ]
+    str done = ir_copy_text g_ir_as[i sub 1]
+    int exits = ir_parse_int_constant g_ir_cs[i] sub 1
+    str first = ir_list_item g_ir_es[i], 0
+    str last = ir_list_item g_ir_es[i], exits
+    str settled = ir_pair_left first
+    str left = ir_pair_left last
+    str from = ir_pair_right last
+    str target = no
+    if [str.eq settled, '1'] [ target = yes ]
+    int start = i sub 2
+    ir_drop_records start, [g_ir_count sub start]
+    int j = start sub 1
+    while [j ge 0 and exits gt 0] [
+        if [str.eq g_ir_ops[j], 'cbranch'] [
+            if [str.eq g_ir_bs[j], done] [
+                sys.free g_ir_bs[j]
+                g_ir_bs[j] = ir_copy_text target
+                exits = exits sub 1
+            ] else [
+                if [str.eq g_ir_cs[j], done] [
+                    sys.free g_ir_cs[j]
+                    g_ir_cs[j] = ir_copy_text target
+                    exits = exits sub 1
+                ]
+            ]
+        ]
+        j = j sub 1
+    ]
+    g_current_label = from
+    ir_cbranch left, yes, no
+    sys.free done
+    sys.free first
+    sys.free last
+    sys.free settled
+    sys.free left
+    = true
+]
+
+fn ir_cbranch [str cond, str yes, str no] int [
+    if [ir_thread_branch cond, yes, no] [ = 0 ]
+    ir_record_inst 'cbranch', cond, yes, no, '', ''
+    g_terminated = 1
+    = 0
+]
+
+fn ir_unreachable [int unused] int [
+    ir_record 'unreachable', '', '', '', '', ''
+    g_terminated = 1
+    = 0
+]
+
+fn ir_stack_alloc [str typ] str [
+    str out = ir_new_value 0
+    ir_record_inst 'stack_alloc', out, typ, '', '', ''
+    = out
+]
+
+fn ir_load [str typ, str addr] str [
+    str out = ir_new_value 0
+    ir_record_inst 'load', out, typ, addr, '', ''
+    = out
+]
+
+fn ir_store [str typ, str value, str addr] int [ = ir_record_inst 'store', typ, value, addr, '', '' ]
+
+fn ir_array_addr [str array_type, str addr, str index] str [
+    str out = ir_new_value 0
+    ir_record_inst 'array_addr', out, array_type, addr, index, ''
+    = out
+]
+
+fn ir_pointer_addr [str elem_type, str ptr, str index] str [
+    int view_state = 0
+    if [g_ir_has_bytes_view] [ view_state = ir_bytes_view_state ptr ]
+    if [view_state eq 2] [ fail_prev 'cannot access bytes.ptr data after its buffer was freed' ]
+    else [
+        if [view_state eq 1 and str.eq elem_type, 'char'] [
+            fail_prev 'cannot index packed bytes.ptr data as char; use bytes.at or bytes.set'
+        ]
+        else [ ir_check_memory_access ptr ]
+    ]
+    str out = ir_new_value 0
+    ir_record_inst 'pointer_addr', out, elem_type, ptr, index, ''
+    = out
+]
+
+fn ir_field_addr [str struct_type, str addr, str field_index] str [
+    str out = ir_new_value 0
+    ir_record_inst 'field_addr', out, struct_type, addr, field_index, ''
+    = out
+]
+
+fn ir_truthy_pointer [str value] str [
+    str out = ir_new_value 0
+    ir_record_inst 'truthy_pointer', out, value, '', '', ''
+    = out
+]
+
+fn ir_truthy_float [str value] str [
+    str out = ir_new_value 0
+    ir_record_inst 'truthy_float', out, value, '', '', ''
+    = out
+]
+
+fn ir_truthy_int [str value] str [
+    str out = ir_new_value 0
+    ir_record_inst 'truthy_int', out, value, '', '', ''
+    = out
+]
+
+fn ir_not_bool [str value] str [
+    str out = ir_new_value 0
+    ir_record_inst 'not_bool', out, value, '', '', ''
+    = out
+]
+
+fn ir_bool_to_int [str value] str [
+    str out = ir_new_value 0
+    ir_record_inst 'bool_to_int', out, value, '', '', ''
+    = out
+]
+
+fn ir_int_to_float [str value] str [
+    str out = ir_new_value 0
+    ir_record_inst 'int_to_float', out, value, '', '', ''
+    = out
+]
+
+fn ir_bool_to_float [str value] str [
+    str out = ir_new_value 0
+    ir_record_inst 'bool_to_float', out, value, '', '', ''
+    = out
+]
+
+fn ir_float_to_int [str value] str [
+    str out = ir_new_value 0
+    ir_record_inst 'float_to_int', out, value, '', '', ''
+    = out
+]
+
+fn ir_logic [str op, str left, str right] str [
+    str out = ir_new_value 0
+    ir_record_inst 'logic', out, op, left, right, ''
+    = out
+]
+
+fn ir_compare_int [str op, str left, str right] str [
+    str out = ir_new_value 0
+    ir_record_inst 'compare_int', out, op, left, right, ''
+    = out
+]
+
+fn ir_compare_bool [str op, str left, str right] str [
+    str out = ir_new_value 0
+    ir_record_inst 'compare_bool', out, op, left, right, ''
+    = out
+]
+
+fn ir_compare_pointer [str op, str left, str right] str [
+    str out = ir_new_value 0
+    ir_record_inst 'compare_pointer', out, op, left, right, ''
+    = out
+]
+
+fn ir_compare_float [str op, str left, str right] str [
+    str out = ir_new_value 0
+    ir_record_inst 'compare_float', out, op, left, right, ''
+    = out
+]
+
+fn ir_arith_int [str op, str left, str right] str [
+    str out = ir_new_value 0
+    ir_record_inst 'arith_int', out, op, left, right, ''
+    = out
+]
+
+fn ir_arith_float [str op, str left, str right] str [
+    str out = ir_new_value 0
+    ir_record_inst 'arith_float', out, op, left, right, ''
+    = out
+]
+
+fn ir_call [str ret_type, str name, str args, int count] str [
+    if [str.eq name, 'bytes.ptr'] [ g_ir_has_bytes_view = 1 ]
+    str out = ir_new_value 0
+    str count_text = int.str count
+    ir_record_inst 'call', out, ret_type, name, count_text, args
+    = out
+]
+
+fn ir_phi [str typ, str values, str predecessors, int count] str [
+    str payload = ''
+    int i = 0
+    while [i lt count] [
+        str key = int.str i
+        str value = map_get values, key
+        str pred = map_get predecessors, key
+        str pair = ir_arg_pair value, pred
+        payload = str.concat payload, pair
+        i = i add 1
+    ]
+    str out = ir_new_value 0
+    str count_text = int.str count
+    ir_record_inst 'phi', out, typ, count_text, '', payload
+    = out
+]
+
+# True when everything recorded since `start` only looks at locals and globals
+# and calculates with them. It can then run early without being noticed, and
+# costs less than a branch around it.
+fn ir_only_looks [int start] bool [
+    if [g_ir_count sub start gt 12] [ = false ]
+    int i = start
+    while [i lt g_ir_count] [
+        str op = g_ir_ops[i]
+        bool fine = str.starts op, 'compare_' or str.starts op, 'truthy_' or str.eq op, 'not_bool' or str.eq op, 'bool_to_int' or str.eq op, 'logic'
+        if [str.eq op, 'arith_int'] [ fine = not [str.eq g_ir_bs[i], 'div' or str.eq g_ir_bs[i], 'mod'] ]
+        if [str.eq op, 'load'] [
+            # An address that was worked out here may not be there to read.
+            fine = true
+            int j = start
+            while [j lt i] [
+                if [str.eq g_ir_as[j], g_ir_cs[i]] [ fine = false ]
+                j = j add 1
+            ]
+        ]
+        if [not fine] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+fn ir_drop_records [int start, int count] int [
+    int i = start
+    while [i lt start add count] [
+        sys.free g_ir_ops[i]
+        sys.free g_ir_as[i]
+        sys.free g_ir_bs[i]
+        sys.free g_ir_cs[i]
+        sys.free g_ir_ds[i]
+        sys.free g_ir_es[i]
+        i = i add 1
+    ]
+    while [i lt g_ir_count] [
+        int to = i sub count
+        g_ir_ops[to] = g_ir_ops[i]
+        g_ir_as[to] = g_ir_as[i]
+        g_ir_bs[to] = g_ir_bs[i]
+        g_ir_cs[to] = g_ir_cs[i]
+        g_ir_ds[to] = g_ir_ds[i]
+        g_ir_es[to] = g_ir_es[i]
+        g_ir_lines[to] = g_ir_lines[i]
+        i = i add 1
+    ]
+    g_ir_count = g_ir_count sub count
+    = 0
+]
+
+fn ir_return [str typ, str value] int [
+    # Statements after a return still have to form a valid (dead) block.
+    ir_record_inst 'return', typ, value, '', '', ''
+    g_terminated = 1
+    = 0
+]
+
+fn ir_alloc [str target_type, str count] str [
+    str out = ir_new_value 0
+    ir_record_inst 'alloc', out, target_type, count, '', ''
+    = out
+]
+
+fn ir_realloc [str target_type, str old, str count] str [
+    str out = ir_new_value 0
+    ir_record_inst 'realloc', out, target_type, old, count, ''
+    = out
+]
+
+# Follow nearby definitions only. Stop at control flow or an operation
+# that could change a slot while tracing a loaded value.
+fn ir_memory_origin_at [str value, int i] str [
+    str slot = ''
+    int limit = i sub 32
+    while [i ge 0 and i gt limit] [
+        if [str.starts value, '$s:'] [ = 'literal' ]
+        str op = g_ir_ops[i]
+        if [str.eq op, 'label'] [ break ]
+        if [not str.eq slot, ''] [
+            if [str.eq op, 'call' or str.eq op, 'free' or str.eq op, 'realloc'] [ break ]
+            if [str.eq op, 'store'] [
+                if [not str.eq g_ir_cs[i], slot] [ break ]
+                value = g_ir_bs[i]
+                slot = ''
+            ]
+        ]
+        else [
+            if [str.eq g_ir_as[i], value] [
+                if [str.eq op, 'stack_alloc'] [ = 'stack' ]
+                if [str.eq op, 'alloc' or str.eq op, 'realloc'] [ = 'heap' ]
+                if [str.eq op, 'call' and str.eq g_ir_cs[i], 'bytes.ptr'] [ = 'bytes data' ]
+                if [str.eq op, 'call' and ir_is_bytes_allocator g_ir_cs[i]] [ = 'heap' ]
+                if [str.eq op, 'load'] [ slot = g_ir_cs[i] ]
+                if [str.eq op, 'array_addr' or str.eq op, 'field_addr' or str.eq op, 'pointer_addr'] [
+                    value = g_ir_cs[i]
+                ]
+            ]
+        ]
+        i = i sub 1
+    ]
+    if [str.starts value, '$s:'] [ = 'literal' ]
+    = ''
+]
+
+fn ir_memory_origin [str value] str [
+    = ir_memory_origin_at value, [g_ir_count sub 1]
+]
+
+# Match loads of the same slot on either side of a free within one block. Reassignment,
+# intervening side effects and unknown origins fall outside this check.
+fn ir_is_recently_freed [str value] int [
+    int last = g_ir_count sub 1
+    # An index calculation can follow the pointer load. Skip only operations
+    # that cannot change the slot or introduce a new control-flow path.
+    while [last ge 0 and not str.eq g_ir_as[last], value] [
+        str op = g_ir_ops[last]
+        if [not str.eq op, 'load' and not str.eq op, 'arith_int'] [ = 0 ]
+        last = last sub 1
+    ]
+    if [last lt 2] [ = 0 ]
+    if [not str.eq g_ir_ops[last], 'load' or not str.eq g_ir_as[last], value] [ = 0 ]
+    int previous = last sub 1
+    # Assignment can load its destination before evaluating the right side.
+    while [previous gt 0 and [str.eq g_ir_ops[previous], 'load' or str.eq g_ir_ops[previous], 'stack_alloc' or str.eq g_ir_ops[previous], 'arith_int']] [
+        previous = previous sub 1
+    ]
+    if [previous lt 1] [ = 0 ]
+    int first = previous sub 1
+    if [not str.eq g_ir_ops[first], 'load' or not str.eq g_ir_cs[first], g_ir_cs[last]] [ = 0 ]
+    str released = ''
+    if [str.eq g_ir_ops[previous], 'free'] [
+        released = g_ir_as[previous]
+    ]
+    if [str.eq g_ir_ops[previous], 'call' and str.eq g_ir_cs[previous], 'bytes.free'] [
+        released = ir_arg_value g_ir_es[previous], 0
+    ]
+    if [not str.eq released, g_ir_as[first]] [ = 0 ]
+    = str.eq [ir_memory_origin_at released, first], 'heap'
+]
+
+fn ir_is_bytes_allocator [str name] int [
+    = str.eq name, 'bytes.alloc' or str.eq name, 'bytes.from_str' or str.eq name, 'bytes.slice' or str.eq name, 'bytes.concat'
+]
+
+# These builtins inspect a buffer or copy it into fresh storage. They
+# cannot overwrite a local slot holding a bytes handle.
+fn ir_is_bytes_reader [str name] int [
+    = str.eq name, 'bytes.len' or str.eq name, 'bytes.at' or str.eq name, 'bytes.slice' or str.eq name, 'bytes.ptr' or str.eq name, 'bytes.to_str' or str.eq name, 'bytes.eq' or str.eq name, 'bytes.concat'
+]
+
+fn ir_is_direct_stack_slot [str value, int i, int limit, int arm, int head] int [
+    while [i ge 0 and i ge limit] [
+        if [i eq arm] [ i = head ]
+        if [i lt limit] [ = 0 ]
+        if [str.eq g_ir_ops[i], 'label'] [ = 0 ]
+        if [str.eq g_ir_ops[i], 'stack_alloc' and str.eq g_ir_as[i], value] [ = 1 ]
+        i = i sub 1
+    ]
+    = 0
+]
+
+# Find the defining call of a fresh bytes allocation or a bytes.ptr view.
+# Track only direct stack slots and stop at unknown writes or calls.
+fn ir_bytes_path_origin [str value, str slot, int i, int limit, int arm, int head, int view] int [
+    while [i ge 0 and i ge limit] [
+        if [i eq arm] [ i = head ]
+        if [i lt limit] [ break ]
+        str op = g_ir_ops[i]
+        if [str.eq op, 'label'] [ break ]
+        if [not str.eq slot, ''] [
+            if [str.eq op, 'call'] [
+                str name = g_ir_cs[i]
+                if [not ir_is_bytes_allocator name and not ir_is_bytes_reader name and not str.eq name, 'bytes.free'] [ break ]
+            ]
+            if [str.eq op, 'free' or str.eq op, 'realloc'] [ break ]
+            if [str.eq op, 'store'] [
+                str dest = g_ir_cs[i]
+                if [str.eq dest, slot] [
+                    value = g_ir_bs[i]
+                    slot = ''
+                ]
+                else [
+                    if [not ir_is_direct_stack_slot dest, [i sub 1], limit, arm, head] [ break ]
+                ]
+            ]
+        ]
+        else [
+            if [str.eq g_ir_as[i], value] [
+                if [str.eq op, 'call'] [
+                    if [view and str.eq g_ir_cs[i], 'bytes.ptr'] [ = i ]
+                    if [not view and ir_is_bytes_allocator g_ir_cs[i]] [ = i ]
+                ]
+                if [str.eq op, 'load' and [[view and str.starts g_ir_bs[i], 'ptr '] or [not view and str.eq g_ir_bs[i], 'bytes']]] [
+                    slot = g_ir_cs[i]
+                    if [not ir_is_direct_stack_slot slot, [i sub 1], limit, arm, head] [ break ]
+                ]
+            ]
+        ]
+        i = i sub 1
+    ]
+    = 0 sub 1
+]
+
+fn ir_bytes_path_allocation [str value, str slot, int i, int limit, int arm, int head] int [
+    = ir_bytes_path_origin value, slot, i, limit, arm, head, 0
+]
+
+fn ir_bytes_allocation [str value, int i, int limit] int [
+    = ir_bytes_path_allocation value, '', i, limit, [0 sub 1], [0 sub 1]
+]
+
+fn ir_previous_label [int i, int limit] int [
+    while [i ge limit and i ge 0] [
+        if [str.eq g_ir_ops[i], 'label'] [ = i ]
+        i = i sub 1
+    ]
+    = 0 sub 1
+]
+
+fn ir_bytes_arm_freed [str slot, int tail, int arm, int head, int limit] int [
+    if [not ir_is_direct_stack_slot slot, tail, limit, arm, head] [ = 0 ]
+    int origin = ir_bytes_path_allocation '', slot, tail, limit, arm, head
+    if [origin lt 0] [ = 0 ]
+    int i = tail
+    while [i gt arm and i gt origin] [
+        if [str.eq g_ir_ops[i], 'call' and str.eq g_ir_cs[i], 'bytes.free'] [
+            str released = ir_arg_value g_ir_es[i], 0
+            if [ir_bytes_path_allocation released, '', [i sub 1], limit, arm, head eq origin] [ = 1 ]
+        ]
+        i = i sub 1
+    ]
+    = 0
+]
+
+# Distinct stack allocations cannot alias the bytes slot checked in each arm.
+fn ir_join_preserves_bytes_slot [str slot, int i, int limit] int [
+    str op = g_ir_ops[i]
+    if [str.eq op, 'load' or str.eq op, 'stack_alloc' or str.eq op, 'arith_int' or str.eq op, 'compare_int'] [ = 1 ]
+    if [str.eq op, 'call'] [ = ir_is_bytes_reader g_ir_cs[i] ]
+    if [not str.eq op, 'store'] [ = 0 ]
+    if [str.eq g_ir_cs[i], slot] [ = 0 ]
+    = ir_has_stack_slot_definition g_ir_cs[i], [i sub 1], limit
+]
+
+fn ir_has_stack_slot_definition [str slot, int definition, int limit] int [
+    while [definition ge 0 and definition ge limit] [
+        if [str.eq g_ir_ops[definition], 'stack_alloc' and str.eq g_ir_as[definition], slot] [ = 1 ]
+        definition = definition sub 1
+    ]
+    = 0
+]
+
+# State: 0 = unknown, 1 = freed on every reaching arm, 2 = freed on one arm.
+fn ir_bytes_release_state_at_join [str value, int last, int limit] int [
+    if [not str.eq g_ir_ops[last], 'load' or not str.eq g_ir_as[last], value or not str.eq g_ir_bs[last], 'bytes'] [ = 0 ]
+    str slot = g_ir_cs[last]
+    if [not ir_has_stack_slot_definition slot, [last sub 1], limit] [ = 0 ]
+    int join = last sub 1
+    while [join ge limit and join ge 0] [
+        str op = g_ir_ops[join]
+        if [str.eq op, 'label'] [ break ]
+        if [not str.eq slot, '' and str.eq op, 'store' and str.eq g_ir_cs[join], slot] [
+            if [not str.eq g_ir_as[join], 'bytes'] [ = 0 ]
+            value = g_ir_bs[join]
+            slot = ''
+        ]
+        else [
+            if [str.eq slot, '' and str.eq op, 'load' and str.eq g_ir_as[join], value] [
+                if [not str.eq g_ir_bs[join], 'bytes'] [ = 0 ]
+                slot = g_ir_cs[join]
+                if [not ir_has_stack_slot_definition slot, [join sub 1], limit] [ = 0 ]
+            ]
+            else [
+                if [not ir_join_preserves_bytes_slot slot, join, limit] [ = 0 ]
+            ]
+        ]
+        join = join sub 1
+    ]
+    if [str.eq slot, ''] [ = 0 ]
+    if [join le 0 or join lt limit] [ = 0 ]
+    if [not str.eq g_ir_ops[join], 'label' or not str.starts g_ir_as[join], 'if.end'] [ = 0 ]
+    str target = g_ir_as[join]
+    int no_branch = join sub 1
+    int no_returns = str.eq g_ir_ops[no_branch], 'return'
+    if [not no_returns and [not str.eq g_ir_ops[no_branch], 'branch' or not str.eq g_ir_as[no_branch], target]] [ = 0 ]
+    int no = ir_previous_label [no_branch sub 1], limit
+    if [no le 0] [ = 0 ]
+    int yes_branch = no sub 1
+    int yes_returns = str.eq g_ir_ops[yes_branch], 'return'
+    if [not yes_returns and [not str.eq g_ir_ops[yes_branch], 'branch' or not str.eq g_ir_as[yes_branch], target]] [ = 0 ]
+    if [yes_returns and no_returns] [ = 0 ]
+    int yes = ir_previous_label [yes_branch sub 1], limit
+    if [yes lt 2] [ = 0 ]
+    int split = yes sub 1
+    if [not str.eq g_ir_ops[split], 'cbranch' or not str.eq g_ir_bs[split], g_ir_as[yes] or not str.eq g_ir_cs[split], g_ir_as[no]] [ = 0 ]
+    int head = split sub 1
+    int yes_freed = not yes_returns and ir_bytes_arm_freed slot, [yes_branch sub 1], yes, head, limit
+    int no_freed = not no_returns and ir_bytes_arm_freed slot, [no_branch sub 1], no, head, limit
+    if [not yes_freed and not no_freed] [ = 0 ]
+    if [[yes_returns or yes_freed] and [no_returns or no_freed]] [ = 1 ]
+    = 2
+]
+
+fn ir_bytes_freed_between [int origin, int i, int floor, int limit] int [
+    while [i gt floor] [
+        if [str.eq g_ir_ops[i], 'call' and str.eq g_ir_cs[i], 'bytes.free'] [
+            str released = ir_arg_value g_ir_es[i], 0
+            if [ir_bytes_allocation released, [i sub 1], limit eq origin] [ = 1 ]
+        ]
+        i = i sub 1
+    ]
+    = 0
+]
+
+fn ir_bytes_release_state [str value] int [
+    int i = g_ir_count sub 1
+    if [i lt 0] [ = 0 ]
+    int limit = i sub 63
+    int origin = ir_bytes_allocation value, i, limit
+    if [origin lt 0] [ = ir_bytes_release_state_at_join value, i, limit ]
+    = ir_bytes_freed_between origin, i, origin, limit
+]
+
+# 0: unknown origin, 1: known packed view, 2: view of a freed buffer.
+fn ir_bytes_view_state [str value] int [
+    int i = g_ir_count sub 1
+    int limit = i sub 63
+    int borrow_site = ir_bytes_path_origin value, '', i, limit, [0 sub 1], [0 sub 1], 1
+    if [borrow_site lt 0] [ = 0 ]
+    str owner = ir_arg_value g_ir_es[borrow_site], 0
+    int origin = ir_bytes_allocation owner, [borrow_site sub 1], limit
+    if [origin ge 0 and ir_bytes_freed_between origin, i, borrow_site, limit] [ = 2 ]
+    = 1
+]
+
+fn ir_check_free [str value] int [
+    if [ir_is_recently_freed value] [ fail_prev 'allocation is freed twice without reassignment' ]
+    str origin = ir_memory_origin value
+    if [str.eq origin, 'literal'] [ fail_prev 'cannot free a string literal' ]
+    if [str.eq origin, 'stack'] [ fail_prev 'cannot free stack storage' ]
+    if [str.eq origin, 'bytes data'] [ fail_prev 'cannot free bytes.ptr data; free the bytes buffer instead' ]
+    = 0
+]
+
+fn ir_check_memory_access [str value] int [
+    if [ir_is_recently_freed value] [ fail_prev 'cannot access allocation after free' ]
+    = 0
+]
+
+fn ir_free [str value] int [
+    ir_check_free value
+    = ir_record_inst 'free', value, '', '', '', ''
+]
+fn ir_print_line [str value] int [ = ir_record_inst 'print_line', value, '', '', '', '' ]
+
+fn ir_string_const [str text] str [
+    int id = g_string_id
+    g_string_id = g_string_id add 1
+    if [g_scg_defer] [
+        str key = int.str id
+        bool stored = scg_plan_add_data g_scg_trace_plan, 'string', key, '', text, id
+        sys.free key
+        if [not stored] [ fatal 'SCG could not retain string declaration' ]
+    ]
+    if [g_emit_c] [ c_register_string id, text ]
+    if [str.eq g_target_name, 'llvm' and not g_scg_defer and not g_emit_c] [ backend_register_string id, text ]
+    if [str.eq g_target_name, 'native'] [ native_register_string id, text ]
+    if [str.eq g_target_name, 'wasm'] [ wasm_register_string id, text ]
+    = str.concat '$s:', int.str id
+]
+
+fn ir_default_value [str typ] str [
+    if [str.eq typ, 'str' or str.eq typ, 'bytes'] [ = 'null' ]
+    if [str.starts typ, 'ptr ' or str.starts typ, 'fn('] [ = 'null' ]
+    if [str.eq typ, 'float' or str.eq typ, 'f32'] [ = '0.0' ]
+    if [is_aggregate_type typ] [ = '$zero' ]
+    = '0'
+]
+
+# Nested aggregate initializers use handles instead of LLVM syntax until the
+# complete module has been parsed. Children are recorded before their parent.
+fn scg_const_aggregate [str kind, str typ, str values, int count] str [
+    str id = int.str g_scg_trace_plan.decl_count
+    str handle = str.concat '$a:', id
+    sys.free id
+    if [not scg_plan_add_data g_scg_trace_plan, kind, handle, typ, values, count] [
+        sys.free handle
+        fatal 'SCG could not retain aggregate constant'
+        = ''
+    ]
+    = handle
+]
+
+fn ir_const_array [str typ, str values, int count] str [
+    if [g_scg_defer] [ = scg_const_aggregate 'array', typ, values, count ]
+    if [str.eq g_target_name, 'native'] [ = native_const_aggregate values ]
+    if [str.eq g_target_name, 'wasm'] [ = wasm_const_aggregate typ, values ]
+    if [g_emit_c] [ = c_const_array typ, values, count ]
+    = backend_const_array typ, values, count
+]
+
+fn ir_const_struct [str typ, str values, int count] str [
+    if [g_scg_defer] [ = scg_const_aggregate 'aggregate-struct', typ, values, count ]
+    if [str.eq g_target_name, 'native'] [ = native_const_aggregate values ]
+    if [str.eq g_target_name, 'wasm'] [ = wasm_const_aggregate typ, values ]
+    if [g_emit_c] [ = c_const_struct typ, values, count ]
+    = backend_const_struct typ, values, count
+]
+
+fn ir_module_begin [int unused] int [
+    if [str.eq g_target_name, 'native'] [
+        native_module_begin 0
+        g_native_fast_calls = true
+        = 0
+    ]
+    if [str.eq g_target_name, 'wasm'] [ = wasm_module_begin 0 ]
+    if [g_emit_c] [ = c_module_begin 0 ]
+    = backend_module_begin 0
+]
+
+fn ir_struct_decl [str name, str fields, int count] int [
+    if [g_scg_defer] [
+        if [not scg_plan_add_data g_scg_trace_plan, 'struct', name, '', fields, count] [ fatal 'SCG could not retain struct declaration' ]
+        = 0
+    ]
+    if [str.eq g_target_name, 'native'] [ = 0 ]
+    if [str.eq g_target_name, 'wasm'] [ = 0 ]
+    # The C backend defines types where it first needs them.
+    if [g_emit_c] [ = 0 ]
+    = backend_struct_decl name, fields, count
+]
+
+fn ir_global_decl [str name, str typ, str value] int [
+    if [g_scg_defer] [
+        if [not scg_plan_add_data g_scg_trace_plan, 'global', name, typ, value, 0] [ fatal 'SCG could not retain global declaration' ]
+        = 0
+    ]
+    if [g_error and str.eq g_target_name, 'native'] [ = 0 ]
+    if [str.eq g_target_name, 'native'] [ = native_global_decl name, typ, value ]
+    if [str.eq g_target_name, 'wasm'] [ = wasm_global_decl name, typ, value ]
+    if [g_emit_c] [ = c_global_decl name, typ, value ]
+    = backend_global_decl name, typ, value
+]
+
+# A pub fn of the entry file. Targets whose modules have callers outside export it.
+fn ir_export_function [str name] int [
+    if [str.eq g_target_name, 'wasm' and g_fatal_error eq 0] [ = wasm_export_function name ]
+    = 0
+]
+
+fn ir_begin_function [str name, str ret, str params, int count] int [
+    g_ir_has_bytes_view = 0
+    ir_storage_release_records 0
+    if [g_debug] [
+        g_llvm_dbg_function_line = g_prev_line
+        g_llvm_dbg_path = g_tok_file
+        g_dbg_locals = map_new []
+        g_dbg_params = map_new []
+    ]
+    g_ir_function_name = name
+    g_ir_function_ret = ret
+    g_ir_function_params = params
+    g_ir_function_param_count = count
+    g_current_label = 'entry'
+    g_terminated = 0
+    = 0
+]
+
+# Middle-end pass manager. Each optimization stage is verified before the next
+# stage consumes it so a broken transform fails at the pass boundary rather
+# than surfacing later as backend-specific LLVM damage.
+fn ir_run_optimization_pipeline [str raw] str [
+    str current = ir_optimize_function raw
+    if [ir_validate_function current eq 0] [
+        sys.free current
+        = ''
+    ]
+
+    str next = ir_optimize_function_v2 current
+    sys.free current
+    if [ir_validate_function next eq 0] [
+        sys.free next
+        = ''
+    ]
+
+    str cfg = ir_cfg_prune_unreachable next
+    sys.free next
+    if [str.eq cfg, ''] [ = '' ]
+    if [ir_validate_function cfg eq 0] [
+        sys.free cfg
+        = ''
+    ]
+
+    str promoted = ir_mem2reg_single_block cfg
+    sys.free cfg
+    if [str.eq promoted, ''] [ = '' ]
+    if [ir_validate_function promoted eq 0] [
+        sys.free promoted
+        = ''
+    ]
+
+    str cleaned = ir_optimize_function_v2 promoted
+    sys.free promoted
+    if [ir_validate_function cleaned eq 0] [
+        sys.free cleaned
+        = ''
+    ]
+    = cleaned
+]
+
+fn ir_lower_optimized [str name, str ret, str params, int param_count, str optimized] int [
+    if [str.eq g_target_name, 'wasm'] [ = wasm_lower_function name, ret, params, param_count, optimized ]
+    if [g_error and str.eq g_target_name, 'native'] [ = 0 ]
+    if [str.eq g_target_name, 'native'] [ = native_lower_function name, ret, params, param_count, optimized ]
+    if [g_emit_c] [ = c_lower_function name, ret, params, param_count, optimized ]
+    backend_begin_function name, ret, params, param_count
+    backend_lower_records optimized, true
+    backend_lower_records optimized, false
+    if [not g_fatal_error] [ backend_end_function 0 ]
+    = 0
+]
+
+fn scg_llvm_constant [ptr ScgPlan plan, str value] str [
+    if [not str.starts value, '$a:'] [ = str.slice value, 0, str.len value ]
+    ptr ScgDeclaration node = plan.first_decl
+    while [node] [
+        if [str.eq node.name, value] [ break ]
+        node = node.next
+    ]
+    if [not node] [
+        fatal 'SCG aggregate constant handle is missing'
+        = str.slice '', 0, 0
+    ]
+    str values = str.slice '', 0, 0
+    int i = 0
+    while [i lt node.count and not g_fatal_error] [
+        str key = int.str i
+        str child = map_get node.value, key
+        str resolved = scg_llvm_constant plan, child
+        str next = map_put values, key, resolved
+        sys.free values
+        sys.free key
+        sys.free child
+        sys.free resolved
+        values = next
+        i = i add 1
+    ]
+    str result = null
+    if [str.eq node.kind, 'array'] [ result = backend_const_array node.typ, values, node.count ]
+    else [
+        if [str.eq node.kind, 'aggregate-struct'] [ result = backend_const_struct node.typ, values, node.count ]
+        else [ fatal 'SCG aggregate constant has an invalid kind' ]
+    ]
+    sys.free values
+    if [not result] [ = str.slice '', 0, 0 ]
+    = result
+]
+
+fn scg_emit_llvm_declaration [ptr ScgFunction item] int [
+    str line = str.concat 'declare i32 @', item.name
+    line = str.concat line, '('
+    int i = 0
+    while [i lt item.param_count] [
+        if [i gt 0] [ line = str.concat line, ', ' ]
+        line = str.concat line, 'i32'
+        i = i add 1
+    ]
+    line = str.concat line, ')'
+    = backend_emit_line line
+]
+
+fn scg_direct_candidate [ptr ScgPlan plan] bool [
+    if [not plan] [ = false ]
+    # Direct ELF initially excludes module data, external calls and unknown
+    # functions. Every function is classified before any code is generated.
+    if [plan.decl_count ne 0 or not plan.first] [ = false ]
+    ptr ScgFunction candidate = plan.first
+    while [candidate] [
+        if [candidate.candidate and not str.eq candidate.name, 'main'] [
+            fn_index_put 7, candidate.name, '1'
+            if [g_fatal_error] [ = false ]
+        ]
+        candidate = candidate.next
+    ]
+    bool found_main = false
+    ptr ScgFunction item = plan.first
+    while [item] [
+        if [str.eq item.name, 'main'] [
+            if [found_main or item.param_count ne 0 or not str.eq item.result_type, 'int'] [ = false ]
+            if [not native_eligible 'scg_entry', item.result_type, item.params, item.param_count, item.code] [ = false ]
+            found_main = true
+        ] else [
+            if [not item.candidate] [ = false ]
+        ]
+        int i = 0
+        int n = str.len item.code
+        while [i lt n] [
+            int start = i
+            while [i lt n and str.at item.code, i ne 10] [ i = i add 1 ]
+            str line = str.slice item.code, start, i
+            if [str.starts line, 'call|'] [
+                str target = ir_record_field line, 3
+                str entry = fn_index_get 7, target
+                bool internal = not str.eq entry, ''
+                sys.free entry
+                sys.free target
+                if [not internal] [ sys.free line
+                    = false ]
+            ]
+            sys.free line
+            if [i lt n] [ i = i add 1 ]
+        ]
+        item = item.next
+    ]
+    = found_main
+]
+
+fn scg_emit_direct [ptr ScgPlan plan] int [
+    if [plan.sealed] [ = fatal 'SCG direct plan is already sealed' ]
+    ptr ScgFunction entry = plan.first
+    while [entry] [
+        if [entry.owner ne 0] [ = fatal 'SCG direct plan has an assigned owner' ]
+        entry = entry.next
+    ]
+    plan.sealed = true
+    entry = plan.first
+    while [entry] [
+        entry.owner = 3
+        entry = entry.next
+    ]
+    native_module_begin 0
+    g_native_fast_calls = true
+    if [not g_native_code or not g_native_data] [
+        if [g_native_code] [ bytes.free g_native_code ]
+        if [g_native_data] [ bytes.free g_native_data ]
+        = fatal 'SCG direct mode could not allocate native buffers'
+    ]
+    entry = plan.first
+    while [entry and not g_fatal_error] [
+        native_lower_function entry.name, entry.result_type, entry.params, entry.param_count, entry.code
+        entry = entry.next
+    ]
+    if [g_fatal_error] [
+        native_fast_clear_calls []
+        bytes.free g_native_code
+        bytes.free g_native_data
+        g_native_code = null
+        g_native_data = null
+        = 0
+    ]
+    str path = str.concat g_scg_split_dir, '/native-executable'
+    int wrote = native_write_output path
+    # Verification can fail before the writer releases its native buffers.
+    if [g_native_code] [ bytes.free g_native_code ]
+    if [g_native_data] [ bytes.free g_native_data ]
+    g_native_code = null
+    g_native_data = null
+    sys.free path
+    if [not wrote or g_fatal_error] [ = 0 ]
+    path = str.concat g_scg_split_dir, '/mode'
+    int marked = io.write_text path, 'native\n'
+    sys.free path
+    if [not marked] [ = fatal 'SCG could not write direct mode marker' ]
+    g_scg_direct_done = true
+    if [process.env 'ZINC_SCG_TRACE'] [ io.print 'SCG plan: native-only' ]
+    = 1
+]
+
+fn ir_emit_plan [ptr ScgPlan plan] int [
+    if [g_scg_split_dir and scg_direct_candidate plan] [ = scg_emit_direct plan ]
+    bool sealed = false
+    if [g_scg_split_dir] [ sealed = scg_plan_seal_mixed plan ]
+    else [ sealed = scg_plan_seal_llvm plan ]
+    if [not sealed] [
+        fatal 'SCG could not assign function owners'
+        = 0
+    ]
+    ptr ScgDeclaration decl = plan.first_decl
+    while [decl and not g_fatal_error] [
+        if [str.eq decl.kind, 'string'] [ backend_register_string decl.count, decl.value ]
+        decl = decl.next
+    ]
+    decl = plan.first_decl
+    while [decl and not g_fatal_error] [
+        if [str.eq decl.kind, 'struct'] [ backend_struct_decl decl.name, decl.value, decl.count ]
+        if [str.eq decl.kind, 'global'] [
+            str value = scg_llvm_constant plan, decl.value
+            if [not g_fatal_error] [ backend_global_decl decl.name, decl.typ, value ]
+            sys.free value
+        ]
+        decl = decl.next
+    ]
+    ptr ScgFunction item = plan.first
+    str objects = str.slice '', 0, 0
+    int index = 0
+    int batch_count = 0
+    ptr ScgObjectFunction batch = null
+    ptr ScgObjectFunction batch_last = null
+    while [item and not g_fatal_error] [
+        if [item.owner eq 1] [ ir_lower_optimized item.name, item.result_type, item.params, item.param_count, item.code ]
+        else [ if [item.owner eq 2 and g_scg_split_dir] [
+            if [g_scg_batch_limit] [
+                ptr ScgObjectFunction lowered = scg_lower_batch_entry item
+                if [lowered] [
+                    if [batch_last] [ batch_last.next = lowered ] else [ batch = lowered ]
+                    batch_last = lowered
+                    batch_count = batch_count add 1
+                    scg_emit_llvm_declaration item
+                ]
+                if [batch_count eq g_scg_batch_limit and not g_fatal_error] [
+                    str filename = scg_publish_batch batch, index
+                    if [not g_fatal_error] [
+                        str with_name = str.concat objects, filename
+                        sys.free objects
+                        objects = str.concat with_name, str.chr 10
+                        sys.free with_name
+                        index = index add 1
+                    ]
+                    if [filename] [ sys.free filename ]
+                    scg_batch_close batch
+                    batch = null
+                    batch_last = null
+                    batch_count = 0
+                ]
+            ] else [
+                str number = int.str index
+                str filename = str.concat number, '.o'
+                sys.free number
+                str prefix = str.concat g_scg_split_dir, '/'
+                str path = str.concat prefix, filename
+                sys.free prefix
+                scg_emit_object_entry item, path
+                if [not g_fatal_error] [
+                    scg_emit_llvm_declaration item
+                    str with_name = str.concat objects, filename
+                    sys.free objects
+                    objects = str.concat with_name, str.chr 10
+                    sys.free with_name
+                ]
+                sys.free path
+                sys.free filename
+                index = index add 1
+            ]
+        ] else [ fatal 'SCG function has no valid owner' ] ]
+        item = item.next
+    ]
+    if [batch and not g_fatal_error] [
+        str filename = scg_publish_batch batch, index
+        if [not g_fatal_error] [
+            str with_name = str.concat objects, filename
+            sys.free objects
+            objects = str.concat with_name, str.chr 10
+            sys.free with_name
+        ]
+        if [filename] [ sys.free filename ]
+    ]
+    scg_batch_close batch
+    if [g_scg_split_dir and not g_fatal_error] [
+        str path = str.concat g_scg_split_dir, '/objects.list'
+        if [io.write_text path, objects eq 0] [ fatal 'SCG could not write object manifest' ]
+        sys.free path
+    ]
+    sys.free objects
+    = 0
+]
+
+# Experimental single-function object path. Selection is complete before the
+# native backend is initialized, and no LLVM function is emitted in this path.
+fn scg_emit_object [ptr ScgPlan plan, str name, str output] int [
+    if [not plan or not name or not output] [ = fatal 'SCG object needs a plan, function and output path' ]
+    ptr ScgFunction item = plan.first
+    while [item] [
+        if [str.eq item.name, name] [ break ]
+        item = item.next
+    ]
+    if [not item] [ = fatal 'SCG object function was not found' ]
+    = scg_emit_object_entry item, output
+]
+
+# Mixed emission already has the selected plan entry; reuse it directly instead
+# of rescanning the plan for every native-owned function.
+fn scg_emit_object_entry [ptr ScgFunction item, str output] int [
+    if [not item or not output] [ = fatal 'SCG object needs a function and output path' ]
+    if [not item.candidate] [ = fatal 'SCG object function is outside the supported native subset' ]
+    native_module_begin 0
+    if [not g_native_code or not g_native_data] [
+        if [g_native_code] [ bytes.free g_native_code ]
+        if [g_native_data] [ bytes.free g_native_data ]
+        = fatal 'SCG object could not allocate native buffers'
+    ]
+    # A C ABI function enters with rsp mod 16 = 8. The object-only frame uses
+    # 4104 bytes, aligning rsp before a call while retaining 4096 slot bytes.
+    g_native_object_mode = true
+    native_lower_function item.name, item.result_type, item.params, item.param_count, item.code
+    bool wrote = false
+    if [not g_fatal_error] [
+        ptr ScgRelocation relocations = null
+        ptr ScgRelocation last = null
+        int n = str.len g_native_call_patches
+        int pos = 0
+        while [pos lt n and not g_fatal_error] [
+            int end = pos
+            while [end lt n and str.at g_native_call_patches, end ne 10] [ end = end add 1 ]
+            if [end eq n] [ fatal 'SCG object has a malformed call relocation' ]
+            else [
+                str record = str.slice g_native_call_patches, pos, end
+                str external = native_patch_field record, 0
+                str patch = native_patch_field record, 1
+                int offset = native_decimal patch
+                sys.free patch
+                sys.free record
+                ptr ScgRelocation relocation = sys.alloc 1
+                if [not relocation] [
+                    sys.free external
+                    fatal 'SCG object could not allocate relocation'
+                ] else [
+                    relocation[0] = ScgRelocation [external, offset, null]
+                    if [last] [ last.next = relocation ]
+                    else [ relocations = relocation ]
+                    last = relocation
+                ]
+                pos = end add 1
+            ]
+        ]
+        bytes code = bytes.slice g_native_code, 0, g_native_code_len
+        if [code] [
+            if [not g_fatal_error] [ wrote = native_object_publish output, code, item.name, relocations ]
+            bytes.free code
+        ]
+        scg_relocations_close relocations
+    ]
+    bytes.free g_native_code
+    bytes.free g_native_data
+    g_native_code = null
+    g_native_data = null
+    g_native_object_mode = false
+    if [g_fatal_error] [ = 0 ]
+    if [not wrote] [ = fatal 'SCG could not publish native object' ]
+    = 1
+]
+
+# The batch owns each code buffer and relocation list; function names remain
+# borrowed from the plan until the batch is published and released.
+fn scg_batch_close [ptr ScgObjectFunction item] int [
+    while [item] [
+        ptr ScgObjectFunction next = item.next
+        bytes.free item.code
+        scg_relocations_close item.relocations
+        sys.free item
+        item = next
+    ]
+    = 0
+]
+
+fn scg_publish_batch [ptr ScgObjectFunction batch, int index] str [
+    str number = int.str index
+    str filename = str.concat number, '.o'
+    sys.free number
+    str prefix = str.concat g_scg_split_dir, '/'
+    str path = str.concat prefix, filename
+    sys.free prefix
+    bool wrote = native_object_publish_batch path, batch
+    sys.free path
+    if [not wrote] [
+        sys.free filename
+        fatal 'SCG could not publish native object batch'
+        = null
+    ]
+    = filename
+]
+
+fn scg_lower_batch_entry [ptr ScgFunction item] ptr ScgObjectFunction [
+    if [not item or not item.candidate] [
+        fatal 'SCG batch function is outside the supported native subset'
+        = null
+    ]
+    native_module_begin 0
+    if [not g_native_code or not g_native_data] [
+        if [g_native_code] [ bytes.free g_native_code ]
+        if [g_native_data] [ bytes.free g_native_data ]
+        g_native_code = null
+        g_native_data = null
+        fatal 'SCG batch could not allocate native buffers'
+        = null
+    ]
+    g_native_object_mode = true
+    native_lower_function item.name, item.result_type, item.params, item.param_count, item.code
+    ptr ScgRelocation relocations = null
+    ptr ScgRelocation last = null
+    int n = str.len g_native_call_patches
+    int pos = 0
+    while [pos lt n and not g_fatal_error] [
+        int end = pos
+        while [end lt n and str.at g_native_call_patches, end ne 10] [ end = end add 1 ]
+        if [end eq n] [ fatal 'SCG batch has a malformed call relocation' ]
+        else [
+            str record = str.slice g_native_call_patches, pos, end
+            str external = native_patch_field record, 0
+            str patch = native_patch_field record, 1
+            int offset = native_decimal patch
+            sys.free patch
+            sys.free record
+            ptr ScgRelocation relocation = sys.alloc 1
+            if [not relocation] [ sys.free external
+                fatal 'SCG batch could not allocate relocation' ]
+            else [
+                relocation[0] = ScgRelocation [external, offset, null]
+                if [last] [ last.next = relocation ] else [ relocations = relocation ]
+                last = relocation
+            ]
+            pos = end add 1
+        ]
+    ]
+    bytes code = null
+    if [not g_fatal_error] [ code = bytes.slice g_native_code, 0, g_native_code_len ]
+    bytes.free g_native_code
+    bytes.free g_native_data
+    g_native_code = null
+    g_native_data = null
+    g_native_object_mode = false
+    if [not code and not g_fatal_error] [ fatal 'SCG batch could not retain native code' ]
+    if [g_fatal_error] [
+        if [code] [ bytes.free code ]
+        scg_relocations_close relocations
+        = null
+    ]
+    ptr ScgObjectFunction result = sys.alloc 1
+    if [not result] [
+        bytes.free code
+        scg_relocations_close relocations
+        fatal 'SCG batch could not allocate function record'
+        = null
+    ]
+    result[0] = ScgObjectFunction [item.name, code, relocations, null]
+    = result
+]
+
+fn ir_end_function [int unused] int [
+    if [g_sbc] [ sbc_encode_function g_ir_function_name, g_ir_function_params, g_ir_function_param_count, g_tok_file ]
+    temp_finish_function []
+    if [g_uses_wide] [
+        if [str.eq g_target_name, 'native'] [ native_reject 'long, f32, function pointers and sys.panic are not supported yet' ]
+        if [str.eq g_target_name, 'wasm'] [ fatal 'wasm backend: long, f32, function pointers and sys.panic are not supported yet' ]
+        if [g_scg_defer] [ fatal 'long, f32, function pointers and sys.panic are not supported with SCG emission yet' ]
+    ]
+    if [g_fatal_error] [ = 0 ]
+    str raw = ir_storage_serialize 0
+    if [not g_ir_unchecked] [
+        if [ir_validate_function raw eq 0] [
+            sys.free raw
+            = 0
+        ]
+    ]
+    if [g_debug] [
+        sys.free raw
+        raw = ir_storage_serialize 1
+    ]
+    # --check-json discards generated code, so stop after validating the
+    # frontend's IR instead of optimizing and lowering every function.
+    if [g_check_mode] [
+        sys.free raw
+        = 0
+    ]
+    # Optimize once before backend dispatch. Future SCG planning must inspect
+    # this same verified representation before any function is generated.
+    # The other backends, SCG and plain zincc output depend on the optimized
+    # form. A build through clang does not: clang produces the same program.
+    str optimized = ''
+    if [[g_ir_for_clang or g_debug or g_profile] and str.eq g_target_name, 'llvm' and not g_scg_defer and not g_scg_trace_plan] [ optimized = str.concat raw, '' ]
+    else [ optimized = ir_run_optimization_pipeline raw ]
+    sys.free raw
+    if [str.eq optimized, ''] [ = 0 ]
+    # Observability only: this does not change the selected backend. The
+    # classifier currently covers a restricted function-level subset, and
+    # does not yet account for module ownership or mixed linking.
+    if [g_scg_trace_plan] [
+        bool candidate = native_eligible g_ir_function_name, g_ir_function_ret, g_ir_function_params, g_ir_function_param_count, optimized
+        str raw_reason = 'native-compatible integer scalar IR'
+        if [not candidate] [ raw_reason = native_rejection_reason g_ir_function_name, g_ir_function_ret, g_ir_function_params, g_ir_function_param_count, optimized ]
+        str reason = str.slice raw_reason, 0, str.len raw_reason
+        if [not candidate] [ sys.free raw_reason ]
+        if [not scg_plan_append g_scg_trace_plan, g_ir_function_name, g_ir_function_ret, g_ir_function_params, g_ir_function_param_count, optimized, candidate, reason] [
+            sys.free reason
+            sys.free optimized
+            fatal 'SCG preflight could not retain function IR'
+            = 0
+        ]
+        sys.free reason
+    ]
+    if [not g_scg_defer] [ ir_lower_optimized g_ir_function_name, g_ir_function_ret, g_ir_function_params, g_ir_function_param_count, optimized ]
+    sys.free optimized
+    = 0
+]
+
+fn ir_module_finish [int unused] str [
+    if [str.eq g_target_name, 'native' or str.eq g_target_name, 'wasm'] [ = '' ]
+    if [g_emit_c] [ = c_module_finish 0 ]
+    = backend_module_finish 0
+]
+
+fn materialize_array_value [str op, str typ, str addr] str [
+    if [not str.starts typ, 'arr '] [ = op ]
+    if [str.eq addr, ''] [ = op ]
+    = ir_load typ, addr
+]

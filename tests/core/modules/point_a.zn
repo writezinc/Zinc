@@ -1,0 +1,7 @@
+pub struct Point [
+    pub int x
+]
+
+pub fn point_a [] Point [
+    = Point [17]
+]

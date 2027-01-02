@@ -1,0 +1,431 @@
+# Plays the songs of a game file on the chip in fm.zn. They are either MUS, the
+# format Doom came with, or standard MIDI files, which many other games and
+# Freedoom use. step is called once a slice and never waits, so it can run
+# inside an interrupt.
+use './fm.zn' as fm
+
+int TRACKS = 64
+int DRUMS = 9
+struct Track [
+    int place
+    int limit
+    # When its next event is due, in ticks, or less than 0 after its last.
+    int due
+    int kind
+]
+struct Channel [
+    int program
+    int volume
+    int swell
+    int side
+    # From -8192 to 8191, and how many semitones that is.
+    int bent
+    int span
+    int pedal
+    # The setting that data entry changes; only 0, the span of bends, is known.
+    int setting
+    # MUS notes may leave out how hard they are struck.
+    int force
+]
+# Sizes of the areas that setup takes, in ints.
+pub int TRACK_WORDS = 256
+pub int CHANNEL_WORDS = 144
+ptr Track tr = null
+ptr Channel ch = null
+int tracks = 0
+
+ptr int song = null
+int first = 0
+int size = 0
+ptr int bank = null
+int bank_at = 0
+# 0 nothing, 1 MIDI, 2 MUS.
+int form = 0
+bool loops = false
+pub bool over = true
+# Time in ticks of the song, 65536ths of one, and how many of those a slice has.
+pub int time = 0
+int part = 0
+int pace = 0
+int division = 96
+# Notes since the song last began.
+pub int begun = 0
+# How far below full loudness each value from 0 to 127 is, in decibels.
+ptr float softer = null
+
+fn byte_of [ptr int data, int i] int [ = [data[i shr 2] shr [[i band 3] mul 8]] band 255 ]
+# A byte of the song. Past its end there are only zeros.
+fn at [int i] int [
+    if [i lt 0 or i ge size] [ = 0 ]
+    = byte_of song, [first add i]
+]
+fn big [int i, int n] int [
+    # A number of n bytes, highest first.
+    int x = 0
+    int k = 0
+    while [k lt n] [
+        x = [x shl 8] bor at [i add k]
+        k = k add 1
+    ]
+    = x
+]
+
+# numbers must hold 128 floats.
+pub fn setup [ptr int track_area, ptr int channel_area, ptr float numbers] int [
+    softer = numbers
+    tr = track_area as ptr Track
+    ch = channel_area as ptr Channel
+    int i = 0
+    softer[0] = 200.0
+    i = 1
+    while [i lt 128] [
+        # Forty times the decimal logarithm of 127 / i.
+        float x = i div 127.0
+        float n = 0.0
+        while [x lt 0.7] [
+            x = x mul 2.0
+            n = n add 0.6931471805599453
+        ]
+        float z = [x sub 1.0] div [x add 1.0]
+        float q = z mul z
+        n = n sub 2.0 mul z mul [1.0 add q div 3.0 add q mul q div 5.0 add q mul q mul q div 7.0]
+        softer[i] = n mul 17.371779276130074
+        i = i add 1
+    ]
+    = 1
+]
+
+# ---- notes --------------------------------------------------------------
+fn bend_of [int c] float [ = ch[c].bent mul ch[c].span div 8192.0 ]
+fn loss [int c] float [ = softer[ch[c].volume] add softer[ch[c].swell] ]
+fn lean [int n, int c] int [
+    # Pan runs from 0 to 127 with 64 in the middle.
+    int p = ch[c].side sub 64
+    fm.v[n].left = 256 sub p mul 2
+    fm.v[n].right = 256 add p mul 2
+    = 0
+]
+# One of the up to two voices of an instrument.
+fn sound [int c, int key, int force, int from, int which] int [
+    int settings = from add 4 add which mul 16
+    float pitch = key mul 1.0
+    if [c eq DRUMS] [ pitch = 60.0 ]
+    if [[byte_of bank, from] band 1 eq 1] [ pitch = [byte_of bank, [from add 3]] mul 1.0 ]
+    else [
+        int offset = byte_of bank, [settings add 14] bor [byte_of bank, [settings add 15] shl 8]
+        if [offset ge 32768] [ offset = offset sub 65536 ]
+        pitch = pitch add offset
+    ]
+    while [pitch lt 0.0] [ pitch = pitch add 12.0 ]
+    while [pitch gt 95.0] [ pitch = pitch sub 12.0 ]
+    # The second voice is a little out of tune with the first.
+    if [which eq 1] [ pitch = pitch add [[byte_of bank, [from add 2]] sub 128] div 64.0 ]
+    int n = fm.start bank, settings, [pitch add bend_of c], [softer[force] add loss c]
+    fm.v[n].channel = c
+    fm.v[n].key = key
+    fm.v[n].plain = [pitch mul 1024.0] as int
+    = lean n, c
+]
+fn note_off [int c, int key] int [
+    int i = 0
+    while [i lt fm.VOICES] [
+        if [fm.v[i].on eq 1 and fm.v[i].held eq 1 and fm.v[i].channel eq c and fm.v[i].key eq key] [
+            if [ch[c].pedal eq 1] [ fm.v[i].held = 2 ]
+            else [ fm.release i ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+fn note_on [int c, int key, int force] int [
+    note_off c, key
+    if [force eq 0] [ = 0 ]
+    begun = begun add 1
+    int program = ch[c].program
+    if [c eq DRUMS] [
+        if [key lt 35 or key gt 81] [ = 0 ]
+        program = 93 add key
+    ]
+    int from = bank_at add 8 add program mul 36
+    sound c, key, force, from, 0
+    if [[byte_of bank, from] band 4 eq 4] [ sound c, key, force, from, 1 ]
+    = 0
+]
+# Let go of the notes of a channel: 0 those the pedal holds, 1 all of them.
+fn let_go [int c, int all] int [
+    int i = 0
+    while [i lt fm.VOICES] [
+        if [fm.v[i].on eq 1 and fm.v[i].channel eq c] [
+            if [fm.v[i].held eq 2 or [all eq 1 and fm.v[i].held eq 1]] [ fm.release i ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+fn bend [int c, int to] int [
+    ch[c].bent = to
+    int i = 0
+    while [i lt fm.VOICES] [
+        if [fm.v[i].on eq 1 and fm.v[i].channel eq c] [ fm.tune i, [fm.v[i].plain div 1024.0 add bend_of c] ]
+        i = i add 1
+    ]
+    = 0
+]
+# A controller, by its MIDI number.
+fn control [int c, int what, int to] int [
+    float before = loss c
+    if [what eq 7] [ ch[c].volume = to ]
+    if [what eq 11] [ ch[c].swell = to ]
+    if [what eq 10] [ ch[c].side = to ]
+    if [what eq 7 or what eq 11 or what eq 10] [
+        float by = loss c sub before
+        int i = 0
+        while [i lt fm.VOICES] [
+            if [fm.v[i].on eq 1 and fm.v[i].channel eq c] [
+                fm.shift i, by
+                lean i, c
+            ]
+            i = i add 1
+        ]
+    ]
+    if [what eq 64] [
+        ch[c].pedal = to shr 6
+        if [to lt 64] [ let_go c, 0 ]
+    ]
+    if [what eq 100] [ ch[c].setting = [ch[c].setting band 16256] bor to ]
+    if [what eq 101] [ ch[c].setting = [ch[c].setting band 127] bor [to shl 7] ]
+    if [what eq 98 or what eq 99] [ ch[c].setting = 16383 ]
+    if [what eq 6 and ch[c].setting eq 0] [
+        ch[c].span = to
+        bend c, ch[c].bent
+    ]
+    if [what eq 121] [
+        control c, 11, 127
+        control c, 64, 0
+        bend c, 0
+    ]
+    if [what eq 120 or what eq 123] [ let_go c, 1 ]
+    = 0
+]
+
+# ---- reading ------------------------------------------------------------
+fn tempo [int micros] int [
+    # Microseconds a quarter note.
+    if [micros lt 1000] [ micros = 1000 ]
+    pace = [division mul fm.slice_ms mul 65536000.0 div micros] as int
+    = 0
+]
+int moved = 0
+# A number in groups of seven bits. moved is then the place after it.
+fn long_from [int i, int limit] int [
+    int x = 0
+    int n = 0
+    while [n lt 4 and i lt limit] [
+        int b = at i
+        i = i add 1
+        n = n add 1
+        x = [x shl 7] bor [b band 127]
+        if [b lt 128] [ break ]
+    ]
+    moved = i
+    = x
+]
+# Take the next event of MIDI track t.
+fn midi_event [int t] int [
+    int i = tr[t].place
+    int b = at i
+    if [b ge 128] [
+        i = i add 1
+        if [b lt 240] [ tr[t].kind = b ]
+    ]
+    else [ b = tr[t].kind ]
+    if [b ge 240] [
+        int what = 0
+        if [b eq 255] [
+            what = at i
+            i = i add 1
+        ]
+        int n = long_from i, tr[t].limit
+        if [what eq 81 and n eq 3] [ tempo [big moved, 3] ]
+        i = moved add n
+        if [what eq 47 or n lt 0] [ i = tr[t].limit ]
+    ]
+    else [
+        int c = b band 15
+        int p = at i band 127
+        int q = at [i add 1] band 127
+        int kind = b shr 4
+        i = i add 2
+        if [kind eq 12 or kind eq 13] [ i = i sub 1 ]
+        if [kind eq 9] [ note_on c, p, q ]
+        if [kind eq 8] [ note_off c, p ]
+        if [kind eq 11] [ control c, p, q ]
+        if [kind eq 12] [ ch[c].program = p ]
+        if [kind eq 14] [ bend c, [[q shl 7] bor p sub 8192] ]
+        # Data without a kind means a damaged file.
+        if [kind lt 8] [ i = tr[t].limit ]
+    ]
+    = wait t, i
+]
+# Put track t at i, where the time until its next event stands.
+fn wait [int t, int i] int [
+    if [i lt 0 or i ge tr[t].limit] [
+        tr[t].due = 0 sub 1
+        = 0
+    ]
+    int gap = long_from i, tr[t].limit
+    tr[t].place = moved
+    tr[t].due = tr[t].due add gap
+    if [moved ge tr[t].limit] [ tr[t].due = 0 sub 1 ]
+    = 0
+]
+# What the numbers of MUS controllers are in MIDI.
+fn same_control [int n] int [
+    if [n eq 3] [ = 7 ]
+    if [n eq 4] [ = 10 ]
+    if [n eq 5] [ = 11 ]
+    if [n eq 8] [ = 64 ]
+    if [n eq 10] [ = 120 ]
+    if [n eq 11] [ = 123 ]
+    if [n eq 14] [ = 121 ]
+    = 0
+]
+fn mus_event [] int [
+    int i = tr[0].place
+    int b = at i
+    int c = b band 15
+    int p = at [i add 1]
+    int kind = [b shr 4] band 7
+    # MUS keeps its drums on the last channel.
+    if [c eq 15] [ c = DRUMS ]
+    else [ if [c eq DRUMS] [ c = 15 ] ]
+    i = i add 2
+    if [kind eq 0] [ note_off c, [p band 127] ]
+    if [kind eq 1] [
+        if [p ge 128] [
+            ch[c].force = at i band 127
+            i = i add 1
+        ]
+        note_on c, [p band 127], ch[c].force
+    ]
+    if [kind eq 2] [ bend c, [p mul 64 sub 8192] ]
+    if [kind eq 3] [ control c, [same_control p], 0 ]
+    if [kind eq 4] [
+        int to = at i band 127
+        i = i add 1
+        if [p eq 0] [ ch[c].program = to ]
+        else [ control c, [same_control p], to ]
+    ]
+    if [kind eq 5 or kind eq 7] [ i = i sub 1 ]
+    if [kind eq 6] [ i = tr[0].limit ]
+    # Only an event with its top bit set has a time after it.
+    if [b ge 128 or i ge tr[0].limit] [ = wait 0, i ]
+    tr[0].place = i
+    = 0
+]
+
+# ---- songs --------------------------------------------------------------
+fn rewind [] int [
+    time = 0
+    part = 0
+    begun = 0
+    int i = 0
+    while [i lt 16] [
+        let_go i, 1
+        ch[i].program = 0
+        ch[i].volume = 100
+        ch[i].swell = 127
+        ch[i].side = 64
+        ch[i].bent = 0
+        ch[i].span = 2
+        ch[i].pedal = 0
+        ch[i].setting = 16383
+        ch[i].force = 100
+        i = i add 1
+    ]
+    tracks = 0
+    if [form eq 2] [
+        tracks = 1
+        tr[0].place = at 6 bor [at 7 shl 8]
+        tr[0].limit = size
+        tr[0].due = 0
+        pace = [140.0 mul fm.slice_ms mul 65.536] as int
+        = 1
+    ]
+    division = big 12, 2
+    int next = 8 add big 4, 4
+    while [tracks lt TRACKS and next ge 14 and next add 8 lt size] [
+        int length = big [next add 4], 4
+        int from = next add 8
+        if [length lt 0 or length gt size sub from] [ length = size sub from ]
+        if [big next, 4 eq 1297379947] [
+            tr[tracks].kind = 0
+            tr[tracks].due = 0
+            tr[tracks].limit = from add length
+            wait tracks, from
+            tracks = tracks add 1
+        ]
+        next = from add length
+    ]
+    if [division ge 32768] [
+        # Frames a second and ticks a frame. Tempo has no meaning then.
+        int second = [256 sub [division shr 8]] mul [division band 255]
+        division = second
+        tempo 1000000
+    ]
+    else [ tempo 500000 ]
+    = tracks
+]
+# Begin a song of count bytes at a place in data. The instruments are a GENMIDI
+# lump of bank_size bytes. Returns 0 when either of them is of no use.
+pub fn play [ptr int data, int from, int count, ptr int patches, int patches_at, int patches_size, bool again] int [
+    stop []
+    if [patches_size lt 6308 or count lt 16] [ = 0 ]
+    song = data
+    first = from
+    size = count
+    bank = patches
+    bank_at = patches_at
+    loops = again
+    int head = big 0, 4
+    form = 0
+    if [head eq 1297377380 and big 8, 2 le 1] [ form = 1 ]
+    if [head eq 1297437466] [ form = 2 ]
+    if [form eq 0] [ = 0 ]
+    if [rewind [] eq 0] [ = 0 ]
+    over = false
+    = 1
+]
+pub fn stop [] int [
+    over = true
+    = fm.silence []
+]
+# Move on by one slice, before fm.slice builds it.
+pub fn step [] int [
+    if [over] [ = 0 ]
+    part = part add pace
+    time = time add part shr 16
+    part = part band 65535
+    bool more = false
+    # A damaged song must not keep an interrupt busy.
+    int patience = 3000
+    int t = 0
+    while [t lt tracks] [
+        while [tr[t].due ge 0 and tr[t].due le time and patience gt 0] [
+            if [form eq 1] [ midi_event t ]
+            else [ mus_event [] ]
+            patience = patience sub 1
+        ]
+        if [tr[t].due ge 0] [ more = true ]
+        t = t add 1
+    ]
+    if [more] [ = 1 ]
+    if [loops and begun gt 0] [ = rewind [] ]
+    over = true
+    int c = 0
+    while [c lt 16] [
+        let_go c, 1
+        c = c add 1
+    ]
+    = 0
+]

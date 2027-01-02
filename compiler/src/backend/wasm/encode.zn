@@ -1,0 +1,216 @@
+# WebAssembly binary encoding helpers: growable byte buffers addressed by handle,
+# LEB128 integers, names, and reading the prebuilt runtime module.
+
+ptr bytes g_wb_data = null
+ptr int g_wb_len = null
+int g_wb_count = 0
+int g_wb_capacity = 0
+
+fn wb_new [int initial] int [
+    if [g_wb_count ge g_wb_capacity] [
+        int next = g_wb_capacity mul 2
+        if [next lt 16] [ next = 16 ]
+        if [g_wb_data] [
+            g_wb_data = sys.realloc g_wb_data, next
+            g_wb_len = sys.realloc g_wb_len, next
+        ] else [
+            g_wb_data = sys.alloc next
+            g_wb_len = sys.alloc next
+        ]
+        g_wb_capacity = next
+    ]
+    int size = initial
+    if [size lt 16] [ size = 16 ]
+    int h = g_wb_count
+    g_wb_data[h] = bytes.alloc size
+    g_wb_len[h] = 0
+    g_wb_count = h add 1
+    = h
+]
+
+# Release the storage of a buffer that is no longer needed.
+fn wb_free [int h] int [
+    bytes.free g_wb_data[h]
+    g_wb_data[h] = bytes.alloc 1
+    g_wb_len[h] = 0
+    = 0
+]
+
+fn wb_len [int h] int [ = g_wb_len[h] ]
+
+fn wb_reserve [int h, int extra] int [
+    bytes data = g_wb_data[h]
+    int cap = bytes.len data
+    int wanted = g_wb_len[h] add extra
+    if [wanted le cap] [ = 0 ]
+    int grow = cap
+    while [cap add grow lt wanted] [ grow = grow mul 2 ]
+    bytes more = bytes.alloc grow
+    bytes next = bytes.concat data, more
+    bytes.free more
+    bytes.free data
+    g_wb_data[h] = next
+    = 0
+]
+
+fn wb_byte [int h, int value] int [
+    wb_reserve h, 1
+    bytes data = g_wb_data[h]
+    int at = g_wb_len[h]
+    bytes.set data, at, value
+    g_wb_len[h] = at add 1
+    = 0
+]
+
+fn wb_set [int h, int at, int value] int [
+    bytes data = g_wb_data[h]
+    bytes.set data, at, value
+    = 0
+]
+
+fn wb_at [int h, int at] int [
+    bytes data = g_wb_data[h]
+    = bytes.at data, at
+]
+
+# Floor division by 128 that also works for negative values.
+fn wasm_floor128 [int value] int [
+    int q = value div 128
+    if [value lt 0 and q mul 128 ne value] [ q = q sub 1 ]
+    = q
+]
+
+fn wb_u32 [int h, int value] int [
+    int v = value
+    while [1] [
+        int low = v mod 128
+        v = v div 128
+        if [v eq 0] [
+            wb_byte h, low
+            = 0
+        ]
+        wb_byte h, [low add 128]
+    ]
+    = 0
+]
+
+fn wb_s32 [int h, int value] int [
+    int v = value
+    while [1] [
+        int q = wasm_floor128 v
+        int low = v sub q mul 128
+        int done = 0
+        if [q eq 0 and low lt 64] [ done = 1 ]
+        if [q eq [0 sub 1] and low ge 64] [ done = 1 ]
+        if [done] [
+            wb_byte h, low
+            = 0
+        ]
+        wb_byte h, [low add 128]
+        v = q
+    ]
+    = 0
+]
+
+# Five-byte padded LEB128 so the value can be patched later without moving code.
+fn wb_u32_fixed [int h, int value] int [
+    int at = g_wb_len[h]
+    int v = value
+    int i = 0
+    while [i lt 5] [
+        int low = v mod 128
+        v = v div 128
+        if [i lt 4] [ wb_byte h, [low add 128] ] else [ wb_byte h, low ]
+        i = i add 1
+    ]
+    = at
+]
+
+fn wb_patch_u32_fixed [int h, int at, int value] int [
+    int v = value
+    int i = 0
+    while [i lt 5] [
+        int low = v mod 128
+        v = v div 128
+        if [i lt 4] [ wb_set h, [at add i], [low add 128] ] else [ wb_set h, [at add i], low ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn wb_append [int dst, int src] int [
+    int n = g_wb_len[src]
+    wb_reserve dst, n
+    bytes from = g_wb_data[src]
+    bytes to = g_wb_data[dst]
+    int base = g_wb_len[dst]
+    int i = 0
+    while [i lt n] [
+        int value = bytes.at from, i
+        bytes.set to, [base add i], value
+        i = i add 1
+    ]
+    g_wb_len[dst] = base add n
+    = 0
+]
+
+fn wb_append_range [int dst, bytes from, int start, int end] int [
+    int n = end sub start
+    wb_reserve dst, n
+    bytes to = g_wb_data[dst]
+    int base = g_wb_len[dst]
+    int i = 0
+    while [i lt n] [
+        int value = bytes.at from, [start add i]
+        bytes.set to, [base add i], value
+        i = i add 1
+    ]
+    g_wb_len[dst] = base add n
+    = 0
+]
+
+fn wb_name [int h, str text] int [
+    bytes raw = bytes.from_str text
+    int n = bytes.len raw
+    wb_u32 h, n
+    wb_append_range h, raw, 0, n
+    bytes.free raw
+    = 0
+]
+
+# Append a section: id, byte size, then the section body.
+fn wb_section [int out, int id, int body] int [
+    wb_byte out, id
+    wb_u32 out, wb_len body
+    wb_append out, body
+    = 0
+]
+
+fn wb_to_bytes [int h] bytes [
+    = bytes.slice g_wb_data[h], 0, g_wb_len[h]
+]
+
+# ---- Reading LEB128 from the runtime module ------------------------------------------------
+int g_wr_pos = 0
+
+fn wr_u32 [bytes data] int [
+    int result = 0
+    int scale = 1
+    while [1] [
+        int b = bytes.at data, g_wr_pos
+        g_wr_pos = g_wr_pos add 1
+        result = result add [b mod 128] mul scale
+        if [b lt 128] [ = result ]
+        scale = scale mul 128
+    ]
+    = result
+]
+
+fn wr_name [bytes data] str [
+    int n = wr_u32 data
+    bytes raw = bytes.slice data, g_wr_pos, [g_wr_pos add n]
+    g_wr_pos = g_wr_pos add n
+    str text = bytes.to_str raw
+    bytes.free raw
+    = text
+]

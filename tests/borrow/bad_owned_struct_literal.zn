@@ -1,0 +1,16 @@
+# expect: may be a string literal
+struct Pair [
+    # sbc:own
+    str left
+    # sbc:own
+    str right
+    int n
+]
+fn main [] int [
+    ptr Pair p = sys.alloc 1
+    p[0] = Pair ['left', null, 1]
+    sys.free p.left
+    p.left = null
+    sys.free p
+    = 0
+]

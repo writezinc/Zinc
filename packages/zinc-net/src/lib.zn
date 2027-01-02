@@ -1,0 +1,327 @@
+use 'zinc-json' as json
+use './rate_headers.zn' as rates
+pub use './rate_headers.zn' only [seconds_ms]
+
+extern fn zinc_net_clock_ms [] int
+
+pub struct Response [
+    pub bool ok
+    pub int status
+    pub str body
+    pub str error
+    pub int retry_ms
+    pub int reset_ms
+    pub int remaining
+    pub str bucket
+    pub bool global
+]
+
+pub struct Transfer [
+    pub bool ready
+    pub Response response
+]
+
+pub struct Frame [
+    pub bool ok
+    pub str kind
+    pub str data
+    pub int code
+    pub str error
+]
+
+fn field_text [str source, str key] str [
+    json.Text raw = json.member source, key
+    json.Text text = json.text raw.value
+    if [raw.ok] [ sys.free raw.value ]
+    = text.value
+]
+
+fn field_int [str source, str key, int fallback] int [
+    json.Text raw = json.member source, key
+    json.Integer number = json.unsigned_int raw.value
+    if [raw.ok] [ sys.free raw.value ]
+    if [not number.ok] [ = fallback ]
+    = number.value
+]
+
+fn success [str source] bool [
+    json.Text ok = json.member source, 'ok'
+    if [not ok.ok] [ = false ]
+    bool result = str.eq ok.value, 'true'
+    sys.free ok.value
+    = result
+]
+
+fn call_number [str operation, str arg] json.Integer [
+    str raw = net.call operation, arg, '', '', ''
+    if [not success raw] [ = json.Integer [false, 0] ]
+    int number = field_int raw, 'value', [0 sub 1]
+    = json.Integer [number ge 0, number]
+]
+
+pub fn http [str url, str method, str authorization, str body] Response [
+    str raw = net.call 'http', url, method, authorization, body
+    = decode_response raw
+]
+
+fn decode_response [str raw] Response [
+    if [not success raw] [
+        # A transport failure (status zero) always owns its error string.
+        json.Text detail = json.member raw, 'error'
+        json.Text decoded = json.text detail.value
+        if [detail.ok] [ sys.free detail.value ]
+        str error = decoded.value
+        if [str.len error eq 0] [
+            if [decoded.ok] [ sys.free error ]
+            error = str.concat '', 'invalid native HTTP response'
+        ]
+        = Response [false, 0, '', error, 0, 0, 0, '', false]
+    ]
+    int status = field_int raw, 'status', 0
+    str data = field_text raw, 'body'
+    json.Text headers = json.member raw, 'headers'
+    if [headers.ok] [
+        rates.Headers fields = rates.parse headers.value
+        sys.free headers.value
+        if [not fields.ok] [ = Response [false, status, data, 'invalid HTTP rate headers', 0, 0, 0, '', false] ]
+        = Response [true, status, data, '', fields.retry_ms, fields.reset_ms, fields.remaining, fields.bucket, fields.global]
+    ]
+    # Compatibility with the original compiler runtime's numeric envelope.
+    int retry = field_int raw, 'retry_ms', [0 sub 1]
+    int reset = field_int raw, 'reset_ms', [0 sub 1]
+    int remaining = field_int raw, 'remaining', [0 sub 1]
+    str bucket = field_text raw, 'bucket'
+    json.Text global = json.member raw, 'global'
+    bool is_global = str.eq global.value, 'true'
+    = Response [true, status, data, '', retry, reset, remaining, bucket, is_global]
+]
+
+pub fn http_start [str url, str method, str authorization, str body] json.Integer [
+    str raw = net.call 'http_start', url, method, authorization, body
+    if [not success raw] [ = json.Integer [false, 0] ]
+    int handle = field_int raw, 'value', 0
+    = json.Integer [handle gt 0, handle]
+]
+
+pub fn http_poll [int handle] Transfer [
+    str id = int.str handle
+    str raw = net.call 'http_poll', id, '', '', ''
+    sys.free id
+    bool pending = str.eq raw, '{"ok":true,"kind":"pending"}'
+    Response response = Response [false, 0, '', '', 0, 0, 0, '', false]
+    if [not pending] [ response = decode_response raw ]
+    = Transfer [not pending, response]
+]
+
+pub fn http_start_timed [str url, str method, str authorization, str body, int budget_ms] json.Integer [
+    if [budget_ms lt 1 or budget_ms gt 15000] [ = json.Integer [false, 0] ]
+    str budget = int.str budget_ms
+    str operation = str.concat 'http_start_timed:', budget
+    sys.free budget
+    str raw = net.call operation, url, method, authorization, body
+    sys.free operation
+    if [not success raw] [ = json.Integer [false, 0] ]
+    int handle = field_int raw, 'value', 0
+    = json.Integer [handle gt 0, handle]
+]
+
+fn base64_digit [str alphabet, int value] str [ = str.slice alphabet, value, [value add 1] ]
+
+# Encodes bytes in bounded chunks so building a maximum-size upload does not
+# repeatedly copy one ever-growing string. The native transport accepts at
+# most 32 KiB of decoded file data.
+fn base64_bytes [bytes data] str [
+    int length = bytes.len data
+    if [length gt 32768] [ = '' ]
+    str alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    ptr str chunks = sys.alloc 256
+    if [not chunks] [ = '' ]
+    int count = 0
+    int offset = 0
+    while [offset lt length] [
+        str part = ''
+        int stop = offset add 192
+        if [stop gt length] [ stop = length ]
+        while [offset lt stop] [
+            int a = bytes.at data, offset
+            int b = 0
+            int c = 0
+            bool has_b = offset add 1 lt length
+            bool has_c = offset add 2 lt length
+            if [has_b] [ b = bytes.at data, [offset add 1] ]
+            if [has_c] [ c = bytes.at data, [offset add 2] ]
+            int x = a shr 2
+            int y = [[a band 3] shl 4] bor [b shr 4]
+            int z = [[b band 15] shl 2] bor [c shr 6]
+            int w = c band 63
+            part = str.concat part, [base64_digit alphabet, x]
+            part = str.concat part, [base64_digit alphabet, y]
+            if [has_b] [ part = str.concat part, [base64_digit alphabet, z] ]
+            else [ part = str.concat part, '=' ]
+            if [has_c] [ part = str.concat part, [base64_digit alphabet, w] ]
+            else [ part = str.concat part, '=' ]
+            offset = offset add 3
+        ]
+        chunks[count] = part
+        count = count add 1
+    ]
+    if [count eq 0] [ sys.free chunks
+        = ''
+    ]
+    while [count gt 1] [
+        int i = 0
+        int out = 0
+        while [i lt count] [
+            if [i add 1 lt count] [ chunks[out] = str.concat chunks[i], chunks[i add 1] ]
+            else [ chunks[out] = chunks[i] ]
+            out = out add 1
+            i = i add 2
+        ]
+        count = out
+    ]
+    str encoded = chunks[0]
+    sys.free chunks
+    = encoded
+]
+
+fn safe_multipart_name [str name] bool [
+    int n = str.len name
+    if [n eq 0 or n gt 128 or str.at name, 0 eq 46] [ = false ]
+    int i = 0
+    while [i lt n] [
+        int c = str.at name, i
+        bool safe = c ge 48 and c le 57 or c ge 65 and c le 90 or c ge 97 and c le 122 or c eq 46 or c eq 95 or c eq 45
+        if [not safe] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+fn safe_multipart_type [str kind] bool [
+    int n = str.len kind
+    if [n eq 0 or n gt 127] [ = false ]
+    int slash = 0
+    int i = 0
+    while [i lt n] [
+        int c = str.at kind, i
+        if [c eq 47] [ slash = slash add 1 ]
+        else [
+            bool safe = c ge 48 and c le 57 or c ge 65 and c le 90 or c ge 97 and c le 122 or c eq 33 or c eq 35 or c eq 36 or c eq 38 or c eq 94 or c eq 95 or c eq 46 or c eq 43 or c eq 45
+            if [not safe] [ = false ]
+        ]
+        i = i add 1
+    ]
+    = slash eq 1 and str.at kind, 0 ne 47 and str.at kind, [n sub 1] ne 47
+]
+
+# Discord MIME upload over the same bounded, timed worker pool as HTTP. The
+# metadata is a JSON object; files are binary-safe Zinc byte buffers.
+pub fn http_multipart_start_timed [str url, str authorization, str metadata_json, str filename, str content_type, bytes data, int budget_ms] json.Integer [
+    int n = bytes.len data
+    if [budget_ms lt 1 or budget_ms gt 15000 or n lt 1 or n gt 32768] [ = json.Integer [false, 0] ]
+    if [not safe_multipart_name filename or not safe_multipart_type content_type] [ = json.Integer [false, 0] ]
+    if [str.len metadata_json gt 8192 or not json.valid metadata_json] [ = json.Integer [false, 0] ]
+    if [not str.eq [json.kind metadata_json], 'object'] [ = json.Integer [false, 0] ]
+    str encoded = base64_bytes data
+    if [str.len encoded eq 0] [ = json.Integer [false, 0] ]
+    str envelope = str.concat 'zmp1\n', content_type
+    envelope = str.concat envelope, '\n'
+    envelope = str.concat envelope, filename
+    envelope = str.concat envelope, '\n'
+    envelope = str.concat envelope, int.str [str.len metadata_json]
+    envelope = str.concat envelope, '\n'
+    envelope = str.concat envelope, metadata_json
+    envelope = str.concat envelope, '\n'
+    envelope = str.concat envelope, encoded
+    if [str.len envelope gt 65536] [ = json.Integer [false, 0] ]
+    str operation = str.concat 'http_multipart_start_timed:', int.str budget_ms
+    str raw = net.call operation, url, 'POST', authorization, envelope
+    if [not success raw] [ = json.Integer [false, 0] ]
+    int handle = field_int raw, 'value', 0
+    = json.Integer [handle gt 0, handle]
+]
+
+pub fn http_cancel [int handle] bool [
+    json.Integer canceled = call_number 'http_cancel', int.str handle
+    = canceled.ok
+]
+
+pub fn ws_open [str url] json.Integer [ = call_number 'ws_open', url ]
+
+pub fn websocket_supported [] bool [
+    str raw = net.call 'capabilities', '', '', '', ''
+    json.Text wss = json.member raw, 'wss'
+    bool supported = success raw and str.eq wss.value, 'true'
+    if [wss.ok] [ sys.free wss.value ]
+    = supported
+]
+
+pub fn ws_send [int handle, str text] bool [
+    str id = int.str handle
+    str raw = net.call 'ws_send', id, text, '', ''
+    sys.free id
+    = success raw
+]
+
+pub fn ws_receive [int handle, int timeout_ms] Frame [
+    str id = int.str handle
+    str timeout = int.str timeout_ms
+    str raw = net.call 'ws_receive', id, timeout, '', ''
+    sys.free id
+    sys.free timeout
+    # The common idle poll should retain no heap strings.
+    if [str.eq raw, '{"ok":true,"kind":"timeout"}'] [ = Frame [true, 'timeout', '', 0, ''] ]
+    if [not success raw] [
+        json.Text detail = json.member raw, 'error'
+        json.Text decoded = json.text detail.value
+        if [detail.ok] [ sys.free detail.value ]
+        str error = decoded.value
+        if [str.len error eq 0] [
+            if [decoded.ok] [ sys.free error ]
+            error = str.concat '', 'invalid native WebSocket response'
+        ]
+        = Frame [false, 'error', '', 0, error]
+    ]
+    str kind = field_text raw, 'kind'
+    str data = ''
+    if [str.eq kind, 'text'] [
+        json.Text raw_data = json.member raw, 'data'
+        json.Text decoded_data = json.text raw_data.value
+        if [raw_data.ok] [ sys.free raw_data.value ]
+        if [not decoded_data.ok] [
+            sys.free kind
+            str problem = str.concat '', 'invalid WebSocket text'
+            = Frame [false, 'error', '', 0, problem]
+        ]
+        data = decoded_data.value
+    ]
+    int code = field_int raw, 'code', 0
+    = Frame [true, kind, data, code, '']
+]
+
+pub fn ws_close [int handle] bool [
+    str id = int.str handle
+    json.Integer result = call_number 'ws_close', id
+    sys.free id
+    = result.ok
+]
+
+pub fn clock_ms [] int [ = zinc_net_clock_ms [] ]
+pub fn random [int upper_exclusive] json.Integer [
+    str limit = int.str upper_exclusive
+    json.Integer result = call_number 'random', limit
+    sys.free limit
+    = result
+]
+pub fn sleep_ms [int milliseconds] bool [
+    str duration = int.str milliseconds
+    json.Integer result = call_number 'sleep', duration
+    sys.free duration
+    = result.ok
+]
+
+# Native clock wraps every 1,000,000,000 ms. Compare at least once per wrap.
+pub fn elapsed [int start, int end] int [
+    if [end ge start] [ = end sub start ]
+    = 1000000000 sub start add end
+]

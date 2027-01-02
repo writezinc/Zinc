@@ -1,0 +1,6 @@
+use 'math' as math
+
+fn main [] int [
+    math.PrivatePoint point = math.PrivatePoint [1]
+    = point.secret
+]

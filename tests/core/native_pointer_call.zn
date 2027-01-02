@@ -1,0 +1,11 @@
+fn main [] int [
+    ptr int original = null
+    ptr int copied = identity original
+    if [copied] [ = 1 ]
+    if [copied ne null] [ = 2 ]
+    = 42
+]
+
+fn identity [ptr int value] ptr int [
+    = value
+]

@@ -1,0 +1,26 @@
+build/
+/benchmarks/results/
+.zinc/
+__pycache__/
+*.pyc
+*.o
+*.out
+!tests/core/*.out
+.DS_Store
+node_modules/
+.vercel/
+*.vsix
+.env
+.env.*
+!.env.example
+!.env.sample
+/.claude/
+/t
+
+# Local black hole screenshot exports
+/black-hole-*.ppm
+/examples/black-hole/black-hole-*.ppm
+
+# Local black hole screenshot exports
+/black-hole-*.ppm
+/examples/black-hole/black-hole-*.ppm

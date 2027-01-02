@@ -1,0 +1,9 @@
+use './modules/facade_private_shadow.zn' as api only [add as sum, Point as Coord]
+
+fn main [] int [
+    Coord unqualified = Coord [sum [7]]
+    api.Coord qualified = api.Coord [api.sum [7]]
+    if [unqualified.x ne 12] [ = 1 ]
+    if [qualified.x ne 12] [ = 2 ]
+    = 0
+]

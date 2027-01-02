@@ -1,0 +1,58 @@
+# Which song belongs to each part of the game.
+use './wad.zn' as wad
+use './game.zn' as game
+
+# The lump of the song or -1, that of the instruments, and 1 when the song starts
+# over at its end.
+pub int lump = 0
+pub int bank = 0
+pub int loops = 1
+int last = 0
+
+# The song of a level starts afresh with the level.
+pub fn again [] int [
+    last = 0
+    = 0
+]
+fn episodic_level [int e, int m] str [
+    str own = str.concat 'D_', [game.map_name e, m]
+    if [e ne 4 or wad.find own ge 0] [ = own ]
+    # The fourth episode was added later and borrows from the others.
+    arr str 9 borrowed = ['D_E3M4', 'D_E3M2', 'D_E3M3', 'D_E1M5', 'D_E2M7', 'D_E2M4', 'D_E2M6', 'D_E2M5', 'D_E1M9']
+    if [m lt 1 or m gt 9] [ = own ]
+    = borrowed[m sub 1]
+]
+fn numbered_level [int m] str [
+    arr str 32 names = ['D_RUNNIN', 'D_STALKS', 'D_COUNTD', 'D_BETWEE', 'D_DOOM', 'D_THE_DA', 'D_SHAWN', 'D_DDTBLU', 'D_IN_CIT', 'D_DEAD', 'D_STLKS2', 'D_THEDA2', 'D_DOOM2', 'D_DDTBL2', 'D_RUNNI2', 'D_DEAD2', 'D_STLKS3', 'D_ROMERO', 'D_SHAWN2', 'D_MESSAG', 'D_COUNT2', 'D_DDTBL3', 'D_AMPIE', 'D_THEDA3', 'D_ADRIAN', 'D_MESSG2', 'D_ROMER2', 'D_TENSE', 'D_SHAWN3', 'D_OPENIN', 'D_EVIL', 'D_ULTIMA']
+    if [m lt 1 or m gt 32] [ = 'D_RUNNIN' ]
+    = names[m sub 1]
+]
+fn name_of [int screen] str [
+    if [screen eq 1] [
+        if [game.episodic] [ = episodic_level game.episode, game.map ]
+        = numbered_level game.map
+    ]
+    if [game.episodic] [
+        if [screen eq 2] [ = 'D_INTER' ]
+        if [screen eq 3] [ = 'D_VICTOR' ]
+        if [wad.find 'D_INTROA' ge 0] [ = 'D_INTROA' ]
+        = 'D_INTRO'
+    ]
+    if [screen eq 2] [ = 'D_DM2INT' ]
+    if [screen eq 3] [ = 'D_READ_M' ]
+    = 'D_DM2TTL'
+]
+# Look up the song for a screen: 0 title, 1 playing, 2 tally, 3 the end.
+# Returns 1 when it is not the one of the last call.
+pub fn choose [int screen] int [
+    int part = screen add 1
+    if [screen eq 1] [ part = 100 add game.episode mul 100 add game.map ]
+    if [part eq last] [ = 0 ]
+    last = part
+    bank = wad.find 'GENMIDI'
+    lump = 0 sub 1
+    if [bank ge 0] [ lump = wad.find [name_of screen] ]
+    loops = 1
+    if [screen eq 0] [ loops = 0 ]
+    = 1
+]

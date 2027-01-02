@@ -1,0 +1,11 @@
+# expect: 'q' may already have been released
+fn make [] ptr int [
+    ptr int p = sys.alloc 1
+    ptr int q = p
+    sys.free p
+    = q
+]
+fn main [] int [
+    ptr int p = make []
+    = 0
+]

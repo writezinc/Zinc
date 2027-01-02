@@ -1,0 +1,15 @@
+extern fn memcmp [ptr char left, ptr char right, long count] int
+
+fn main [] int [
+    bytes original = bytes.from_str 'zbc'
+    bytes copy = bytes.slice original, 0, 2
+    bytes.free original
+    ptr char view = bytes.ptr copy
+    bytes expected = bytes.from_str 'zb'
+    ptr char expected_view = bytes.ptr expected
+    int compared = memcmp view, expected_view, 2
+    bytes.free expected
+    bytes.free copy
+    if [compared ne 0] [ = 1 ]
+    = 0
+]

@@ -1,0 +1,245 @@
+# LLVM lowering backend for Zinc typed IR.
+#
+# This module is the only compiler module that knows LLVM instruction text,
+# LLVM primitive spellings, target register syntax, and zinc_* runtime symbols.
+
+str g_backend_string_sizes = ''
+int g_backend_temp = 0
+
+fn backend_type [str typ] str [
+    if [str.eq typ, 'int'] [ = 'i32' ]
+    if [str.eq typ, 'char'] [ = 'i32' ]
+    if [str.eq typ, 'bool'] [ = 'i1' ]
+    if [str.eq typ, 'float'] [ = 'double' ]
+    if [str.eq typ, 'long'] [ = 'i64' ]
+    if [str.eq typ, 'f32'] [ = 'float' ]
+    if [str.eq typ, 'str'] [ = 'ptr' ]
+    if [str.eq typ, 'bytes'] [ = 'ptr' ]
+    if [str.starts typ, 'ptr ' or str.starts typ, 'fn('] [ = 'ptr' ]
+    = typ
+]
+
+fn backend_storage_type [str typ] str [
+    if [str.starts typ, 'arr '] [
+        str elem = array_elem_type typ
+        str count = array_count_text typ
+        str out = str.concat '[', count
+        out = str.concat out, ' x '
+        out = str.concat out, backend_storage_type elem
+        = str.concat out, ']'
+    ]
+    if [is_struct_type typ] [ = str.concat '%struct.', typ ]
+    = backend_type typ
+]
+
+fn backend_abi_type [str typ] str [
+    if [is_aggregate_type typ] [ = backend_storage_type typ ]
+    = backend_type typ
+]
+
+# Booleans that cross into native code occupy a full zero-extended register.
+fn backend_zero_extend [str typ] str [
+    if [g_scg_mixed and str.eq typ, 'bool'] [ = 'zeroext ' ]
+    = ''
+]
+
+fn backend_append_buffer [str buffer, str text] str [
+    str next = str.concat buffer, text
+    sys.free buffer
+    = next
+]
+
+fn backend_emit_line [str text] int [
+    backend_append_chunk text
+    # Inside a function, each instruction says which line it came from.
+    if [g_llvm_dbg_line gt 0 and str.starts text, '  '] [ backend_append_chunk llvm_debug_location g_llvm_dbg_line ]
+    backend_append_chunk g_newline
+    = 0
+]
+
+fn backend_emit_string_line [str text] int [
+    backend_swap_chunks []
+    backend_append_chunk text
+    backend_append_chunk g_newline
+    backend_swap_chunks []
+    = 0
+]
+
+fn backend_new_temp [int unused] str [
+    g_backend_temp = g_backend_temp add 1
+    = str.concat '%b', int.str g_backend_temp
+]
+
+# The character code of one hexadecimal digit.
+fn backend_hex_digit [int n] int [
+    if [n lt 10] [ = n add 48 ]
+    = n sub 10 add 65
+]
+
+fn backend_register_string [int id, str text] int [
+    str id_text = int.str id
+    int n = str.len text
+    int size = n add 1
+    g_backend_string_sizes = map_put g_backend_string_sizes, id_text, int.str size
+
+    bytes escaped = bytes.alloc [n mul 3]
+    int i = 0
+    while [i lt n] [
+        int ch = str.at text, i
+        int at = i mul 3
+        bytes.set escaped, at, 92
+        bytes.set escaped, [at add 1], backend_hex_digit [ch div 16]
+        bytes.set escaped, [at add 2], backend_hex_digit [ch mod 16]
+        i = i add 1
+    ]
+    str data = bytes.to_str escaped
+    bytes.free escaped
+    str slash = str.chr 92
+    data = str.concat data, slash
+    data = str.concat data, '00'
+    str q = str.chr 34
+    str name = str.concat '@.str.', id_text
+    str decl = str.concat name, ' = private unnamed_addr constant ['
+    decl = str.concat decl, int.str size
+    decl = str.concat decl, ' x i8] c'
+    decl = str.concat decl, q
+    decl = str.concat decl, data
+    decl = str.concat decl, q
+    decl = str.concat decl, ', align 1'
+    backend_emit_string_line decl
+    = 0
+]
+
+fn backend_operand [str value] str [
+    if [str.starts value, '$v'] [
+        int n = str.len value
+        str id = str.slice value, 2, n
+        = str.concat '%r', id
+    ]
+    if [str.starts value, '$p:'] [
+        int n2 = str.len value
+        str name = str.slice value, 3, n2
+        = str.concat '%arg.', name
+    ]
+    if [str.starts value, '$f:'] [
+        = str.concat '@', backend_symbol_name [str.slice value, 3, [str.len value]]
+    ]
+    if [str.starts value, '$g:'] [
+        int n3 = str.len value
+        str name2 = str.slice value, 3, n3
+        = str.concat '@', name2
+    ]
+    if [str.starts value, '$s:'] [
+        int n4 = str.len value
+        str id2 = str.slice value, 3, n4
+        str size = map_get g_backend_string_sizes, id2
+        str out = str.concat 'getelementptr inbounds ([', size
+        out = str.concat out, ' x i8], ptr @.str.'
+        out = str.concat out, id2
+        out = str.concat out, ', i64 0, i64 0)'
+        = out
+    ]
+    if [str.eq value, '$zero'] [ = 'zeroinitializer' ]
+    = value
+]
+
+fn backend_symbol_name [str name] str [
+    str private = scg_symbol name
+    if [not str.eq private, name] [ = private ]
+    if [str.eq name, 'net.call'] [ = 'zinc_net_call' ]
+    if [str.eq name, 'io.read_line'] [ = 'zinc_read_line' ]
+    if [str.eq name, 'io.read_text'] [ = 'zinc_read_text' ]
+    if [str.eq name, 'io.write_text'] [ = 'zinc_write_text' ]
+    if [str.eq name, 'fs.read_text'] [ = 'zinc_read_text' ]
+    if [str.eq name, 'fs.write_text'] [ = 'zinc_write_text' ]
+    if [str.eq name, 'str.len'] [ = 'zinc_str_len' ]
+    if [str.eq name, 'str.at'] [ = 'zinc_str_at' ]
+    if [str.eq name, 'str.slice'] [ = 'zinc_str_slice' ]
+    if [str.eq name, 'str.concat'] [ = 'zinc_str_concat' ]
+    if [str.eq name, 'str.eq'] [ = 'zinc_str_eq' ]
+    if [str.eq name, 'str.starts'] [ = 'zinc_str_starts' ]
+    if [str.eq name, 'str.trim'] [ = 'zinc_str_trim' ]
+    if [str.eq name, 'str.chr'] [ = 'zinc_str_chr' ]
+    if [str.eq name, 'bytes.from_str'] [ = 'zinc_bytes_from_str' ]
+    if [str.eq name, 'bytes.to_str'] [ = 'zinc_bytes_to_str' ]
+    if [str.eq name, 'bytes.alloc'] [ = 'zinc_bytes_alloc' ]
+    if [str.eq name, 'bytes.len'] [ = 'zinc_bytes_len' ]
+    if [str.eq name, 'bytes.at'] [ = 'zinc_bytes_at' ]
+    if [str.eq name, 'bytes.set'] [ = 'zinc_bytes_set' ]
+    if [str.eq name, 'bytes.slice'] [ = 'zinc_bytes_slice' ]
+    if [str.eq name, 'bytes.concat'] [ = 'zinc_bytes_concat' ]
+    if [str.eq name, 'bytes.eq'] [ = 'zinc_bytes_eq' ]
+    if [str.eq name, 'bytes.ptr'] [ = 'zinc_bytes_ptr' ]
+    if [str.eq name, 'bytes.free'] [ = 'zinc_bytes_free' ]
+    if [str.eq name, 'int.str'] [ = 'zinc_int_str' ]
+    if [str.eq name, 'long.str'] [ = 'zinc_long_str' ]
+    if [str.eq name, 'float.str'] [ = 'zinc_float_str' ]
+    if [str.eq name, 'sys.panic'] [ = 'zinc_panic' ]
+    = name
+]
+
+fn backend_emit_assign1 [str out, str inst, str typ, str value] int [
+    str text = backend_operand out
+    text = str.concat text, ' = '
+    text = str.concat text, inst
+    text = str.concat text, ' '
+    text = str.concat text, typ
+    text = str.concat text, ' '
+    text = str.concat text, backend_operand value
+    backend_emit_line str.concat '  ', text
+    = 0
+]
+
+fn backend_emit_binary [str out, str inst, str typ, str left, str right] int [
+    str text = backend_operand out
+    text = str.concat text, ' = '
+    text = str.concat text, inst
+    text = str.concat text, ' '
+    text = str.concat text, typ
+    text = str.concat text, ' '
+    text = str.concat text, backend_operand left
+    text = str.concat text, ', '
+    text = str.concat text, backend_operand right
+    backend_emit_line str.concat '  ', text
+    = 0
+]
+
+fn backend_lower_alloca [str out, str typ] int [
+    str text = backend_operand out
+    text = str.concat text, ' = alloca '
+    text = str.concat text, backend_storage_type typ
+    backend_emit_line str.concat '  ', text
+    = 0
+]
+
+fn backend_lower_load [str out, str typ, str addr] int [
+    str text = backend_operand out
+    text = str.concat text, ' = load '
+    text = str.concat text, backend_storage_type typ
+    text = str.concat text, ', ptr '
+    text = str.concat text, backend_operand addr
+    backend_emit_line str.concat '  ', text
+    = 0
+]
+
+fn backend_lower_store [str typ, str value, str addr] int [
+    str text = str.concat '  store ', backend_storage_type typ
+    text = str.concat text, ' '
+    text = str.concat text, backend_operand value
+    text = str.concat text, ', ptr '
+    text = str.concat text, backend_operand addr
+    backend_emit_line text
+    = 0
+]
+
+fn backend_lower_array_addr [str out, str array_type, str addr, str index] int [
+    str text = backend_operand out
+    text = str.concat text, ' = getelementptr inbounds '
+    text = str.concat text, backend_storage_type array_type
+    text = str.concat text, ', ptr '
+    text = str.concat text, backend_operand addr
+    text = str.concat text, ', i32 0, i32 '
+    text = str.concat text, backend_operand index
+    backend_emit_line str.concat '  ', text
+    = 0
+]

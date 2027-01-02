@@ -1,0 +1,11 @@
+fn main [int argc, ptr str argv] int [
+    bytes data = bytes.alloc 1
+    bytes alias = data
+    if [argc gt 1] [
+        bytes.free data
+    ] else [
+        bytes.free alias
+    ]
+    int index = argc sub argc
+    = bytes.at alias, index
+]

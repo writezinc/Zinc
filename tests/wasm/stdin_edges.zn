@@ -1,0 +1,14 @@
+fn main [] int [
+    str blank = io.read_line []
+    if [not str.eq blank, ''] [ = 1 ]
+
+    str long = io.read_line []
+    if [str.len long ne 5000] [ = 2 ]
+    if [not str.starts long, 'xxxxx'] [ = 3 ]
+
+    str eof = io.read_line []
+    if [str.eq eof, ''] [ = 4 ]
+    if [eof] [ = 5 ]
+    io.print 'WASI stdin edge cases: passed'
+    = 0
+]

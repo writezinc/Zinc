@@ -1,0 +1,42 @@
+# zinc-time: a monotonic millisecond clock and sleeping, from the C library.
+# sbc:borrow
+extern fn clock_gettime [int clock, ptr int timespec] int
+extern fn usleep [int micros] int
+
+ptr int g_timespec = null
+int g_base_seconds = 0
+int g_base_nanoseconds = 0
+int g_started = 0
+int g_last_ms = 0
+
+# Milliseconds since the first call. Monotonic: never jumps when the wall clock changes.
+pub fn now_ms [] int [
+    if [not g_timespec] [ g_timespec = sys.alloc 4 ]
+    if [not g_timespec] [ = g_last_ms ]
+    if [clock_gettime 1, g_timespec ne 0] [ = g_last_ms ]
+    if [g_started eq 0] [
+        g_base_seconds = g_timespec[0]
+        g_base_nanoseconds = g_timespec[2]
+        g_started = 1
+        = 0
+    ]
+    int seconds = g_timespec[0] sub g_base_seconds
+    int nanos = g_timespec[2] sub g_base_nanoseconds
+    if [nanos lt 0] [
+        seconds = seconds sub 1
+        nanos = nanos add 1000000000
+    ]
+    if [seconds ge 2147483] [
+        if [seconds gt 2147483 or nanos ge 647000000] [
+            g_last_ms = 2147483647
+            = g_last_ms
+        ]
+    ]
+    g_last_ms = seconds mul 1000 add nanos div 1000000
+    = g_last_ms
+]
+
+pub fn sleep_ms [int ms] int [
+    if [ms gt 0] [ usleep [ms mul 1000] ]
+    = 0
+]

@@ -1,0 +1,8 @@
+enum Item [ Missing, Found [int] ]
+fn main [] int [
+    Item item = Item.Found [1]
+    = match item [
+        is Item.Found as n [ n ]
+        else [ n ]
+    ]
+]

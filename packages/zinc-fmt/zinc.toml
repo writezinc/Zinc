@@ -1,0 +1,7 @@
+[package]
+name = "zinc-fmt"
+version = "0.1.0"
+entry = "src/main.zn"
+
+[dependencies]
+zinc-cli = { path = "../zinc-cli", version = "^0.1.0" }

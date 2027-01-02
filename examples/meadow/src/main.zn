@@ -1,0 +1,153 @@
+use './vec.zn' as v
+use './noise.zn' as n
+use './team.zn' as team
+use './gl.zn' as gl
+use './gl.zn'
+use './shots.zn' as look
+use './terrain.zn' as land
+use './grass.zn' as grass
+use './ground.zn' as ground
+use './sky.zn' as sky
+use './view.zn' as view
+use './film.zn' as film
+use 'zinc-math' as m
+use 'zinc-time' as clock
+
+
+int shot = 1
+int samples = 16
+int width = 1280
+int height = 720
+str out_path = 'meadow.ppm'
+float start_time = 3.0
+int frames = 1
+int first = 0
+float rate = 24.0
+ptr int light = null
+
+fn number [str text] float [
+    float value = 0.0
+    float scale = 0.0
+    int i = 0
+    while [i lt str.len text] [
+        int c = str.at text, i
+        if [c eq 46] [ scale = 1.0 ]
+        if [c ge 48 and c le 57] [
+            value = value mul 10.0 add [[c sub 48] as float]
+            scale = scale mul 10.0
+        ]
+        i = i add 1
+    ]
+    if [scale gt 0.0] [ value = value div scale ]
+    if [str.starts text, '-'] [ value = 0.0 sub value ]
+    = value
+]
+
+# Expose one frame at time t and develop it into a file.
+fn picture [float t, int frame, str path] int [
+    sky.advance [t sub start_time], [frames gt 1]
+    grass.gather view.ex, view.ey, view.ez, [view.frustum 1.05], [0 sub 1]
+    view.shade_x = view.ex
+    view.shade_z = view.ez sub look.focus mul 0.5
+    view.wide_x = view.ex
+    view.wide_z = view.ez sub look.focus
+    view.begin_sum []
+    int i = 0
+    while [i lt samples] [
+        # The same offsets in every frame, or the picture would tremble.
+        int seed = 5
+        float jx = [n.chance i, 1, seed] sub 0.5
+        float jy = [n.chance i, 2, seed] sub 0.5
+        float a = 6.2831853 mul n.chance i, 3, seed
+        float r = look.aperture mul m.sqrt [n.chance i, 4, seed]
+        v.V sun = v.unit v.plus look.sun[0], v.of [0.012 mul [n.chance i, 7, seed] sub 0.006], 0.0, [0.012 mul [n.chance i, 8, seed] sub 0.006]
+        view.expose [t add look.shutter mul n.chance i, 6, seed], jx, jy, [r mul m.cos a], [r mul m.sin a], sun, [i mod 4 eq 0]
+        view.add_sum [1.0 div [samples as float]]
+        i = i add 1
+    ]
+    view.read_sum light
+    gl.check 'picture'
+    = film.develop light, width, height, frame, path
+]
+
+fn numbered [int i] str [
+    str digits = int.str i
+    while [str.len digits lt 4] [ digits = str.concat '0', digits ]
+    str name = str.concat out_path, digits
+    = str.concat name, '.ppm'
+]
+
+fn shoot [] int [
+    int t0 = clock.now_ms []
+    look.select shot
+    view.from_shot []
+    view.build_sky []
+    ground.build view.ex, view.ez
+    light = sys.alloc [width mul height mul 4]
+    if [frames le 1] [
+        int ok = picture start_time, 0, out_path
+        int t1 = clock.now_ms [] sub t0
+        io.print 'finished in [t1] ms'
+        = ok
+    ]
+    int i = first
+    while [i lt frames] [
+        # A slow push towards the subject over the whole take.
+        float f = [i as float] div [[frames sub 1] as float]
+        view.push [look.travel mul f mul f mul [3.0 sub 2.0 mul f]]
+        picture [start_time add [i as float] div rate], i, [numbered i]
+        int t1 = clock.now_ms [] sub t0
+        io.print 'frame [i] after [t1] ms'
+        i = i add 1
+    ]
+    = 1
+]
+
+fn main [int argc, ptr str argv] int [
+    int i = 1
+    while [i lt argc] [
+        str a = argv[i]
+        if [str.eq a, '--shot'] [
+            i = i add 1
+            shot = [number argv[i]] as int
+        ]
+        if [str.eq a, '--samples'] [
+            i = i add 1
+            samples = [number argv[i]] as int
+        ]
+        if [str.eq a, '--size'] [
+            width = [number argv[i add 1]] as int
+            height = [number argv[i add 2]] as int
+            i = i add 2
+        ]
+        if [str.eq a, '--out'] [
+            i = i add 1
+            out_path = argv[i]
+        ]
+        if [str.eq a, '--frames'] [
+            i = i add 1
+            frames = [number argv[i]] as int
+        ]
+        if [str.eq a, '--from'] [
+            i = i add 1
+            first = [number argv[i]] as int
+        ]
+        if [str.eq a, '--quality'] [
+            i = i add 1
+            grass.quality = number argv[i]
+        ]
+        i = i add 1
+    ]
+    if [not team.init 0] [ = 1 ]
+    if [not grass.init []] [ = 1 ]
+    if [not gl.offscreen []] [ = 1 ]
+    str device = gl.renderer []
+    io.print '[device]'
+    grass.upload_indices []
+    ground.init []
+    view.init width, height, 4
+    int ok = shoot []
+    gl.finish []
+    if [not ok] [ = 1 ]
+    = 0
+]

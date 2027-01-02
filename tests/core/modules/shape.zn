@@ -1,0 +1,6 @@
+pub struct Point [
+    pub int x
+    pub int y
+]
+
+pub Point origin = Point [13, 29]

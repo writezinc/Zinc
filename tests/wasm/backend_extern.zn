@@ -1,0 +1,49 @@
+# C library calls through extern fn. Runs in tests/wasm_backend.sh, natively and as Wasm.
+link 'm'
+extern fn sqrt [float x] float
+extern fn pow [float x, float y] float
+extern fn exp [float x] float
+extern fn exp2 [float x] float
+extern fn log [float x] float
+extern fn log2 [float x] float
+extern fn sinh [float x] float
+extern fn hypot [float x, float y] float
+extern fn cos [float x] float
+extern fn atan2 [float y, float x] float
+extern fn labs [long x] long
+extern fn memcpy [ptr int to, ptr int from, long size] ptr int
+extern fn strlen [str text] long
+extern fn puts [str text] int
+extern fn free [ptr int memory]
+
+# A Zinc function may share its name with one of the C library.
+fn sin [int x] int [ = x mul 100 ]
+
+fn main [] int [
+    float a = sqrt 2.0
+    float b = pow 1.7, 9.3
+    float c = exp 3.3
+    float d = exp2 7.7
+    float e = log 12345.678
+    float f = log2 999.0
+    float g = sinh 2.5
+    float h = hypot 3.0, 4.5
+    float i = cos 100000.0
+    float j = atan2 1.0, -2.0
+    io.print '[a] [b] [c] [d] [e] [f] [g] [h] [i] [j]'
+    int distance = labs -5
+    ptr int from = sys.alloc 4
+    ptr int to = sys.alloc 4
+    from[3] = 77
+    memcpy to, from, 16
+    int copied = to[3]
+    int length = strlen 'hello'
+    puts 'written by puts'
+    int own = sin 3
+    free from
+    free to
+    io.print '[distance] [copied] [length] [own]'
+    int low = -2147483647 sub 1
+    io.print '[low]'
+    = 0
+]

@@ -1,0 +1,176 @@
+use fs
+use bytes
+use io
+use process
+
+fn same_file [str left_path, str right_path] int [
+    bytes left = fs.read_bytes left_path
+    if [not left] [ = 0 ]
+    bytes right = fs.read_bytes right_path
+    if [not right] [
+        bytes.free left
+        = 0
+    ]
+    int same = bytes.eq left, right
+    bytes.free left
+    bytes.free right
+    = same
+]
+
+fn publication_exists [str file] int [
+    str args = str.concat '-e\n', file
+    if [process.exec 'test', args eq 0] [ = 1 ]
+    args = str.concat '-L\n', file
+    = process.exec 'test', args eq 0
+]
+
+fn publication_available [str file] int [
+    str backup = str.concat file, '.previous'
+    if [publication_exists backup] [
+        io.print 'seed export refused: publication backup already exists: [backup]'
+        io.print 'inspect and recover the interrupted export before retrying'
+        = 0
+    ]
+    if [publication_exists file] [
+        str args = str.concat '-f\n', file
+        if [process.exec 'test', args ne 0] [
+            io.print 'seed export refused: publication target is not a regular file: [file]'
+            = 0
+        ]
+    ]
+    = 1
+]
+
+fn backup_publication [str file] int [
+    if [not publication_exists file] [ = 1 ]
+    str backup = str.concat file, '.previous'
+    = fs.rename file, backup
+]
+
+fn restore_publication [str file, int published] int [
+    str backup = str.concat file, '.previous'
+    if [publication_exists backup] [
+        if [fs.rename backup, file] [ = 1 ]
+        io.print 'seed export recovery failed: previous file remains at [backup]'
+        = 0
+    ]
+    if [published] [
+        if [not fs.remove file] [
+            io.print 'seed export recovery failed: cannot remove [file]'
+            = 0
+        ]
+    ]
+    = 1
+]
+
+fn fail_publication [str step, int status, int seed, int manifest] int [
+    int recovered = restore_publication 'bootstrap/seed/manifest.txt', manifest
+    if [not restore_publication 'bootstrap/seed/zinc-linux-x86_64', seed] [ recovered = 0 ]
+    if [recovered] [ io.print 'previous seed and manifest restored' ]
+    io.print 'seed export failed: [step]'
+    = status
+]
+
+fn discard_publication_backup [str file] int [
+    str backup = str.concat file, '.previous'
+    if [publication_exists backup] [
+        if [not fs.remove backup] [
+            io.print 'seed export succeeded; remove leftover backup after inspection: [backup]'
+        ]
+    ]
+    = 0
+]
+
+fn publish_seed [] int [
+    if [not publication_available 'bootstrap/seed/zinc-linux-x86_64'] [ = 20 ]
+    if [not publication_available 'bootstrap/seed/manifest.txt'] [ = 20 ]
+    if [not backup_publication 'bootstrap/seed/zinc-linux-x86_64'] [
+        io.print 'seed export failed: cannot back up seed'
+        = 21
+    ]
+    if [not backup_publication 'bootstrap/seed/manifest.txt'] [
+        = fail_publication 'cannot back up manifest', 21, 0, 0
+    ]
+    if [not fs.rename 'bootstrap/seed/zinc-linux-x86_64.next', 'bootstrap/seed/zinc-linux-x86_64'] [
+        = fail_publication 'cannot publish bootstrap seed', 18, 0, 0
+    ]
+    if [not fs.rename 'bootstrap/seed/manifest.txt.next', 'bootstrap/seed/manifest.txt'] [
+        = fail_publication 'cannot publish seed manifest', 19, 1, 0
+    ]
+    discard_publication_backup 'bootstrap/seed/zinc-linux-x86_64'
+    discard_publication_backup 'bootstrap/seed/manifest.txt'
+    = 0
+]
+
+fn export_seed [] int [
+    str verification = fs.read_text 'build/.selfhost-verified'
+    if [not str.eq verification, 'linked-stages-v1\n'] [
+        io.print 'seed export refused: a successful linked-stage rebuild is required'
+        = 15
+    ]
+    if [same_file 'build/zincc-stage2.ll', 'build/zincc-stage3.ll' eq 0] [
+        io.print 'seed export refused: stage2 != stage3'
+        = 10
+    ]
+    if [same_file 'build/zincc-stage3.ll', 'build/zincc-stage4.ll' eq 0] [
+        io.print 'seed export refused: stage3 != stage4'
+        = 11
+    ]
+
+    if [not same_file 'build/zincc', 'build/zincc.verified'] [
+        io.print 'seed export refused: compiler differs from the verified binary'
+        = 16
+    ]
+
+    bytes compiler = fs.read_bytes 'build/zincc'
+    if [not compiler] [
+        io.print 'seed export refused: build/zincc is missing'
+        = 12
+    ]
+
+    fs.mkdir 'bootstrap'
+    fs.mkdir 'bootstrap/seed'
+    int written = fs.write_bytes 'bootstrap/seed/zinc-linux-x86_64.next', compiler
+    bytes.free compiler
+    if [not written] [
+        io.print 'seed export failed: cannot write bootstrap seed'
+        = 13
+    ]
+
+    str manifest = 'Zinc trusted seed\nplatform=linux-x86_64\nverification=linked stage2==stage3==stage4 byte-for-byte\nsource=build/zincc\n'
+    str commit = process.env 'GITHUB_SHA'
+    if [commit] [
+        manifest = str.concat manifest, 'source_commit='
+        manifest = str.concat manifest, commit
+        manifest = str.concat manifest, str.chr 10
+    ]
+    if [fs.write_text 'bootstrap/seed/manifest.txt.next', manifest eq 0] [
+        io.print 'seed export failed: cannot write manifest'
+        = 14
+    ]
+    if [process.exec 'chmod', '+x\nbootstrap/seed/zinc-linux-x86_64.next' ne 0] [
+        io.print 'seed export failed: cannot make bootstrap seed executable'
+        = 17
+    ]
+    int publication = publish_seed []
+    if [publication ne 0] [ = publication ]
+
+    io.print 'Zinc trusted seed exported: bootstrap/seed/zinc-linux-x86_64'
+    = 0
+]
+
+fn main [int argc, ptr str argv] int [
+    fs.mkdir 'build'
+    if [not fs.mkdir 'build/.bootstrap-lock'] [
+        io.print 'seed export refused: cannot acquire checkout lock: build/.bootstrap-lock'
+        io.print 'another build or seed export may be running, or an interrupted operation left the lock'
+        io.print 'verify no operation is active and inspect publication backups before removing the lock directory'
+        = 22
+    ]
+    int status = export_seed []
+    if [not fs.remove 'build/.bootstrap-lock'] [
+        io.print 'seed export failed: cannot release checkout lock: build/.bootstrap-lock'
+        if [status eq 0] [ = 23 ]
+    ]
+    = status
+]

@@ -1,0 +1,583 @@
+# Linux x86-64 native runtime. zn_ functions are exported from the object.
+# A str in the raw memory helpers is an address, never a length guarantee.
+# The compiler lowers these three byte operations only in native-runtime.
+extern fn rt_load8 [str base, int index] int
+extern fn rt_store8 [str base, int index, int value] int
+extern fn rt_offset [str base, int index] str
+
+# Compiler intrinsics for bounded memory operations and NUL-terminated length.
+extern fn strlen [str text] long
+extern fn rt_copy [str dest, str source, int count] int
+extern fn rt_equal [str left, str right, int count] int
+extern fn calloc [long count, long size] str
+extern fn reallocarray [str old, long count, long size] str
+
+fn zn_alloc [int count, int width, str old] str [
+    if [count le 0 or width le 0] [ = null ]
+    if [old] [ = reallocarray old, count, width ]
+    = calloc count, width
+]
+
+fn clamp [int n, int low, int high] int [
+    if [n lt low] [ = low ]
+    if [n gt high] [ = high ]
+    = n
+]
+
+fn zn_str_len [str s] int [
+    if [not s] [ = 0 ]
+    = strlen s
+]
+
+fn zn_str_eq [str a, str b] int [
+    if [not a] [ = not b ]
+    if [not b] [ = 0 ]
+    int n = zn_str_len a
+    if [n ne zn_str_len b] [ = 0 ]
+    = rt_equal a, b, n
+]
+
+fn zn_str_starts [str s, str prefix] int [
+    if [not s or not prefix] [ = 0 ]
+    int n = zn_str_len prefix
+    if [n gt zn_str_len s] [ = 0 ]
+    = rt_equal s, prefix, n
+]
+
+fn zn_str_at [str s, int index] int [
+    if [index lt 0 or index ge zn_str_len s] [ = 0 ]
+    = rt_load8 s, index
+]
+
+fn zn_str_chr [int value] str [
+    str out = calloc 2, 1
+    if [out] [ rt_store8 out, 0, value ]
+    = out
+]
+
+fn copy_string [str s, int n] str [
+    if [n lt 0 or n eq 2147483647] [ = null ]
+    str out = calloc [n add 1], 1
+    if [out and n] [ rt_copy out, s, n ]
+    = out
+]
+
+fn zn_str_slice [str s, int start, int end] str [
+    int n = zn_str_len s
+    int lo = clamp start, 0, n
+    int hi = clamp end, lo, n
+    if [lo eq hi] [ = calloc 1, 1 ]
+    = copy_string [rt_offset s, lo], [hi sub lo]
+]
+
+fn zn_str_concat [str a, str b] str [
+    int n = zn_str_len a
+    int m = zn_str_len b
+    if [n lt 0 or m lt 0 or m ge [2147483647 sub n]] [ = null ]
+    str out = calloc [n add m add 1], 1
+    if [not out] [ = null ]
+    if [n] [ rt_copy out, a, n ]
+    if [m] [ rt_copy [rt_offset out, n], b, m ]
+    = out
+]
+
+fn whitespace [int c] int [
+    = c eq 32 or c eq 9 or c eq 10 or c eq 13
+]
+
+fn zn_str_trim [str s] str [
+    int lo = 0
+    int hi = zn_str_len s
+    while [lo lt hi] [
+        if [not whitespace rt_load8 s, lo] [ break ]
+        lo = lo add 1
+    ]
+    while [lo lt hi] [
+        if [not whitespace rt_load8 s, [hi sub 1]] [ break ]
+        hi = hi sub 1
+    ]
+    = zn_str_slice s, lo, hi
+]
+
+# Work in the negative range so the magnitude of INT_MIN never overflows.
+fn zn_int_str [int value] str [
+    str out = calloc 12, 1
+    if [not out] [ = null ]
+    int x = value
+    if [x gt 0] [ x = 0 sub x ]
+    int i = 0
+    while [true] [
+        rt_store8 out, i, [48 sub [x mod 10]]
+        i = i add 1
+        x = x div 10
+        if [not x] [ break ]
+    ]
+    if [value lt 0] [ rt_store8 out, i, 45
+        i = i add 1 ]
+    int j = 0
+    i = i sub 1
+    while [j lt i] [
+        int first = rt_load8 out, j
+        rt_store8 out, j, [rt_load8 out, i]
+        rt_store8 out, i, first
+        i = i sub 1
+        j = j add 1
+    ]
+    = out
+]
+
+# Byte buffers keep the existing eight-byte little-endian length header.
+# The payload may contain arbitrary bytes, including embedded zeroes.
+fn zn_bytes_alloc [int count] str [
+    int n = count
+    if [n lt 0] [ n = 0 ]
+    # Request eight-byte units to avoid overflowing a signed byte count.
+    int units = [n div 8] add 1
+    if [n mod 8] [ units = units add 1 ]
+    str buffer = calloc units, 8
+    if [buffer] [
+        ptr int header = buffer as ptr int
+        header[0] = n
+    ]
+    = buffer
+]
+
+fn zn_bytes_len [str buffer] int [
+    if [not buffer] [ = 0 ]
+    ptr int header = buffer as ptr int
+    = header[0]
+]
+
+fn zn_bytes_free [str buffer] int [
+    if [not buffer] [ = 0 ]
+    sys.free buffer
+    = 1
+]
+
+fn zn_bytes_ptr [str buffer] str [
+    if [not buffer] [ = null ]
+    = rt_offset buffer, 8
+]
+
+fn zn_bytes_at [str buffer, int index] int [
+    if [index lt 0 or index ge zn_bytes_len buffer] [ = 0 ]
+    = rt_load8 [zn_bytes_ptr buffer], index
+]
+
+fn zn_bytes_set [str buffer, int index, int value] int [
+    if [index lt 0 or index ge zn_bytes_len buffer] [ = 0 ]
+    rt_store8 [zn_bytes_ptr buffer], index, value
+    = 1
+]
+
+fn zn_bytes_eq [str a, str b] int [
+    if [not a] [ = not b ]
+    if [not b] [ = 0 ]
+    int n = zn_bytes_len a
+    if [n ne zn_bytes_len b] [ = 0 ]
+    = rt_equal [zn_bytes_ptr a], [zn_bytes_ptr b], n
+]
+
+fn zn_bytes_slice [str buffer, int start, int end] str [
+    int n = zn_bytes_len buffer
+    int lo = clamp start, 0, n
+    int hi = clamp end, lo, n
+    str out = zn_bytes_alloc [hi sub lo]
+    if [out and hi gt lo] [
+        str source = rt_offset [zn_bytes_ptr buffer], lo
+        rt_copy [zn_bytes_ptr out], source, [hi sub lo]
+    ]
+    = out
+]
+
+fn zn_bytes_concat [str a, str b] str [
+    int n = zn_bytes_len a
+    int m = zn_bytes_len b
+    if [m gt [2147483647 sub n]] [ = null ]
+    str out = zn_bytes_alloc [n add m]
+    if [not out] [ = null ]
+    str dest = zn_bytes_ptr out
+    if [n] [ rt_copy dest, [zn_bytes_ptr a], n ]
+    if [m] [ rt_copy [rt_offset dest, n], [zn_bytes_ptr b], m ]
+    = out
+]
+
+fn zn_bytes_from_str [str s] str [
+    int n = zn_str_len s
+    str out = zn_bytes_alloc n
+    if [out and n] [ rt_copy [zn_bytes_ptr out], s, n ]
+    = out
+]
+
+fn zn_bytes_to_str [str buffer] str [
+    = copy_string [zn_bytes_ptr buffer], [zn_bytes_len buffer]
+]
+
+# Lexical paths accept either separator and never consult the filesystem.
+fn separator [int c] int [ = c eq 47 or c eq 92 ]
+
+fn zn_path_join [str a, str b] str [
+    int n = zn_str_len a
+    int m = zn_str_len b
+    if [not n] [ = copy_string b, m ]
+    if [not m] [ = copy_string a, n ]
+    int left = separator rt_load8 a, [n sub 1]
+    int right = separator rt_load8 b, 0
+    if [left and right] [ = zn_str_concat a, [rt_offset b, 1] ]
+    if [left or right] [ = zn_str_concat a, b ]
+    if [m ge [2147483646 sub n]] [ = null ]
+    str out = calloc [n add m add 2], 1
+    if [not out] [ = null ]
+    rt_copy out, a, n
+    rt_store8 out, n, 47
+    rt_copy [rt_offset out, [n add 1]], b, m
+    = out
+]
+
+fn zn_path_normalize [str s] str [
+    int length = zn_str_len s
+    str out = copy_string s, length
+    if [not out] [ = null ]
+    int i = 0
+    int n = 0
+    bool previous = false
+    while [i lt length] [
+        int c = rt_load8 s, i
+        i = i add 1
+        if [separator c] [
+            if [previous] [ continue ]
+            previous = true
+            c = 47
+        ] else [ previous = false ]
+        rt_store8 out, n, c
+        n = n add 1
+    ]
+    rt_store8 out, n, 0
+    = out
+]
+
+fn path_part [str s, int directory] str [
+    int n = zn_str_len s
+    if [not n] [ = calloc 1, 1 ]
+    while [n gt 0] [
+        if [not separator rt_load8 s, [n sub 1]] [ break ]
+        n = n sub 1
+    ]
+    if [not n] [ = copy_string s, [1 sub directory] ]
+    int i = n
+    while [i gt 0] [
+        if [separator rt_load8 s, [i sub 1]] [ break ]
+        i = i sub 1
+    ]
+    if [directory] [
+        if [i gt 1] [ i = i sub 1 ]
+        = copy_string s, i
+    ]
+    = copy_string [rt_offset s, i], [n sub i]
+]
+
+fn zn_path_basename [str s] str [ = path_part s, 0 ]
+fn zn_path_dirname [str s] str [ = path_part s, 1 ]
+
+fn zn_path_ext [str s] str [
+    str base = zn_path_basename s
+    if [not base] [ = null ]
+    int length = zn_str_len base
+    int i = length
+    while [i gt 1] [
+        i = i sub 1
+        if [rt_load8 base, i eq 46] [
+            str out = copy_string [rt_offset base, i], [length sub i]
+            sys.free base
+            = out
+        ]
+    ]
+    sys.free base
+    = calloc 1, 1
+]
+
+# Linux x86-64. These private compiler intrinsics return negative errno
+# directly. O_CLOEXEC prevents descriptor leaks into spawned programs.
+extern fn rt_open [str path, int flags, int mode] int
+extern fn rt_close [int fd] int
+extern fn rt_read [int fd, str buffer, int count] int
+extern fn rt_write [int fd, str buffer, int count] int
+extern fn rt_seek [int fd, int zero, int origin] int
+extern fn rt_getcwd [str buffer, int size] int
+extern fn rt_getdents [int fd, str buffer, int size] int
+extern fn getenv [str name] str
+
+fn open_file [str path, int flags] int [
+    if [not path] [ = 0 sub 1 ]
+    while [true] [
+        int fd = rt_open path, [flags bor 524288], 438
+        if [fd ne [0 sub 4]] [ = fd ]
+    ]
+    = 0 sub 1
+]
+
+# Read or write the entire requested range, retrying EINTR. A premature
+# EOF (for example after concurrent truncation) fails the whole read.
+fn transfer [int fd, str data, int length, bool writing] int [
+    int done = 0
+    while [done lt length] [
+        str next = rt_offset data, done
+        int count = 0
+        if [writing] [ count = rt_write fd, next, [length sub done] ]
+        else [ count = rt_read fd, next, [length sub done] ]
+        if [count eq [0 sub 4]] [ continue ]
+        if [count le 0] [ = 0 ]
+        done = done add count
+    ]
+    = 1
+]
+
+# Seekable files only. rt_seek validates the full 64-bit file size.
+# Read text straight into a zero-terminated allocation without a bytes copy.
+fn read_file [str path, bool text] str [
+    int fd = open_file path, 0
+    if [fd lt 0] [ = null ]
+    str result = null
+    int size = rt_seek fd, 0, 2
+    if [size ge 0 and rt_seek fd, 0, 0 eq 0] [
+        str payload = null
+        if [text] [
+            if [size lt 2147483647] [ result = calloc [size add 1], 1 ]
+            payload = result
+        ] else [
+            result = zn_bytes_alloc size
+            payload = zn_bytes_ptr result
+        ]
+        if [result and not transfer fd, payload, size, false] [
+            sys.free result
+            result = null
+        ]
+    ]
+    int closed = rt_close fd
+    if [closed ne 0] [
+        sys.free result
+        = null
+    ]
+    = result
+]
+
+fn zn_fs_read_bytes [str path] str [ = read_file path, false ]
+fn zn_fs_read_text [str path] str [ = read_file path, true ]
+
+fn write_file [str path, str data, int length] int [
+    if [not data or length lt 0] [ = 0 ]
+    # O_WRONLY | O_CREAT | O_TRUNC, mode 0666 subject to umask.
+    int fd = open_file path, 577
+    if [fd lt 0] [ = 0 ]
+    int ok = transfer fd, data, length, true
+    # Do not retry close. Linux releases the descriptor even on EINTR.
+    int closed = rt_close fd
+    = ok and closed eq 0
+]
+
+fn zn_fs_write_bytes [str path, str data] int [
+    if [not data] [ = 0 ]
+    = write_file path, [zn_bytes_ptr data], [zn_bytes_len data]
+]
+
+fn zn_fs_write_text [str path, str text] int [
+    if [not text] [ = 0 ]
+    = write_file path, text, [zn_str_len text]
+]
+
+fn zn_fs_copy [str source, str destination] int [
+    str data = zn_fs_read_bytes source
+    int ok = zn_fs_write_bytes destination, data
+    zn_bytes_free data
+    = ok
+]
+
+fn zn_fs_cwd [] str [
+    str buffer = calloc 4096, 1
+    if [not buffer] [ = null ]
+    if [rt_getcwd buffer, 4096 le 0 or rt_load8 buffer, 0 ne 47] [
+        sys.free buffer
+        = null
+    ]
+    = buffer
+]
+fn zn_process_env [str name] str [
+    if [not name] [ = null ]
+    = getenv name
+]
+
+fn zn_io_read_line [] str [
+    str line = calloc 4096, 1
+    if [not line] [ = null ]
+    int index = 0
+    while [index lt 4095] [
+        int count = rt_read 0, [rt_offset line, index], 1
+        if [count eq [0 sub 4]] [ continue ]
+        if [count le 0] [
+            if [not index] [ sys.free line
+                = null ]
+            break
+        ]
+        if [rt_load8 line, index eq 10] [
+            rt_store8 line, index, 0
+            break
+        ]
+        index = index add 1
+    ]
+    = line
+]
+
+extern fn fork [] int
+extern fn execvp [str program, ptr str arguments] int
+extern fn rt_exit [int status] int
+extern fn rt_wait [int pid, ptr int status] int
+
+fn zn_process_spawn [str program, str args] int [
+    if [not program or not rt_load8 program, 0] [ = 0 sub 1 ]
+    str copy = zn_str_slice args, 0, [zn_str_len args]
+    if [not copy] [ = 0 sub 1 ]
+    int length = zn_str_len copy
+    int slots = 3
+    int i = 0
+    while [i lt length] [
+        if [rt_load8 copy, i eq 10] [ slots = slots add 1 ]
+        i = i add 1
+    ]
+    ptr str argv = [calloc slots, 8] as ptr str
+    if [not argv] [
+        sys.free copy
+        = 0 sub 1
+    ]
+    argv[0] = program
+    int count = 1
+    if [length] [
+        argv[count] = copy
+        count = count add 1
+        i = 0
+        while [i lt length] [
+            if [rt_load8 copy, i eq 10] [
+                rt_store8 copy, i, 0
+                if [i add 1 lt length] [
+                    argv[count] = rt_offset copy, [i add 1]
+                    count = count add 1
+                ]
+            ]
+            i = i add 1
+        ]
+    ]
+    argv[count] = null
+    int pid = fork []
+    if [pid eq 0] [
+        execvp program, argv
+        rt_exit 127
+    ]
+    sys.free argv
+    sys.free copy
+    = pid
+]
+
+fn zn_process_wait [int pid] int [
+    if [pid le 0] [ = 0 sub 1 ]
+    ptr int status = [calloc 1, 4] as ptr int
+    if [not status] [ = 0 sub 1 ]
+    while [true] [
+        int waited = rt_wait pid, status
+        if [waited eq pid] [ break ]
+        if [waited ne [0 sub 4]] [
+            sys.free status
+            = 0 sub 1
+        ]
+    ]
+    int raw = status[0]
+    sys.free status
+    int signal = raw band 127
+    if [not signal] [ = [raw shr 8] band 255 ]
+    = 128 add signal
+]
+
+fn zn_process_exec [str program, str args] int [
+    = zn_process_wait zn_process_spawn program, args
+]
+
+# Linux getdents64 records store d_reclen at offset 16 and d_name at
+# offset 19. Bound every name by its own record, including the final NUL.
+fn list_directory [int fd, str block] str [
+    int capacity = 256
+    int used = 0
+    str output = calloc capacity, 1
+    if [not output] [ = null ]
+    while [true] [
+        int size = rt_getdents fd, block, 32768
+        if [size eq [0 sub 4]] [ continue ]
+        if [size lt 0] [ break ]
+        if [not size] [
+            rt_store8 output, used, 0
+            = output
+        ]
+        int pos = 0
+        while [pos lt size] [
+            if [size sub pos lt 20] [ break ]
+            str record = rt_offset block, pos
+            int width = [rt_load8 record, 16] add [[rt_load8 record, 17] mul 256]
+            if [width lt 20 or width gt [size sub pos]] [ break ]
+            str name = rt_offset record, 19
+            int n = 0
+            while [n lt [width sub 19] and rt_load8 name, n] [ n = n add 1 ]
+            if [n eq [width sub 19]] [ break ]
+            if [zn_str_eq name, '.' or zn_str_eq name, '..'] [
+                pos = pos add width
+                continue
+            ]
+            # Reserve space for the newline and the trailing NUL. Grow
+            # geometrically instead of rebuilding the entire list per entry.
+            if [used gt [2147483645 sub n]] [ break ]
+            int needed = used add n add 2
+            if [needed gt capacity] [
+                while [needed gt capacity] [
+                    if [capacity gt 1073741823] [ capacity = 2147483647 ]
+                    else [ capacity = capacity mul 2 ]
+                ]
+                str grown = reallocarray output, capacity, 1
+                if [not grown] [ break ]
+                output = grown
+            ]
+            rt_copy [rt_offset output, used], name, n
+            rt_store8 output, [used add n], 10
+            used = used add n add 1
+            pos = pos add width
+        ]
+        if [pos ne size] [ break ]
+    ]
+    sys.free output
+    = null
+]
+
+fn zn_fs_list [str path] str [
+    # O_DIRECTORY rejects ordinary files.
+    int fd = open_file path, 65536
+    if [fd lt 0] [ = null ]
+    str block = calloc 32768, 1
+    str output = null
+    if [block] [
+        output = list_directory fd, block
+        sys.free block
+    ]
+    if [rt_close fd ne 0] [
+        sys.free output
+        = null
+    ]
+    = output
+]
+
+# Native runtime export uses the System V XMM0 argument convention.
+extern fn snprintf [str output, long capacity, str format, float value] int
+
+fn zn_float_str [float value] str [
+    str buffer = calloc 64, 1
+    if [not buffer] [ = null ]
+    if [snprintf buffer, 64, '%g', value lt 0] [
+        sys.free buffer
+        = null
+    ]
+    = buffer
+]

@@ -1,0 +1,32 @@
+fn main [] int [
+    str raw_text = '  Zinc\t'
+    str clean = str.trim raw_text
+    if [not str.eq clean, 'Zinc'] [ = 1 ]
+    if [not str.starts clean, 'Zi'] [ = 2 ]
+    if [str.at clean, 3 ne 99] [ = 3 ]
+    str middle = str.slice clean, 1, 3
+    if [not str.eq middle, 'in'] [ = 4 ]
+    str newline = str.chr 10
+    if [str.len newline ne 1] [ = 5 ]
+    if [str.at newline, 0 ne 10] [ = 6 ]
+
+    bytes source = bytes.from_str 'Ab'
+    bytes tail = bytes.slice source, 1, 2
+    if [bytes.len tail ne 1] [ = 7 ]
+    if [bytes.at tail, 0 ne 98] [ = 8 ]
+    bytes joined = bytes.concat tail, source
+    if [bytes.len joined ne 3] [ = 9 ]
+    if [bytes.at joined, 0 ne 98] [ = 10 ]
+    if [bytes.at joined, 1 ne 65] [ = 11 ]
+    str converted = bytes.to_str joined
+    if [not str.eq converted, 'bAb'] [ = 12 ]
+    if [bytes.ptr joined eq null] [ = 13 ]
+    bytes empty = bytes.from_str null
+    if [bytes.len empty ne 0] [ = 14 ]
+    if [bytes.free empty ne 1] [ = 15 ]
+    bytes.free joined
+    bytes.free tail
+    bytes.free source
+    io.print 'WASI runtime helpers: passed'
+    = 0
+]

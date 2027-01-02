@@ -1,0 +1,7 @@
+pub fn imported_value [] int [
+    = 21
+]
+
+fn private_value [] int [
+    = 99
+]

@@ -1,0 +1,8 @@
+# A bracket in the second line of a string is not a block.
+use './modules/long_words.zn' as long_words
+
+fn main [] int [
+    if [not str.eq long_words.list_start, 'a\n[ b'] [ = 1 ]
+    if [long_words.after 1 ne 2] [ = 2 ]
+    = 0
+]

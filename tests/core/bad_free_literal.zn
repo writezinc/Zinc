@@ -1,0 +1,6 @@
+fn main [] int [
+    str original = 'static storage'
+    str alias = original
+    sys.free alias
+    = 0
+]

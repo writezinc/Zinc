@@ -1,0 +1,684 @@
+# Every blade is geometry. Square tiles nest around the camera: each level
+# doubles the tile, widens the blades and thins them out, which keeps blades
+# about a pixel wide and the tile cost level out to the horizon. Sunlight and
+# skylight are stored as separate colours so shadow maps only remove sunlight.
+use './vec.zn' as v
+use './noise.zn' as n
+use './terrain.zn' as land
+use './shots.zn' as look
+use './team.zn' as team
+use './gl.zn'
+use './gl.zn' as gl
+use 'zinc-math' as m
+
+pub int levels = 9
+pub float base_size = 1.5
+pub float quality = 1.0
+
+struct Tile [
+    int level
+    int ix
+    int iz
+    int vbo
+    int used
+    int blades
+    int corners
+    float ox
+    float oy
+    float oz
+    float a
+    float b
+    float size
+]
+
+ptr Tile tiles = null
+int tile_count = 0
+int tile_limit = 1400
+ptr int visible = null
+int visible_count = 0
+ptr int wanted = null
+int wanted_count = 0
+ptr ptr int staging = null
+int slot_words = 0
+int slots = 0
+ptr int index7 = null
+int ibo7 = 0
+int ibo5 = 0
+int blade_cap = 400000
+int far_cap = 130000
+int frame = 0
+ptr float model = null
+
+# ---- One blade ---------------------------------------------------------------
+fn byte [float x, float d] int [
+    int i = [x mul 255.0 add d] as int
+    if [i lt 0] [ = 0 ]
+    if [i gt 255] [ = 255 ]
+    = i
+]
+
+fn pack [float r, float g, float b, float d] int [
+    = [byte r, d] bor [[byte g, d] shl 8] bor [[byte b, d] shl 16] bor [255 shl 24]
+]
+
+fn short_pair [float a, float b] int [
+    int i = a as int
+    int j = b as int
+    if [i gt 32767] [ i = 32767 ]
+    if [i lt [0 sub 32767]] [ i = 0 sub 32767 ]
+    if [j gt 32767] [ j = 32767 ]
+    if [j lt [0 sub 32767]] [ j = 0 sub 32767 ]
+    = [i band 65535] bor [[j band 65535] shl 16]
+]
+
+pub fn level_size [int level] float [ = base_size mul [[1 shl level] as float] ]
+
+pub fn level_corners [int level] int [
+    if [level le 2] [ = 7 ]
+    if [level le 4] [ = 5 ]
+    = 3
+]
+
+pub fn level_blades [int level] int [
+    float size = level_size level
+    float c = look.dense mul quality mul size mul size
+    int i = 0
+    while [i lt level] [
+        c = c div look.thin
+        i = i add 1
+    ]
+    int k = c as int
+    float cap = [far_cap as float] mul quality
+    # Beyond a couple of hundred metres blades are finer than a pixel.
+    if [level ge 6] [ cap = cap mul 0.25 ]
+    if [level le 3] [ cap = blade_cap as float ]
+    if [c gt cap] [ k = cap as int ]
+    if [k gt blade_cap] [ k = blade_cap ]
+    = k div 24 mul 24
+]
+
+# Fill one tile. Positions are 16-bit offsets from a plane through the tile, so
+# a single matrix can place it, follow the slope and lean it in the wind.
+pub fn grow [ptr int out, int level, int ix, int iz, float eye_x, float eye_y, float eye_z] int [
+    float size = level_size level
+    float ox = [[ix as float] add 0.5] mul size
+    float oz = [[iz as float] add 0.5] mul size
+    float half = size mul 0.5
+    float sa = [[land.height [ox add half], oz] sub land.height [ox sub half], oz] div size
+    float sb = [[land.height ox, [oz add half]] sub land.height ox, [oz sub half]] div size
+    float oy = land.height ox, oz
+    float unit = 32767.0 div [size mul 1.25]
+    int blades = level_blades level
+    int corners = level_corners level
+    int segments = [corners sub 1] div 2
+    float widen = 1.0
+    int i = 0
+    while [i lt level] [
+        widen = widen mul 1.72
+        i = i add 1
+    ]
+    float step = 1.0 div [segments as float]
+    int clump = 6
+    int tufts = blades div clump
+    int side = [m.sqrt [tufts as float]] as int
+    if [side lt 1] [ side = 1 ]
+    float cell = size div [side as float]
+    v.V sun = look.sun[0]
+    v.V warm = look.sun_light[0]
+    v.V cool = look.sky_light[0]
+    float far_shade = v.ramp 1.5, 3.5, [level as float]
+    if [not look.blade_shadows] [ far_shade = 1.0 ]
+    int at = 0
+    i = 0
+    while [i lt blades] [
+        # A tuft shares one root area, one height and one direction. Groups of
+        # tufts interleave through the buffer to sway independently.
+        int tuft = i div clump
+        int spread = [[tuft mul 7919] add 13] mod tufts
+        int s = n.hash [ix mul 8191 add spread], [iz mul 131 add level], 77
+        float cx = 0.0
+        float cz = 0.0
+        if [spread lt side mul side] [
+            cx = [[[spread mod side] as float] add n.unit s] mul cell sub half
+            s = n.next s
+            cz = [[[spread div side] as float] add n.unit [s shr 3]] mul cell sub half
+        ] else [
+            cx = [n.unit s] mul size sub half
+            s = n.next s
+            cz = [n.unit [s shr 3]] mul size sub half
+        ]
+        s = n.next s
+        float tuft_turn = [n.unit [s shr 2]] mul 6.2831853
+        s = n.next s
+        float tuft_tall = 0.72 add 0.56 mul n.unit [s shr 4]
+        float wx = ox add cx
+        float wz = oz add cz
+        float broad = n.flat [wx mul 0.27], [wz mul 0.27], 21
+        float mid = n.flat [wx mul 1.3], [wz mul 1.3], 22
+        float wild = n.flat [wx mul 0.045], [wz mul 0.045], 23
+        float grown = 1.0 add look.vary mul [0.9 mul mid add 0.55 mul broad]
+        if [grown lt 0.25] [ grown = 0.25 ]
+        float gy = land.height wx, wz
+        # Whole hillsides turn towards or away from the sun.
+        v.V ground = v.unit v.of [[gy sub land.height [wx add 1.2], wz] div 1.2], 1.0, [[gy sub land.height wx, [wz add 1.2]] div 1.2]
+        float slope = 1.0 add look.relief mul [[v.dot ground, sun] div sun.y sub 1.0]
+        slope = m.clamp slope, 0.45, 1.5
+        int j = 0
+        while [j lt clump] [
+            int r = n.hash [s add j], [i add 5], 3
+            float u0 = n.unit r
+            float u1 = n.unit [r shr 6]
+            r = n.next r
+            float u2 = n.unit [r shr 2]
+            r = n.next r
+            float u3 = n.unit [r shr 5]
+            r = n.next r
+            float u4 = n.unit [r shr 1]
+            r = n.next r
+            float u5 = n.unit [r shr 3]
+            r = n.next r
+            float u6 = n.unit [r shr 4]
+            float turn = tuft_turn add [u0 sub 0.5] mul 4.6
+            float dx = m.cos turn
+            float dz = m.sin turn
+            float reach = cell mul 0.62 mul m.sqrt u1
+            float ax = u2 mul 6.2831853
+            float px = cx add reach mul m.cos ax
+            float pz = cz add reach mul m.sin ax
+            float py = gy sub oy sub sa mul px sub sb mul pz
+            if [level gt 1] [ py = [land.height [ox add px], [oz add pz]] sub oy sub sa mul px sub sb mul pz ]
+            float length = look.tall mul tuft_tall mul grown mul [0.55 add 0.75 mul u3]
+            float width = look.wide mul widen mul [0.65 add 0.7 mul u4]
+            float bend = look.bend mul [0.35 add 1.1 mul u5]
+            int kind = 0
+            if [u6 lt look.clover mul [0.75 add 1.5 mul [mid add broad]]] [ kind = 1 ]
+            if [level lt 4 and u6 gt 1.0 sub look.stalks] [ kind = 2 ]
+            if [level lt 4 and u6 gt 1.0 sub look.flowers] [ kind = 3 ]
+            float tone = v.sat [0.46 add look.patchy mul [0.8 mul broad add 0.7 mul wild add 0.5 mul mid] add 0.62 mul [u4 sub 0.5]]
+            v.V body = v.mix look.lush[0], look.pale[0], tone
+            float aged = 0.0
+            if [u5 mul u3 gt 1.0 sub look.dry mul 1.6] [ aged = 0.55 add 0.45 mul u0 ]
+            if [kind eq 0] [ body = v.mix body, look.straw[0], aged ]
+            if [kind eq 2] [
+                length = look.tall mul [1.35 add 0.9 mul u3]
+                width = width mul 0.26
+                bend = bend mul 0.4
+                body = v.mix look.straw[0], [v.of 0.20, 0.13, 0.05], [u0 mul 0.8]
+            ]
+            float lift = 0.0
+            if [kind eq 1] [
+                # A leaflet held flat above its stem.
+                lift = look.tall mul grown mul [0.45 add 0.55 mul u3]
+                length = 0.018 mul widen mul [0.7 add 0.6 mul u4]
+                width = 0.015 mul widen mul [0.7 add 0.6 mul u4]
+                body = v.mix [v.of 0.045, 0.150, 0.014], [v.of 0.110, 0.260, 0.030], tone
+            ]
+            if [kind eq 3] [
+                lift = look.tall mul [0.9 add 0.4 mul u3]
+                length = 0.014
+                width = 0.013
+                body = v.of 0.72, 0.72, 0.66
+            ]
+            # Distant blades turn their flat side to the camera, otherwise
+            # half of the coverage would vanish edge-on.
+            float bx = 0.0 sub dz
+            float bz = dx
+            float vx = eye_x sub ox sub px
+            float vz = eye_z sub oz sub pz
+            float vy = eye_y sub oy
+            float vl = m.sqrt [vx mul vx add vz mul vz add vy mul vy add 0.0001]
+            vx = vx div vl
+            vy = vy div vl
+            vz = vz div vl
+            if [vl gt 9.0 and kind eq 0] [
+                float hl = m.sqrt [vx mul vx add vz mul vz add 0.000001]
+                float w = 0.75 mul v.ramp 9.0, 40.0, vl
+                bx = bx mul [1.0 sub w] sub vz div hl mul w
+                bz = bz mul [1.0 sub w] add vx div hl mul w
+            ]
+            float curl = [u2 sub 0.5] mul 1.2
+            # Far blades stand for many, so they settle on an average tone.
+            float calm = 0.0
+            if [not look.blade_shadows] [ calm = 0.85 mul v.ramp 11.0, 48.0, vl ]
+            int q = 0
+            while [q le segments] [
+                float t = [q as float] mul step
+                float t2 = t mul t
+                # Quadratic lean with a tip that droops as it bends.
+                float along = bend mul length mul t2 mul 0.95
+                float up = length mul [t sub 0.34 mul bend mul t2 mul [0.6 add 0.4 mul t]]
+                float tx = 1.9 mul bend mul t
+                float ty = 1.0 sub 0.34 mul bend mul t mul [1.2 add 1.2 mul t]
+                float w = width mul 0.5
+                if [kind eq 0] [ w = w mul [1.0 sub t2 mul [0.35 add 0.65 mul t]] ]
+                if [kind eq 1 or kind eq 3] [
+                    up = lift add length mul t mul 0.35 mul [1.0 sub t]
+                    along = length mul t
+                    tx = 1.0
+                    ty = 0.35
+                    w = w mul [0.45 add 2.2 mul t mul [1.0 sub t]]
+                ]
+                if [kind eq 2 and t gt 0.6 and t lt 0.95] [ w = w mul 2.6 ]
+                float sx = bx add curl mul t mul dx
+                float sz = bz add curl mul t mul dz
+                float sl = 1.0 div m.sqrt [sx mul sx add sz mul sz add 0.000001]
+                sx = sx mul sl
+                sz = sz mul sl
+                # Blade normal: side x tangent.
+                float nx = 0.0 sub sz mul ty
+                float ny = sz mul tx mul dx sub sx mul tx mul dz
+                float nz = sx mul ty
+                if [ny lt 0.0] [
+                    nx = 0.0 sub nx
+                    ny = 0.0 sub ny
+                    nz = 0.0 sub nz
+                ]
+                float nl = 1.0 div m.sqrt [nx mul nx add ny mul ny add nz mul nz add 0.000001]
+                nx = nx mul nl
+                ny = ny mul nl
+                nz = nz mul nl
+                float rel = [lift add up] div [look.tall mul 1.15]
+                if [rel gt 1.0] [ rel = 1.0 ]
+                if [rel lt 0.0] [ rel = 0.0 ]
+                # Skylight falls off quickly between the blades.
+                float open = look.fill add [1.0 sub look.fill] mul rel mul [0.45 add 0.55 mul rel]
+                float buried = 0.30 add 0.70 mul rel
+                open = open add [0.68 sub open] mul calm
+                buried = buried add [0.80 sub buried] mul calm
+                # Past the shadow maps the canopy shades itself statistically.
+                float lit = slope mul buried mul [1.0 sub far_shade mul [0.42 sub 0.20 mul u0 mul rel]]
+                float root = 0.62 add 0.38 mul v.sat [t mul 1.8]
+                root = root add [0.92 sub root] mul calm
+                int edge = 0
+                int edges = 2
+                if [q eq segments] [ edges = 1 ]
+                while [edge lt edges] [
+                    float e = 1.0
+                    if [edge eq 1] [ e = 0.0 sub 1.0 ]
+                    if [edges eq 1] [ e = 0.0 ]
+                    # The blade is folded along its midrib.
+                    float fx = nx add e mul sx mul 0.42
+                    float fy = ny
+                    float fz = nz add e mul sz mul 0.42
+                    float facing = [fx mul sun.x add fy mul sun.y add fz mul sun.z] mul 0.92
+                    float seen = fx mul vx add fy mul vy add fz mul vz
+                    float through = 0.0
+                    float front = 0.0
+                    if [facing mul seen ge 0.0] [ front = m.fabs facing ]
+                    else [ through = m.fabs facing ]
+                    # Blend towards the canopy normal to soften the sparkle.
+                    front = 0.72 mul front add 0.20 mul sun.y
+                    through = through mul 0.95 add 0.10
+                    front = front add [0.62 mul sun.y sub front] mul calm
+                    through = through add [0.36 sub through] mul calm
+                    # Waxy sheen along the half vector.
+                    float hx = sun.x add vx
+                    float hy = sun.y add vy
+                    float hz = sun.z add vz
+                    float hl = 1.0 div m.sqrt [hx mul hx add hy mul hy add hz mul hz add 0.0001]
+                    float gloss = m.fabs [[fx mul hx add fy mul hy add fz mul hz] mul hl mul 0.92]
+                    gloss = gloss mul gloss
+                    gloss = gloss mul gloss
+                    gloss = gloss mul gloss
+                    gloss = gloss mul gloss mul 0.055 mul rel
+                    if [kind eq 2] [ gloss = 0.0 ]
+                    float r1 = root mul body.x
+                    float g1 = root mul body.y
+                    float b1 = root mul body.z
+                    float sr = warm.x mul lit mul [r1 mul front add r1 mul 1.45 mul through add gloss]
+                    float sg = warm.y mul lit mul [g1 mul front add g1 mul 1.35 mul through add gloss]
+                    float sb1 = warm.z mul lit mul [b1 mul front add b1 mul 0.55 mul through add gloss]
+                    # Skylight from above plus light bounced around in the turf.
+                    float ar = open mul [cool.x mul r1 add 0.30 mul warm.x mul r1 mul [0.25 add g1]]
+                    float ag = open mul [cool.y mul g1 add 0.30 mul warm.y mul g1 mul [0.25 add g1]]
+                    float ab = open mul [cool.z mul b1 add 0.20 mul warm.z mul b1 mul 0.25]
+                    float lx = px add along mul dx add e mul w mul sx
+                    float ly = py add up add lift
+                    float lz = pz add along mul dz add e mul w mul sz
+                    out[at] = short_pair [lx mul unit], [ly mul unit]
+                    out[at add 1] = short_pair [lz mul unit], 0.0
+                    out[at add 2] = pack sr, sg, sb1, u1
+                    out[at add 3] = pack ar, ag, ab, u2
+                    at = at add 4
+                    edge = edge add 1
+                ]
+                q = q add 1
+            ]
+            j = j add 1
+        ]
+        i = i add clump
+    ]
+    = at
+]
+
+# ---- Tile set ------------------------------------------------------------------
+fn indices [int corners] int [
+    int segments = [corners sub 1] div 2
+    int tris = segments mul 2 sub 1
+    ptr int data = sys.alloc [blade_cap mul tris mul 3]
+    int i = 0
+    int k = 0
+    while [i lt blade_cap] [
+        int o = i mul corners
+        int q = 0
+        while [q lt segments sub 1] [
+            data[k] = o
+            data[k add 1] = o add 1
+            data[k add 2] = o add 2
+            data[k add 3] = o add 1
+            data[k add 4] = o add 3
+            data[k add 5] = o add 2
+            k = k add 6
+            o = o add 2
+            q = q add 1
+        ]
+        data[k] = o
+        data[k add 1] = o add 1
+        data[k add 2] = o add 2
+        k = k add 3
+        i = i add 1
+    ]
+    int id = gl.buffer []
+    glBindBuffer 34963, id
+    glBufferData 34963, [k mul 4], data, 35044
+    glBindBuffer 34963, 0
+    sys.free data
+    = id
+]
+
+pub fn init [] int [
+    tiles = sys.alloc tile_limit
+    visible = sys.alloc tile_limit
+    wanted = sys.alloc [tile_limit mul 3]
+    model = gl.matrix []
+    slot_words = blade_cap mul 7 mul 4
+    slots = team.lanes mul 2
+    staging = sys.alloc slots
+    if [not tiles or not staging or not wanted] [ = 0 ]
+    int i = 0
+    while [i lt slots] [
+        staging[i] = team.shared slot_words
+        if [not staging[i]] [ = 0 ]
+        i = i add 1
+    ]
+    = 1
+]
+
+pub fn upload_indices [] int [
+    ibo7 = indices 7
+    ibo5 = indices 5
+    = 1
+]
+
+pub fn clear [] int [
+    int i = 0
+    while [i lt tile_count] [
+        if [tiles[i].vbo ne 0] [ gl.drop_buffer tiles[i].vbo ]
+        i = i add 1
+    ]
+    tile_count = 0
+    visible_count = 0
+    = 0
+]
+
+fn find [int level, int ix, int iz] int [
+    int i = 0
+    while [i lt tile_count] [
+        if [tiles[i].ix eq ix and tiles[i].iz eq iz and tiles[i].level eq level] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn settle [int level, int ix, int iz, ptr int data] int [
+    int at = tile_count
+    if [tile_count ge tile_limit] [
+        # Reuse the tile that has been out of sight the longest.
+        int oldest = frame
+        int i = 0
+        while [i lt tile_count] [
+            if [tiles[i].used lt oldest] [
+                oldest = tiles[i].used
+                at = i
+            ]
+            i = i add 1
+        ]
+        if [at eq tile_count] [ = 0 sub 1 ]
+    ] else [
+        tiles[at].vbo = gl.buffer []
+        tile_count = tile_count add 1
+    ]
+    float size = level_size level
+    float half = size mul 0.5
+    float ox = [[ix as float] add 0.5] mul size
+    float oz = [[iz as float] add 0.5] mul size
+    tiles[at].level = level
+    tiles[at].ix = ix
+    tiles[at].iz = iz
+    tiles[at].used = frame
+    tiles[at].size = size
+    tiles[at].ox = ox
+    tiles[at].oz = oz
+    tiles[at].oy = land.height ox, oz
+    tiles[at].a = [[land.height [ox add half], oz] sub land.height [ox sub half], oz] div size
+    tiles[at].b = [[land.height ox, [oz add half]] sub land.height ox, [oz sub half]] div size
+    tiles[at].blades = level_blades level
+    tiles[at].corners = level_corners level
+    glBindBuffer 34962, tiles[at].vbo
+    glBufferData 34962, [tiles[at].blades mul tiles[at].corners mul 16], data, 35044
+    glBindBuffer 34962, 0
+    = at
+]
+
+fn outside [float cx, float cy, float cz, float r, ptr float planes] bool [
+    int p = 0
+    while [p lt 5] [
+        if [planes[p mul 4] mul cx add planes[p mul 4 add 1] mul cy add planes[p mul 4 add 2] mul cz add planes[p mul 4 add 3] lt [0.0 sub r]] [ = true ]
+        p = p add 1
+    ]
+    = false
+]
+
+# Build the visible list. `budget` bounds how many missing tiles are grown on
+# the calling thread; a negative budget grows all of them in parallel first.
+pub fn gather [float ex, float ey, float ez, ptr float planes, int budget] int [
+    frame = frame add 1
+    visible_count = 0
+    wanted_count = 0
+    int level = 0
+    int px0 = 0
+    int px1 = 0
+    int pz0 = 0
+    int pz1 = 0
+    while [level lt levels] [
+        float size = level_size level
+        # Snap to the parent grid so that levels nest without gaps.
+        int cx = m.floor_int [ex div [size mul 2.0]]
+        int cz = m.floor_int [ez div [size mul 2.0]]
+        int x0 = [cx sub 1] mul 2
+        int x1 = [cx add 2] mul 2
+        int z0 = [cz sub 1] mul 2
+        int z1 = [cz add 2] mul 2
+        int iz = z0
+        while [iz lt z1] [
+            int ix = x0
+            while [ix lt x1] [
+                bool hole = level gt 0 and ix ge px0 and ix lt px1 and iz ge pz0 and iz lt pz1
+                if [not hole] [
+                    float mx = [[ix as float] add 0.5] mul size
+                    float mz = [[iz as float] add 0.5] mul size
+                    float my = land.height mx, mz
+                    if [not outside mx, my, mz, [size mul 0.85 add 0.6], planes] [
+                        int at = find level, ix, iz
+                        if [at lt 0] [
+                            wanted[wanted_count mul 3] = level
+                            wanted[wanted_count mul 3 add 1] = ix
+                            wanted[wanted_count mul 3 add 2] = iz
+                            wanted_count = wanted_count add 1
+                        ] else [
+                            tiles[at].used = frame
+                            visible[visible_count] = at
+                            visible_count = visible_count add 1
+                        ]
+                    ]
+                ]
+                ix = ix add 1
+            ]
+            iz = iz add 1
+        ]
+        px0 = x0 div 2
+        px1 = x1 div 2
+        pz0 = z0 div 2
+        pz1 = z1 div 2
+        level = level add 1
+    ]
+    if [wanted_count eq 0] [ = 0 ]
+    if [budget lt 0] [
+        int done = 0
+        while [done lt wanted_count] [
+            int batch = wanted_count sub done
+            if [batch gt slots] [ batch = slots ]
+            if [team.split [] ge 0] [
+                int k = team.claim []
+                while [k lt batch] [
+                    int w = [done add k] mul 3
+                    grow staging[k], wanted[w], wanted[w add 1], wanted[w add 2], ex, ey, ez
+                    k = team.claim []
+                ]
+                team.leave []
+            ]
+            team.join []
+            int k2 = 0
+            while [k2 lt batch] [
+                int w = [done add k2] mul 3
+                int at = settle wanted[w], wanted[w add 1], wanted[w add 2], staging[k2]
+                if [at ge 0] [
+                    visible[visible_count] = at
+                    visible_count = visible_count add 1
+                ]
+                k2 = k2 add 1
+            ]
+            done = done add batch
+        ]
+        = wanted_count
+    ]
+    int g = 0
+    while [g lt wanted_count and g lt budget] [
+        grow staging[0], wanted[g mul 3], wanted[g mul 3 add 1], wanted[g mul 3 add 2], ex, ey, ez
+        int at = settle wanted[g mul 3], wanted[g mul 3 add 1], wanted[g mul 3 add 2], staging[0]
+        if [at ge 0] [
+            visible[visible_count] = at
+            visible_count = visible_count add 1
+        ]
+        g = g add 1
+    ]
+    = wanted_count
+]
+
+# ---- Drawing -------------------------------------------------------------------
+# Horizontal lean per metre of height for one tuft group.
+fn sway [float x, float z, float t, int group] float [
+    float g = group as float
+    float front = n.field [x mul 0.11 sub t mul 0.62], [z mul 0.11 add g mul 0.09], [t mul 0.13], 31
+    float eddy = n.field [x mul 0.45 sub t mul 1.15], [z mul 0.45], [t mul 0.35 add g mul 1.7], 32
+    float flutter = m.sin [t mul [5.1 add g mul 0.83] add x mul 2.3 add z mul 1.7 add g mul 2.1]
+    = look.gust mul [0.55 add 1.5 mul front add 0.75 mul eddy add 0.16 mul flutter]
+]
+
+pub fn arrays [bool colours] int [
+    glEnableClientState 32884
+    if [colours] [
+        glEnableClientState 32886
+        glEnableClientState 33886
+    ]
+    = 1
+]
+
+pub fn no_arrays [] int [
+    glDisableClientState 32884
+    glDisableClientState 32886
+    glDisableClientState 33886
+    glBindBuffer 34963, 0
+    = glBindBuffer 34962, 0
+]
+
+fn draw_tile [int at, float t, bool colours] int [
+    Tile tile = tiles[at]
+    if [tile.blades eq 0] [ = 0 ]
+    glBindBuffer 34962, tile.vbo
+    glVertexPointer 3, 5122, 16, 0
+    if [colours] [
+        glColorPointer 4, 5121, 16, 8
+        glSecondaryColorPointer 3, 5121, 16, 12
+    ]
+    if [tile.corners eq 7] [ glBindBuffer 34963, ibo7 ]
+    if [tile.corners eq 5] [ glBindBuffer 34963, ibo5 ]
+    int groups = 6
+    if [tile.level ge 2] [ groups = 3 ]
+    if [tile.level ge 4] [ groups = 1 ]
+    int share = tile.blades div groups
+    int tris = tile.corners sub 2
+    float k = tile.size mul 1.25 div 32767.0
+    int g = 0
+    while [g lt groups] [
+        float lean = sway tile.ox, tile.oz, t, g
+        float cross = 0.35 mul sway [tile.oz add 40.0], tile.ox, t, [g add 3]
+        model[0] = k
+        model[1] = tile.a mul k
+        model[2] = 0.0
+        model[3] = 0.0
+        model[4] = lean mul k
+        model[5] = k mul [1.0 sub 0.4 mul lean mul lean]
+        model[6] = cross mul k
+        model[7] = 0.0
+        model[8] = 0.0
+        model[9] = tile.b mul k
+        model[10] = k
+        model[11] = 0.0
+        model[12] = tile.ox
+        model[13] = tile.oy
+        model[14] = tile.oz
+        model[15] = 1.0
+        glPushMatrix []
+        glMultMatrixd model
+        if [tile.corners eq 3] [ glDrawArrays 4, [g mul share mul 3], [share mul 3] ]
+        else [ glDrawElements 4, [share mul tris mul 3], 5125, [g mul share mul tris mul 12] ]
+        glPopMatrix []
+        g = g add 1
+    ]
+    = tile.blades
+]
+
+pub fn draw [float t] int [
+    arrays true
+    # Slivers of blades would extrapolate their colours past the vertices.
+    glClampColor 35099, 1
+    int total = 0
+    int i = 0
+    while [i lt visible_count] [
+        total = total add draw_tile visible[i], t, true
+        i = i add 1
+    ]
+    glClampColor 35099, 0
+    no_arrays []
+    = total
+]
+
+# Depth only, for tiles near a shadow volume.
+pub fn draw_near [float t, float cx, float cz, float reach, int deepest] int [
+    arrays false
+    int total = 0
+    int i = 0
+    while [i lt visible_count] [
+        int at = visible[i]
+        if [tiles[at].level le deepest] [
+            float dx = tiles[at].ox sub cx
+            float dz = tiles[at].oz sub cz
+            float r = reach add tiles[at].size
+            if [dx mul dx add dz mul dz lt r mul r] [ total = total add draw_tile at, t, false ]
+        ]
+        i = i add 1
+    ]
+    no_arrays []
+    = total
+]

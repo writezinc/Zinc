@@ -1,0 +1,474 @@
+# The rules of a game: starting levels, moving everything 35 times a second, and drawing
+# the world. This module and those below it never touch the operating system.
+use './num.zn' as num
+use './gfx.zn' as gfx
+use './level.zn' as level
+use './things.zn' as th
+use './move.zn' as move
+use './combat.zn' as combat
+use './world.zn' as world
+use './monsters.zn' as monsters
+use './player.zn' as player
+use './render.zn' as render
+
+pub int episode = 1
+pub int map = 1
+# 1 for ExMy maps, 0 for MAPxx.
+pub int episodic = 1
+pub int tics = 0
+pub int monsters_off = 0
+
+pub fn setup [] int [
+    if [gfx.load [] eq 0] [ = 0 ]
+    th.define []
+    player.define []
+    monsters.setup []
+    move.setup []
+    int i = 0
+    while [i lt 9] [
+        gfx.sprite_id gun_name i
+        i = i add 1
+    ]
+    gfx.load_sprites []
+    = 1
+]
+
+fn gun_name [int i] str [
+    arr str 9 names = ['PUNG', 'PISG', 'SHTG', 'CHGG', 'MISG', 'PLSG', 'BFGG', 'SAWG', 'SHT2']
+    arr str 9 more = ['PISF', 'SHTF', 'CHGF', 'MISF', 'PLSF', 'BFGF', 'PUFF', 'PUFF', 'PUFF']
+    gfx.sprite_id more[i]
+    = names[i]
+]
+
+# ---- New games and levels ------------------------------------------------------------------------
+pub fn reset_player [] int [
+    int i = 0
+    while [i lt 9] [
+        th.owned[i] = 0
+        i = i add 1
+    ]
+    th.owned[0] = 1
+    th.owned[1] = 1
+    th.ammo[0] = 50
+    th.ammo[1] = 0
+    th.ammo[2] = 0
+    th.ammo[3] = 0
+    th.most[0] = 200
+    th.most[1] = 50
+    th.most[2] = 300
+    th.most[3] = 50
+    th.backpack = 0
+    th.armor = 0
+    th.armor_kind = 0
+    health = 100
+    player.gun = 1
+    = 0
+]
+
+pub int health = 100
+
+fn two [int n] str [
+    str s = int.str n
+    if [n lt 10] [ = str.concat '0', s ]
+    = s
+]
+
+pub fn map_name [int e, int m] str [
+    if [not episodic] [ = str.concat 'MAP', [two m] ]
+    str a = str.concat 'E', [int.str e]
+    str b = str.concat 'M', [int.str m]
+    = str.concat a, b
+]
+
+fn clear_powers [] int [
+    th.keys[0] = 0
+    th.keys[1] = 0
+    th.keys[2] = 0
+    th.invulnerable = 0
+    th.invisible = 0
+    th.suited = 0
+    th.strong = 0
+    th.bright_eyes = 0
+    th.has_map = 0
+    th.hurt_flash = 0
+    th.gain_flash = 0
+    th.killer = 0
+    th.kills = 0
+    th.kill_total = 0
+    th.items = 0
+    th.item_total = 0
+    th.secrets = 0
+    th.secret_total = 0
+    = 0
+]
+
+# Load a level and put everything in place. Returns 0 if the map is not in the WAD.
+pub fn start_level [int e, int m] int [
+    if [level.load [map_name e, m] eq 0] [ = 0 ]
+    episode = e
+    map = m
+    tics = 0
+    num.seed 2463534
+    th.clear []
+    clear_powers []
+    move.crossed_count = 0
+    move.touched_count = 0
+    combat.boss_died = 0
+    world.begin_level []
+    int bit = 2
+    if [th.skill le 2] [ bit = 1 ]
+    if [th.skill ge 4] [ bit = 4 ]
+    int i = 0
+    while [i lt level.spot_count] [
+        place i, bit
+        i = i add 1
+    ]
+    if [th.player eq 0] [ = 0 ]
+    player.begin_level []
+    render.sky_tex = sky []
+    th.say [map_name e, m]
+    = 1
+]
+
+fn sky [] int [
+    str name = 'SKY1'
+    if [episodic] [ name = str.concat 'SKY', [int.str episode] ]
+    else [
+        if [map gt 11] [ name = 'SKY2' ]
+        if [map gt 20] [ name = 'SKY3' ]
+    ]
+    int t = gfx.tex_named name
+    if [t eq 0] [ t = gfx.tex_named 'SKY1' ]
+    = t
+]
+
+fn place [int i, int bit] int [
+    int id = level.spots[i].kind
+    int flags = level.spots[i].flags
+    if [id eq 1] [
+        if [th.player ne 0] [ = 0 ]
+    ] else [
+        if [id le 4 or id eq 11 or id eq 14 or id eq 87 or id eq 89] [ = 0 ]
+        if [flags band 16] [ = 0 ]
+        if [flags band bit eq 0] [ = 0 ]
+        if [monsters_off] [
+            int k = th.kind_of id
+            if [k ge 0 and th.kinds[k].monster] [ = 0 ]
+        ]
+    ]
+    float x = level.spots[i].x
+    float y = level.spots[i].y
+    int t = th.spawn id, x, y, 0.0
+    if [not t] [ = 0 ]
+    th.all[t].angle = level.spots[i].angle
+    move.measure t, x, y
+    th.all[t].floor = move.at_floor
+    th.all[t].ceil = move.at_ceil
+    th.all[t].drop = move.at_drop
+    th.all[t].z = move.at_floor
+    int k = th.all[t].kind
+    if [th.kinds[k].hangs] [ th.all[t].z = level.sectors[th.all[t].sector].ceil sub th.all[t].height ]
+    th.all[t].pz = th.all[t].z
+    if [flags band 8] [ th.all[t].deaf = 1 ]
+    # Stagger monsters so they do not all look around on the same tic.
+    if [th.all[t].tics gt 1] [ th.all[t].tics = 1 add num.rnd [] mod th.all[t].tics ]
+    if [th.kinds[k].monster and id ne 3006] [
+        th.all[t].counts = 1
+        th.kill_total = th.kill_total add 1
+    ]
+    if [id eq 2013 or id eq 2014 or id eq 2015 or id eq 2022 or id eq 2023 or id eq 2024 or id eq 2026 or id eq 2045 or id eq 83] [
+        th.all[t].counts = 1
+        th.item_total = th.item_total add 1
+    ]
+    if [id eq 1] [
+        th.player = t
+        th.all[t].health = health
+        th.all[t].wait = 0
+    ]
+    = 0
+]
+
+# Work out what follows the level just finished. Returns 0 when the episode is over.
+pub fn next_level [int secret] int [
+    int m = map add 1
+    if [episodic] [
+        if [map eq 8] [ = 0 ]
+        if [secret] [ m = 9 ]
+        else [
+            if [map eq 9] [
+                m = 4
+                if [episode eq 2] [ m = 6 ]
+                if [episode eq 3] [ m = 7 ]
+                if [episode eq 4] [ m = 3 ]
+            ]
+        ]
+    ] else [
+        if [map eq 30] [ = 0 ]
+        if [map eq 15 and secret] [ m = 31 ]
+        if [map eq 31] [
+            m = 16
+            if [secret] [ m = 32 ]
+        ]
+        if [map eq 32] [ m = 16 ]
+    ]
+    = m
+]
+
+# ---- Physics ----------------------------------------------------------------------------------------
+fn move_flat [int t] int [
+    float vx = th.all[t].vx
+    float vy = th.all[t].vy
+    if [vx eq 0.0 and vy eq 0.0] [
+        if [th.all[t].charging] [
+            th.all[t].charging = 0
+            th.all[t].vz = 0.0
+            th.set_state t, th.s_walk
+        ]
+        = 0
+    ]
+    int k = th.all[t].kind
+    if [vx gt 30.0] [ vx = 30.0 ]
+    if [vx lt 0.0 sub 30.0] [ vx = 0.0 sub 30.0 ]
+    if [vy gt 30.0] [ vy = 30.0 ]
+    if [vy lt 0.0 sub 30.0] [ vy = 0.0 sub 30.0 ]
+    th.all[t].vx = vx
+    th.all[t].vy = vy
+    # Fast things go in short hops so they cannot jump through a wall.
+    float most = 14.0
+    if [th.kinds[k].missile] [ most = 7.0 ]
+    int hops = 1 add [[num.max [num.abs vx], [num.abs vy]] div most] as int
+    int i = 0
+    while [i lt hops] [
+        i = i add 1
+        if [t eq th.player] [
+            move.slide t, [th.all[t].vx div hops], [th.all[t].vy div hops]
+            continue
+        ]
+        if [move.try_move t, [th.all[t].x add vx div hops], [th.all[t].y add vy div hops]] [ continue ]
+        if [th.kinds[k].missile] [
+            if [move.hit_thing] [
+                combat.missile_hit t, move.hit_thing
+                = 0
+            ]
+            # Missiles vanish into the sky instead of bursting on it.
+            int l = move.hit_line
+            if [l ge 0 and level.lines[l].back ge 0] [
+                int b = level.lines[l].back
+                if [level.sectors[b].cpic eq gfx.sky_flat and th.all[t].z gt level.sectors[b].ceil] [
+                    th.remove t
+                    = 0
+                ]
+            ]
+            combat.explode t
+            = 0
+        ]
+        if [th.all[t].charging] [
+            int e = move.hit_thing
+            th.all[t].charging = 0
+            th.all[t].vz = 0.0
+            if [e] [ combat.hurt e, t, t, [[num.rnd [] band 7 add 1] mul 3] ]
+            if [th.all[t].health gt 0] [ th.set_state t, th.s_walk ]
+        ]
+        th.all[t].vx = 0.0
+        th.all[t].vy = 0.0
+        break
+    ]
+    if [th.kinds[k].missile or th.all[t].charging] [ = 0 ]
+    if [th.all[t].z gt th.all[t].floor and not th.kinds[k].flies and not [t eq th.player and th.ghost]] [ = 0 ]
+    # Friction
+    th.all[t].vx = th.all[t].vx mul 0.90625
+    th.all[t].vy = th.all[t].vy mul 0.90625
+    if [num.abs th.all[t].vx lt 0.0625 and num.abs th.all[t].vy lt 0.0625] [
+        th.all[t].vx = 0.0
+        th.all[t].vy = 0.0
+    ]
+    = 0
+]
+
+fn move_height [int t] int [
+    int k = th.all[t].kind
+    float floor = th.all[t].floor
+    float z = th.all[t].z
+    if [th.kinds[k].hangs] [ = 0 ]
+    if [t eq th.player and z lt floor] [ player.stepped [floor sub z] ]
+    if [z eq floor and th.all[t].vz eq 0.0 and not th.kinds[k].flies and not th.kinds[k].missile] [ = 0 ]
+    z = z add th.all[t].vz
+    # Flyers drift towards their target's height.
+    if [th.kinds[k].flies and th.all[t].health gt 0 and not th.all[t].charging and th.all[t].target gt 0] [
+        int e = th.all[t].target
+        float d = combat.distance t, e
+        float up = th.all[e].z add th.all[e].height mul 0.5 sub z sub th.all[t].height mul 0.5
+        if [d lt num.abs up mul 3.0] [
+            if [up gt 0.0] [ z = z add 4.0 ]
+            else [ z = z sub 4.0 ]
+        ]
+    ]
+    if [z le floor] [
+        z = floor
+        if [th.kinds[k].missile] [
+            th.all[t].z = z
+            combat.explode t
+            = 0
+        ]
+        if [t eq th.player and th.all[t].vz lt 0.0 sub 8.0] [
+            player.stepped [0.0 sub th.all[t].vz]
+            th.sound t, 'DSOOF'
+        ]
+        if [th.all[t].charging] [ th.all[t].vz = 0.0 sub th.all[t].vz ]
+        else [ th.all[t].vz = 0.0 ]
+    ] else [
+        if [not th.kinds[k].missile and not [th.kinds[k].flies and th.all[t].health gt 0] and th.kinds[k].id ne th.e_puff] [
+            if [th.all[t].vz eq 0.0] [ th.all[t].vz = 0.0 sub 2.0 ]
+            else [ th.all[t].vz = th.all[t].vz sub 1.0 ]
+        ]
+    ]
+    if [z add th.all[t].height gt th.all[t].ceil] [
+        z = th.all[t].ceil sub th.all[t].height
+        if [th.kinds[k].missile] [
+            th.all[t].z = z
+            if [level.sectors[th.all[t].sector].cpic eq gfx.sky_flat] [ th.remove t ]
+            else [ combat.explode t ]
+            = 0
+        ]
+        if [th.all[t].vz gt 0.0] [ th.all[t].vz = 0.0 ]
+    ]
+    th.all[t].z = z
+    = 0
+]
+
+# ---- Frames ------------------------------------------------------------------------------------------
+fn animate [int t] int [
+    th.all[t].tics = th.all[t].tics sub 1
+    if [th.all[t].tics gt 0] [ = 0 ]
+    int k = th.all[t].kind
+    int s = th.all[t].state
+    str f = th.frames t
+    int n = str.len f
+    if [s eq th.s_dead] [ = 0 ]
+    int next = th.all[t].step add 1
+    if [next ge n] [
+        if [s eq th.s_dying] [
+            if [th.kinds[k].vanishes] [
+                th.remove t
+                = 0
+            ]
+            th.set_state t, th.s_dead
+            = 0
+        ]
+        if [s eq th.s_attack or s eq th.s_pain] [
+            th.all[t].charging = 0
+            th.set_state t, th.s_walk
+            = 0
+        ]
+        next = 0
+    ]
+    th.all[t].step = next
+    th.all[t].tics = th.state_tics t
+    if [s eq th.s_dying and next eq 3 and th.kinds[k].id eq 2035] [ combat.blast t, th.all[t].target, 128 ]
+    if [s eq th.s_dying and next eq 1 and th.all[t].gibbed eq 0] [ th.all[t].solid = 0 ]
+    if [not th.kinds[k].monster] [ = 0 ]
+    if [s eq th.s_idle] [ monsters.look t ]
+    if [s eq th.s_walk] [ monsters.chase t ]
+    if [s eq th.s_attack] [ monsters.attack t, next ]
+    = 0
+]
+
+pub fn tick [] int [
+    tics = tics add 1
+    gfx.animate tics
+    int i = 1
+    while [i lt th.used] [
+        th.all[i].px = th.all[i].x
+        th.all[i].py = th.all[i].y
+        th.all[i].pz = th.all[i].z
+        i = i add 1
+    ]
+    move.touched_count = 0
+    player.think []
+    int p = th.player
+    if [th.all[p].health gt 0] [
+        # Walk frames while moving, unless hurt or shooting.
+        if [num.abs th.all[p].vx gt 0.5 or num.abs th.all[p].vy gt 0.5] [ if [th.all[p].state eq th.s_idle] [ th.set_state p, th.s_walk ] ]
+        else [ if [th.all[p].state eq th.s_walk] [ th.set_state p, th.s_idle ] ]
+    ]
+    i = 1
+    while [i lt th.used] [
+        if [th.all[i].kind ge 0] [
+            move_flat i
+            if [th.all[i].kind ge 0] [ move_height i ]
+            if [th.all[i].kind ge 0] [
+                if [th.kinds[th.all[i].kind].id eq th.m_tracer and th.all[i].state eq th.s_idle and tics band 3 eq 0] [ monsters.home i ]
+                animate i
+            ]
+        ]
+        i = i add 1
+    ]
+    # Standing still still picks things up, and stairs still lift.
+    if [th.all[p].health gt 0] [ move.check p, th.all[p].x, th.all[p].y ]
+    player.collect_touched []
+    world.tick []
+    if [combat.boss_died] [
+        int e = episode
+        if [not episodic] [ e = 0 ]
+        world.boss_check combat.boss_died, e, map
+        combat.boss_died = 0
+    ]
+    if [th.all[p].health gt 0] [ health = th.all[p].health ]
+    = 0
+]
+
+# ---- Drawing ------------------------------------------------------------------------------------------------
+# `part` runs from 0 at the last tic to 1 at the next.
+pub fn draw [float part] int [
+    int p = th.player
+    float x = th.all[p].px add [th.all[p].x sub th.all[p].px] mul part
+    float y = th.all[p].py add [th.all[p].y sub th.all[p].py] mul part
+    float z = player.old_view_z add [player.view_z sub player.old_view_z] mul part
+    float angle = th.all[p].angle
+    int mode = 0
+    if [th.bright_eyes gt 128 or [th.bright_eyes band 8] ne 0] [ mode = 1 ]
+    if [th.invulnerable gt 128 or [th.invulnerable band 8] ne 0] [ mode = 2 ]
+    int flash = 0
+    if [player.flash_left gt 0] [ flash = 1 ]
+
+    int palette = 0
+    if [th.gain_flash gt 0] [ palette = 9 add num.min_int 3, [[th.gain_flash add 7] div 8] ]
+    if [th.suited gt 128 or [th.suited band 8] ne 0] [ palette = 13 ]
+    if [th.hurt_flash gt 0] [ palette = 1 add num.min_int 7, [[th.hurt_flash add 7] div 8] ]
+    if [palette gt 13] [ palette = 13 ]
+    gfx.set_palette palette
+
+    render.view x, y, z, angle, flash, mode
+    int i = 1
+    while [i lt th.used] [
+        int k = th.all[i].kind
+        if [k ge 0 and i ne p and level.sectors[th.all[i].sector].seen eq render.stamp] [
+            float tx = th.all[i].px add [th.all[i].x sub th.all[i].px] mul part
+            float ty = th.all[i].py add [th.all[i].y sub th.all[i].py] mul part
+            float tz = th.all[i].pz add [th.all[i].z sub th.all[i].pz] mul part
+            float toward = num.atan2 [ty sub y], [tx sub x]
+            int rot = [[num.wrap [toward sub th.all[i].angle add num.pi add num.pi div 8.0]] mul 8.0 div num.tau] as int
+            int v = gfx.view [th.sprite i], [th.frame i], [rot band 7]
+            if [v gt 0] [
+                int bright = th.kinds[k].bright
+                if [th.kinds[k].monster and th.all[i].state eq th.s_attack and [[th.kinds[k].fire shr th.all[i].step] band 1]] [ bright = 1 ]
+                render.sprite tx, ty, tz, [v shr 1], [v band 1], level.sectors[th.all[i].sector].light, bright, th.kinds[k].shadow
+            ]
+        ]
+        i = i add 1
+    ]
+    render.finish []
+    if [th.all[p].health gt 0 or player.gun_y lt 128.0] [
+        int light = level.sectors[th.all[p].sector].light
+        int faint = 0
+        if [th.invisible gt 128 or [th.invisible band 8] ne 0] [ faint = 1 ]
+        int v = gfx.view [gfx.sprite_id player.gun_sprite []], [player.gun_frame []], 0
+        if [v gt 0] [ render.weapon [v shr 1], [v band 1], player.gun_x, player.gun_y, light, 0, faint ]
+        int f = player.flash_frame []
+        if [f ge 0] [
+            v = gfx.view [gfx.sprite_id player.flash_sprite []], f, 0
+            if [v gt 0] [ render.weapon [v shr 1], [v band 1], player.gun_x, player.gun_y, light, 1, faint ]
+        ]
+    ]
+    = 0
+]

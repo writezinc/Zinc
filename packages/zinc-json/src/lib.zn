@@ -1,0 +1,427 @@
+# Bounded JSON parser. Values stay as raw JSON so large IDs never pass through int.
+pub struct Text [
+    pub bool ok
+    pub str value
+]
+
+pub struct Integer [
+    pub bool ok
+    pub int value
+]
+
+fn space [bytes source, int pos] int [
+    int n = bytes.len source
+    while [pos lt n] [
+        int c = bytes.at source, pos
+        if [c ne 32 and c ne 9 and c ne 10 and c ne 13] [ break ]
+        pos = pos add 1
+    ]
+    = pos
+]
+
+fn hex [int c] int [
+    if [c ge 48 and c le 57] [ = c sub 48 ]
+    if [c ge 65 and c le 70] [ = c sub 55 ]
+    if [c ge 97 and c le 102] [ = c sub 87 ]
+    = 0 sub 1
+]
+
+fn code_unit [bytes source, int pos] int [
+    if [pos add 4 gt bytes.len source] [ = 0 sub 1 ]
+    int value = 0
+    int stop = pos add 4
+    while [pos lt stop] [
+        int digit = hex bytes.at source, pos
+        if [digit lt 0] [ = 0 sub 1 ]
+        value = value mul 16 add digit
+        pos = pos add 1
+    ]
+    = value
+]
+
+# Validates unescaped UTF-8, excluding overlong encodings and surrogate codepoints.
+fn utf8_end [bytes source, int pos] int [
+    int lead = bytes.at source, pos
+    int width = 0
+    if [lead ge 194 and lead le 223] [ width = 2 ]
+    if [lead ge 224 and lead le 239] [ width = 3 ]
+    if [lead ge 240 and lead le 244] [ width = 4 ]
+    if [width eq 0 or pos add width gt bytes.len source] [ = 0 sub 1 ]
+    int second = bytes.at source, [pos add 1]
+    if [lead eq 224 and second lt 160] [ = 0 sub 1 ]
+    if [lead eq 237 and second gt 159] [ = 0 sub 1 ]
+    if [lead eq 240 and second lt 144] [ = 0 sub 1 ]
+    if [lead eq 244 and second gt 143] [ = 0 sub 1 ]
+    int i = 1
+    while [i lt width] [
+        int c = bytes.at source, [pos add i]
+        if [c lt 128 or c gt 191] [ = 0 sub 1 ]
+        i = i add 1
+    ]
+    = pos add width
+]
+
+fn string_end [bytes source, int pos] int [
+    int n = bytes.len source
+    if [pos ge n or bytes.at source, pos ne 34] [ = 0 sub 1 ]
+    pos = pos add 1
+    while [pos lt n] [
+        int c = bytes.at source, pos
+        if [c eq 34] [ = pos add 1 ]
+        if [c lt 32] [ = 0 sub 1 ]
+        if [c ge 128] [
+            pos = utf8_end source, pos
+            if [pos lt 0] [ = 0 sub 1 ]
+            continue
+        ]
+        if [c eq 92] [
+            pos = pos add 1
+            if [pos ge n] [ = 0 sub 1 ]
+            c = bytes.at source, pos
+            if [c eq 117] [
+                int unit = code_unit source, [pos add 1]
+                if [unit lt 0] [ = 0 sub 1 ]
+                pos = pos add 4
+                if [unit ge 55296 and unit le 56319] [
+                    if [pos add 6 ge n] [ = 0 sub 1 ]
+                    if [bytes.at source, [pos add 1] ne 92 or bytes.at source, [pos add 2] ne 117] [ = 0 sub 1 ]
+                    int low = code_unit source, [pos add 3]
+                    if [low lt 56320 or low gt 57343] [ = 0 sub 1 ]
+                    pos = pos add 6
+                ]
+                else [ if [unit ge 56320 and unit le 57343] [ = 0 sub 1 ] ]
+            ]
+            else [
+                if [c ne 34 and c ne 92 and c ne 47 and c ne 98 and c ne 102 and c ne 110 and c ne 114 and c ne 116] [ = 0 sub 1 ]
+            ]
+        ]
+        pos = pos add 1
+    ]
+    = 0 sub 1
+]
+
+fn number_end [bytes source, int pos] int [
+    int n = bytes.len source
+    if [bytes.at source, pos eq 45] [ pos = pos add 1 ]
+    if [pos ge n] [ = 0 sub 1 ]
+    int c = bytes.at source, pos
+    if [c eq 48] [ pos = pos add 1 ]
+    else [
+        if [c lt 49 or c gt 57] [ = 0 sub 1 ]
+        while [pos lt n] [
+            c = bytes.at source, pos
+            if [c lt 48 or c gt 57] [ break ]
+            pos = pos add 1
+        ]
+    ]
+    if [pos lt n and bytes.at source, pos eq 46] [
+        pos = pos add 1
+        int start = pos
+        while [pos lt n] [
+            c = bytes.at source, pos
+            if [c lt 48 or c gt 57] [ break ]
+            pos = pos add 1
+        ]
+        if [pos eq start] [ = 0 sub 1 ]
+    ]
+    c = bytes.at source, pos
+    if [pos lt n and c eq 101 or pos lt n and c eq 69] [
+        pos = pos add 1
+        c = bytes.at source, pos
+        if [c eq 43 or c eq 45] [ pos = pos add 1 ]
+        int start = pos
+        while [pos lt n] [
+            c = bytes.at source, pos
+            if [c lt 48 or c gt 57] [ break ]
+            pos = pos add 1
+        ]
+        if [pos eq start] [ = 0 sub 1 ]
+    ]
+    = pos
+]
+
+fn value_end [bytes source, int pos, int depth] int [
+    if [depth gt 32] [ = 0 sub 1 ]
+    pos = space source, pos
+    int n = bytes.len source
+    if [pos ge n] [ = 0 sub 1 ]
+    int c = bytes.at source, pos
+    if [c eq 34] [ = string_end source, pos ]
+    if [c eq 123 or c eq 91] [
+        int close = 93
+        if [c eq 123] [ close = 125 ]
+        pos = space source, [pos add 1]
+        if [bytes.at source, pos eq close] [ = pos add 1 ]
+        while [pos lt n] [
+            if [close eq 125] [
+                pos = string_end source, pos
+                if [pos lt 0] [ = 0 sub 1 ]
+                pos = space source, pos
+                if [bytes.at source, pos ne 58] [ = 0 sub 1 ]
+                pos = space source, [pos add 1]
+            ]
+            pos = value_end source, pos, [depth add 1]
+            if [pos lt 0] [ = 0 sub 1 ]
+            pos = space source, pos
+            if [bytes.at source, pos eq close] [ = pos add 1 ]
+            if [bytes.at source, pos ne 44] [ = 0 sub 1 ]
+            pos = space source, [pos add 1]
+        ]
+        = 0 sub 1
+    ]
+    if [c eq 116 and matches source, pos, 'true'] [ = pos add 4 ]
+    if [c eq 102 and matches source, pos, 'false'] [ = pos add 5 ]
+    if [c eq 110 and matches source, pos, 'null'] [ = pos add 4 ]
+    = number_end source, pos
+]
+
+fn matches [bytes source, int pos, str literal] bool [
+    int i = 0
+    while [i lt str.len literal] [
+        if [bytes.at source, [pos add i] ne str.at literal, i] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# Use one indexed buffer per operation. str.at scans for a terminator, and
+# copying every suffix or appending one byte at a time is costly on large frames.
+fn document [str source] bytes [
+    if [str.len source gt 524288] [ = null ]
+    bytes data = bytes.from_str source
+    if [not data] [ = null ]
+    int end = value_end data, 0, 0
+    if [end lt 0 or space data, end ne bytes.len data] [
+        bytes.free data
+        = null
+    ]
+    = data
+]
+
+pub fn valid [str source] bool [
+    bytes data = document source
+    if [not data] [ = false ]
+    bytes.free data
+    = true
+]
+
+fn write_codepoint [bytes out, int pos, int code] int [
+    if [code lt 128] [
+        bytes.set out, pos, code
+        = pos add 1
+    ]
+    if [code ge 65536] [
+        bytes.set out, pos, [code div 262144 add 240]
+        bytes.set out, [pos add 1], [code div 4096 mod 64 add 128]
+        pos = pos add 2
+    ]
+    else [
+        if [code ge 2048] [
+            bytes.set out, pos, [code div 4096 add 224]
+            pos = pos add 1
+        ]
+    ]
+    int prefix = 128
+    if [code lt 2048] [ prefix = 192 ]
+    bytes.set out, pos, [code div 64 mod 64 add prefix]
+    bytes.set out, [pos add 1], [code mod 64 add 128]
+    = pos add 2
+]
+
+# Decode a validated string in place. Escapes never expand, and the caller
+# only scans forward from the original closing quote after this operation.
+fn decode [bytes source, int start, int end] int [
+    int i = start add 1
+    int written = start
+    while [i lt end sub 1] [
+        int c = bytes.at source, i
+        if [c eq 92] [
+            i = i add 1
+            c = bytes.at source, i
+            if [c eq 117] [
+                int unit = code_unit source, [i add 1]
+                i = i add 4
+                if [unit ge 55296 and unit le 56319] [
+                    int low = code_unit source, [i add 3]
+                    unit = [unit sub 55296] mul 1024 add [low sub 56320] add 65536
+                    i = i add 6
+                ]
+                # NUL is valid JSON but cannot be represented by Zinc str.
+                if [unit eq 0] [ = 0 sub 1 ]
+                written = write_codepoint source, written, unit
+                i = i add 1
+                continue
+            ]
+            if [c eq 98] [ c = 8 ]
+            if [c eq 102] [ c = 12 ]
+            if [c eq 110] [ c = 10 ]
+            if [c eq 114] [ c = 13 ]
+            if [c eq 116] [ c = 9 ]
+        ]
+        bytes.set source, written, c
+        written = written add 1
+        i = i add 1
+    ]
+    = written sub start
+]
+
+fn finish [bytes data, int start, int end] Text [
+    bytes part = bytes.slice data, start, end
+    bytes.free data
+    if [not part] [ = Text [false, ''] ]
+    str value = bytes.to_str part
+    bytes.free part
+    if [not value] [ = Text [false, ''] ]
+    = Text [true, value]
+]
+
+pub fn text [str source] Text [
+    bytes data = document source
+    if [not data] [ = Text [false, ''] ]
+    int pos = space data, 0
+    if [bytes.at data, pos eq 34] [
+        int size = decode data, pos, [string_end data, pos]
+        if [size ge 0] [ = finish data, pos, [pos add size] ]
+    ]
+    bytes.free data
+    = Text [false, '']
+]
+
+# First matching decoded object key, returned as raw JSON. Missing != JSON null.
+pub fn member [str source, str key] Text [
+    bytes data = document source
+    if [not data] [ = Text [false, ''] ]
+    int pos = space data, 0
+    if [bytes.at data, pos eq 123] [
+        pos = space data, [pos add 1]
+        while [bytes.at data, pos ne 125] [
+            int end = string_end data, pos
+            int size = decode data, pos, end
+            bool found = size eq str.len key and matches data, pos, key
+            pos = space data, end
+            pos = space data, [pos add 1]
+            end = value_end data, pos, 0
+            if [found] [ = finish data, pos, end ]
+            pos = space data, end
+            if [bytes.at data, pos eq 125] [ break ]
+            pos = space data, [pos add 1]
+        ]
+    ]
+    bytes.free data
+    = Text [false, '']
+]
+
+pub fn quote [str value] str [
+    int n = str.len value
+    if [n gt 357913940] [ = '' ]
+    bytes input = bytes.from_str value
+    if [not input] [ = '' ]
+    bytes out = bytes.alloc [n mul 6 add 2]
+    if [not out] [ bytes.free input
+        = ''
+    ]
+    bytes.set out, 0, 34
+    int pos = 1
+    int i = 0
+    while [i lt n] [
+        int c = bytes.at input, i
+        if [c eq 34 or c eq 92] [
+            bytes.set out, pos, 92
+            pos = pos add 1
+        ]
+        if [c lt 32] [
+            str digits = '0123456789abcdef'
+            bytes.set out, pos, 92
+            bytes.set out, [pos add 1], 117
+            bytes.set out, [pos add 2], 48
+            bytes.set out, [pos add 3], 48
+            bytes.set out, [pos add 4], [str.at digits, [c div 16]]
+            bytes.set out, [pos add 5], [str.at digits, [c mod 16]]
+            pos = pos add 6
+        ]
+        else [
+            bytes.set out, pos, c
+            pos = pos add 1
+        ]
+        i = i add 1
+    ]
+    bytes.free input
+    bytes.set out, pos, 34
+    Text encoded = finish out, 0, [pos add 1]
+    = encoded.value
+]
+
+# Explicitly bounded conversion, never truncate Discord snowflake strings to int.
+pub fn unsigned_int [str source] Integer [
+    bytes data = document source
+    if [not data] [ = Integer [false, 0] ]
+    Integer result = parse_uint data
+    bytes.free data
+    = result
+]
+
+fn parse_uint [bytes data] Integer [
+    int i = space data, 0
+    int start = i
+    int value = 0
+    while [i lt bytes.len data] [
+        int c = bytes.at data, i
+        if [c lt 48 or c gt 57] [ break ]
+        int digit = c sub 48
+        if [value gt 214748364 or value eq 214748364 and digit gt 7] [ = Integer [false, 0] ]
+        value = value mul 10 add digit
+        i = i add 1
+    ]
+    if [i eq start or space data, i ne bytes.len data] [ = Integer [false, 0] ]
+    = Integer [true, value]
+]
+
+# Lossless unsigned decimal syntax, without converting to machine int.
+pub fn unsigned_decimal [str source] bool [
+    bytes data = document source
+    if [not data] [ = false ]
+    int start = space data, 0
+    int i = start
+    while [i lt bytes.len data] [
+        int c = bytes.at data, i
+        if [c lt 48 or c gt 57] [ break ]
+        i = i add 1
+    ]
+    bool ok = i gt start and space data, i eq bytes.len data
+    bytes.free data
+    = ok
+]
+
+pub fn element [str source, int index] Text [
+    if [index lt 0] [ = Text [false, ''] ]
+    bytes data = document source
+    if [not data] [ = Text [false, ''] ]
+    int pos = space data, 0
+    if [bytes.at data, pos eq 91] [
+        pos = space data, [pos add 1]
+        int current = 0
+        while [bytes.at data, pos ne 93] [
+            int end = value_end data, pos, 0
+            if [current eq index] [ = finish data, pos, end ]
+            pos = space data, end
+            if [bytes.at data, pos eq 93] [ break ]
+            pos = space data, [pos add 1]
+            current = current add 1
+        ]
+    ]
+    bytes.free data
+    = Text [false, '']
+]
+
+pub fn kind [str source] str [
+    bytes data = document source
+    if [not data] [ = 'invalid' ]
+    int c = bytes.at data, [space data, 0]
+    bytes.free data
+    if [c eq 34] [ = 'string' ]
+    if [c eq 123] [ = 'object' ]
+    if [c eq 91] [ = 'array' ]
+    if [c eq 110] [ = 'null' ]
+    if [c eq 116 or c eq 102] [ = 'boolean' ]
+    = 'number'
+]

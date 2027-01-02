@@ -1,0 +1,386 @@
+use './lattice' as space
+use './embedding' as funnel
+use './reference' as reference
+use './torus' as gas
+use './kerr' as kr
+use './light' as light
+use 'zinc-math' as m
+use './physics' as gr
+
+int failed = 0
+
+fn check [bool ok, str label] int [
+    if [ok] [ io.print 'PASS  [label]' ]
+    else [
+        io.print 'FAIL  [label]'
+        failed = failed add 1
+    ]
+    = 0
+]
+
+# An independent reference for a scattering orbit with periapsis r0.
+# Integrate the null first integral between infinity and the turning point,
+# substituting r0/r = 1 - t^2 to remove the endpoint singularity. Double it
+# to include the outgoing half. This uses neither RK4 nor the lookup table.
+fn sweep [float r0] float [
+    float sum = 0.0
+    int j = 0
+    while [j lt 8192] [
+        float t = [m.to_float j add 0.5] div 8192.0
+        float z = 1.0 sub t mul t
+        float q = 1.0 add z sub 2.0 div r0 mul [1.0 add z add z mul z]
+        sum = sum add 1.0 div m.sqrt q
+        j = j add 1
+    ]
+    = 4.0 mul sum div 8192.0
+]
+
+fn compare [float periapsis] int [
+    float b = periapsis div m.sqrt [1.0 sub 2.0 div periapsis]
+    gr.Hit ray = gr.trace b, 0.0, false
+    float expected = sweep periapsis
+    float error = m.fabs [ray.escape sub expected]
+    io.print '      r_min = [periapsis], absolute angle error = [error] rad'
+    check [error lt 0.00005], 'swept angle versus independent quadrature'
+    = 0
+]
+
+# Independent static-observer shadow angle at r > 3.
+fn lens_test [float r] int [
+    float sine = gr.critical mul m.sqrt [1.0 sub 2.0 div r] div r
+    float cosine = m.sqrt [1.0 sub sine mul sine]
+    float edge = r mul sine div cosine
+    float degrees = 180.0 mul [m.atan2 sine, cosine] div gr.pi
+    kr.Ray inside = kr.integrate [kr.launch [edge mul 0.999], 0.0, 0.0, 1.0, r], 0.0, 1.0, false, 0.055
+    kr.Ray outside = kr.integrate [kr.launch [edge mul 1.001], 0.0, 0.0, 1.0, r], 0.0, 1.0, false, 0.055
+    io.print 'Observer [r] rg, shadow angular radius [degrees] degrees'
+    check [inside.sx eq 0.0 and inside.sy eq 0.0 and outside.sx mul outside.sx add outside.sy mul outside.sy gt 0.99], 'finite-distance shadow bracket'
+    = 0
+]
+
+pub fn run [] int [
+    if [not gr.prepare []] [ = 1 ]
+    float limit = 3.0 mul m.sqrt 3.0
+    gr.Hit inside = gr.trace [limit sub 0.0001], 0.0, false
+    gr.Hit outside = gr.trace [limit add 0.0001], 0.0, false
+    check [inside.escape eq 0.0 and outside.escape gt 4.0 mul gr.pi], 'capture and winding on opposite sides of 3 sqrt(3)'
+    compare 3.8
+    compare 8.0
+    compare 65.0
+    float b = 8.0 div m.sqrt 0.75
+    gr.Hit tangent = gr.trace b, [0.5 mul sweep 8.0], true
+    check [m.fabs [tangent.radius sub 8.0] lt 0.0005], 'disk intersection at a known turning radius'
+    gr.Hit direct = gr.trace 9.0, [0.5 mul gr.pi], true
+    gr.Hit secondary = gr.trace 5.65, [0.5 mul gr.pi], true
+    check [direct.order eq 0 and secondary.order eq 1 and secondary.delay gt direct.delay], 'delayed secondary image through the inner gap'
+    check [gr.flux 5.9 eq 0.0 and gr.flux 6.0 eq 0.0 and gr.flux 6.1 gt 0.0], 'zero torque at the ISCO'
+    check [m.fabs [gr.flux 9.55093 sub 1.0] lt 0.000001], 'relativistic flux normalization'
+    # Integrate (E - Omega L) dL/dr numerically between 6 and 12,
+    # independent of the logarithmic antiderivative used for rendering.
+    float total = 0.0
+    int j = 0
+    while [j lt 2048] [
+        float r = 6.0 add [m.to_float j add 0.5] mul [6.0 div 2048.0]
+        total = total add [r sub 6.0] div [2.0 mul m.sqrt r mul [r sub 3.0]]
+        j = j add 1
+    ]
+    float ref = total mul [6.0 div 2048.0] div [144.0 mul m.sqrt 12.0 mul 9.0]
+    check [m.fabs [gr.flux 12.0 div [8726.80510425 mul ref] sub 1.0] lt 0.000001], 'disk flux versus independent quadrature'
+    float period = 2.0 mul gr.pi div gr.omega 6.0
+    check [m.fabs [period sub 92.34358777] lt 0.00001], 'Schwarzschild ISCO period'
+    float limb = 6.0 div m.sqrt [2.0 div 3.0]
+    float blue = gr.redshift 6.0, [0.0 sub limb], 1.0
+    float red = gr.redshift 6.0, limb, 1.0
+    check [m.fabs [blue div red sub 3.0] lt 0.00001], 'approaching and receding frequency ratio'
+    float face = gr.redshift 6.0, limb, 0.0
+    check [m.fabs [face mul face sub 0.5] lt 0.00001], 'face-on gravitational and transverse shift'
+    kr.set_spin 0.0
+    check [m.fabs [funnel.slope 0.0 sub m.sqrt 8.0] lt 0.000001 and m.fabs [funnel.slope 3.0 sub m.sqrt 8.0] lt 0.000001], 'Flamm paraboloid profile including horizon'
+    kr.set_spin 0.9
+    check [m.fabs [funnel.radius kr.horizon sub 2.0] lt 0.000001], 'Kerr horizon circumferential radius'
+    geometry_checks []
+    kerr_checks []
+    reference_checks []
+    fluid_checks []
+    lens_test 12.0
+    lens_test 36.0
+    lens_test 120.0
+    gr.release []
+    = failed
+]
+
+fn kerr_checks [] int [
+    kr.set_spin 0.0
+    kr.Ray direct = kr.trace 9.0, 0.0, 1.0, 0.0, true, 0.055
+    gr.Hit reference = gr.trace 9.0, [0.5 mul gr.pi], true
+    check [m.fabs [direct.radius sub reference.radius] lt 0.001 and m.fabs [direct.delay sub reference.delay] lt 0.01], 'Kerr zero-spin intersection and delay'
+    kr.Ray sky = kr.trace 8.0, 0.0, 1.0, 0.0, false, 0.055
+    gr.Hit bend = gr.trace 8.0, 0.0, false
+    check [m.fabs [sky.sz sub m.cos bend.escape] lt 0.0001 and m.fabs [sky.sy sub m.sin bend.escape] lt 0.0001], 'Kerr zero-spin sky direction'
+    ptr float values = sys.alloc 6001
+    kr.profile values
+    check [m.fabs [values[1200] sub gr.flux 12.0] lt 0.000001], 'zero-spin flux matches Schwarzschild'
+    sys.free values
+    kr.set_spin 0.9
+    check [m.fabs [kr.inner sub 2.32088304] lt 0.00001 and m.fabs [kr.horizon sub 1.43588989] lt 0.00001], 'prograde ISCO and outer horizon'
+    float speed = kr.drag 3.0
+    check [speed gt kr.drag 6.0 and m.fabs [kr.drag kr.horizon sub 0.9 div [2.0 mul kr.horizon]] lt 0.000001], 'ZAMO rate and horizon angular velocity'
+    # Critical equatorial impact parameters from circular null orbits:
+    # lambda = a +/- r_ph^(3/2) for a = 0.9.
+    kr.Ray pro = kr.trace [0.0 sub 2.85], 0.0, 0.0, 1.0, false, 0.055
+    kr.Ray cap = kr.trace [0.0 sub 2.84], 0.0, 0.0, 1.0, false, 0.055
+    kr.Ray retro = kr.trace 6.84, 0.0, 0.0, 1.0, false, 0.055
+    kr.Ray blocked = kr.trace 6.83, 0.0, 0.0, 1.0, false, 0.055
+    check [pro.sx ne 0.0 and cap.sx eq 0.0 and retro.sx ne 0.0 and blocked.sx eq 0.0], 'asymmetric Kerr equatorial shadow boundaries'
+    kr.Ray north = kr.trace 8.0, 0.0, 1.0, 0.0, false, 0.055
+    kr.Ray fine = kr.trace 8.0, 0.0, 1.0, 0.0, false, 0.0275
+    check [m.fabs [north.sx sub fine.sx] lt 0.0002 and m.fabs [north.sy sub fine.sy] lt 0.0002], 'spinning sky convergence under step halving'
+    kr.set_spin [0.0 sub 0.9]
+    kr.Ray reversed = kr.trace 8.0, 0.0, 1.0, 0.0, false, 0.055
+    check [m.fabs [kr.inner sub 8.71735228] lt 0.00001 and kr.drag 3.0 eq 0.0 sub speed], 'retrograde ISCO and reversed frame dragging'
+    check [m.fabs north.sx gt 0.01 and m.fabs [north.sx add reversed.sx] lt 0.00001 and m.fabs [north.sy sub reversed.sy] lt 0.00001], 'spin reflection of polar ray'
+    float anchor = light.disk_row 10.0
+    kr.set_spin 0.95
+    check [light.disk_row kr.inner gt 0.0 and light.disk_row 36.0 lt 841.0], 'texture covers the full spin range'
+    check [anchor eq light.disk_row 10.0 and light.disk_row 6.0 eq 330.0], 'disk texture stays anchored during spin changes'
+    kr.set_spin 0.0
+    # Schwarzschild rain from rest at infinity obeys
+    # r^(3/2) = r0^(3/2) - 3 tau / sqrt(2).
+    kr.Rain plunge = kr.advance [kr.Rain [4.0, 0.0, 0.0]], 0.0, 2.6
+    check [plunge.r lt 2.0 and m.fabs [plunge.r mul m.sqrt plunge.r sub 8.0 add 7.8 div m.sqrt 2.0] lt 0.00001], 'rain proper time through Schwarzschild horizon'
+    kr.set_spin 0.9
+    kr.frame true, gr.pi, 0.0
+    kr.Rain cross = kr.advance [kr.Rain [kr.horizon add 0.03, 0.0, 0.0]], 0.5, 0.08
+    check [cross.r lt kr.horizon and cross.time gt 0.0 and cross.time lt 0.08], 'ingoing Kerr coordinates cross outer horizon'
+    kr.Launch back = kr.launch 0.0, 0.0, 0.5, [m.sqrt 0.75], cross.r
+    kr.Ray sky_back = kr.integrate back, 0.5, [m.sqrt 0.75], false, 0.055
+    float norm = sky_back.sx mul sky_back.sx add sky_back.sy mul sky_back.sy add sky_back.sz mul sky_back.sz
+    check [back.v lt 0.0 and m.fabs [norm sub 1.0] lt 0.001], 'exterior sky visible after horizon crossing'
+    check [m.fabs [[kr.cauchy []] sub 0.564110106] lt 0.000001], 'Kerr inner horizon'
+    kr.Rain deep = kr.advance [kr.Rain [6.0, 0.0, 0.0]], 0.0, 20.0
+    check [deep.r eq kr.endpoint_r [] and deep.r gt 0.0 and deep.r lt kr.cauchy [] and deep.psi lt 0.0], 'equatorial plunge stops short of ring'
+    # Equatorial principal null ray has lambda=a, Q=K=0, dr/dgamma=r^2.
+    kr.Ray principal = kr.integrate [kr.Launch [0.0 sub kr.a, 0.0, 4.0, 0.0 sub 1.0, 1.0]], 0.0, 1.0, false, 0.055
+    check [m.fabs [principal.sx sub 1.0] lt 0.001 and m.fabs principal.sy lt 0.001], 'principal ray crosses both horizons at fixed ingoing azimuth'
+    deep_checks []
+    kr.frame false, 0.0, 0.0
+    kr.set_spin 0.0
+    = 0
+]
+
+# Direct samples, independent of the mesh, star texture and display.
+fn separation [kr.Ray p, kr.Ray q] float [
+    float x = p.sx sub q.sx
+    float y = p.sy sub q.sy
+    float z = p.sz sub q.sz
+    = m.sqrt [x mul x add y mul y add z mul z]
+]
+
+fn stretch [float h] float [
+    kr.Ray center = kr.integrate [kr.launch 0.0, 0.006, 0.0, 1.0, 0.02], 0.0, 1.0, true, h
+    kr.Ray right = kr.integrate [kr.launch 0.00004166667, 0.006, 0.0, 1.0, 0.02], 0.0, 1.0, true, h
+    kr.Ray up = kr.integrate [kr.launch 0.0, 0.00604166667, 0.0, 1.0, 0.02], 0.0, 1.0, true, h
+    = [separation center, right] div [m.max 0.0000000001, [separation center, up]]
+]
+
+fn deep_checks [] int [
+    kr.frame true, gr.pi, 0.0
+    float coarse = stretch 0.125
+    float fine = stretch 0.0078125
+    io.print 'Horizontal/vertical sky chord ratio at r=0.02, yaw 180 deg: [coarse] vs [fine]'
+    check [fine gt 93.0 and fine lt 94.0 and m.fabs [fine sub coarse] lt 0.01], 'anisotropic sky map at 16x finer step'
+    kr.frame true, [1.5 mul gr.pi], 0.0
+    kr.Launch start = kr.launch 0.0, 0.006, 0.0, 1.0, 0.02
+    kr.Ray fast = kr.integrate start, 0.0, 1.0, true, 0.125
+    kr.Ray ref = kr.integrate start, 0.0, 1.0, true, 0.0078125
+    check [ref.sx gt 0.9 and separation fast, ref lt 0.00001], 'long Mino path reaches sky beyond former cutoff'
+    int i = 1670
+    int hits = 0
+    int mismatch = 0
+    while [i le 1720] [
+        kr.frame true, [m.to_float i mul gr.pi div 1800.0], 0.0
+        start = kr.launch 0.0, 0.006, 0.0, 1.0, 0.02
+        fast = kr.integrate start, 0.0, 1.0, true, 0.125
+        ref = kr.integrate start, 0.0, 1.0, true, 0.0078125
+        if [ref.radius gt 0.0] [ hits = hits add 1 ]
+        if [[fast.radius gt 0.0] ne [ref.radius gt 0.0]] [ mismatch = mismatch add 1 ]
+        i = i add 1
+    ]
+    check [hits eq 17 and mismatch eq 0], 'equatorial disk band persists in direct rays at 16x finer step'
+    = 0
+]
+
+fn reference_checks [] int [
+    kr.set_spin 0.9
+    float ci = m.cos [65.0 mul gr.pi div 180.0]
+    float si = m.sin [65.0 mul gr.pi div 180.0]
+    int i = 0
+    int wrong = 0
+    int count = 0
+    float total = 0.0
+    float worst = 0.0
+    int pixel_error = 0
+    while [i lt 2304] [
+        int x = i mod 64
+        int y = i div 64
+        float a = [m.to_float x sub 31.5] mul 0.625
+        float b = [17.5 sub m.to_float y] mul 0.625
+        kr.Ray ray = kr.trace a, b, ci, si, true, 0.055
+        float ref = reference.radius x, y
+        if [[ray.radius gt 0.0] ne [ref gt 0.0]] [ wrong = wrong add 1 ]
+        if [ray.radius gt 0.0 and ref gt 0.0] [
+            float diff = m.fabs [ray.radius sub ref]
+            worst = m.max worst, diff
+            total = total add diff mul diff
+            count = count add 1
+        ]
+        int pixel = [ray.radius mul 255.0 div 36.0 add 0.5] as int
+        int expected = [ref mul 255.0 div 36.0 add 0.5] as int
+        if [pixel ne expected] [ pixel_error = pixel_error add 1 ]
+        i = i add 1
+    ]
+    float rms = m.sqrt [total div m.max 1.0, [m.to_float count]]
+    io.print 'kgeo 64x36  hit disagreements [wrong]  differing radius pixels [pixel_error]  shared hits [count]  radius RMS [rms]  max [worst]'
+    check [wrong le 2 and pixel_error le 10 and count ge 2218 and rms lt 0.01], 'kgeo radius image and crossing mask'
+    kr.set_spin 0.0
+    = 0
+]
+
+fn fluid_checks [] int [
+    kr.set_spin 0.9
+    gas.configure 0.9, 2
+    gas.Cell c = gas.cell 16.0, 0.0
+    gas.Cell above = gas.cell 16.0, 0.1
+    gas.Cell outside = gas.cell 30.0, 0.0
+    check [above.density gt 0.0 and above.density lt c.density and outside.density eq 0.0], 'finite vertical thickness and outer surface'
+    check [m.fabs [2.0 mul c.pressure div c.field2 sub 10.0] lt 0.000001 and m.fabs [c.omega sub kr.omega 16.0] lt 0.0000001], 'central plasma beta and circular velocity'
+    gas.configure 0.9, 3
+    gas.Cell strong = gas.cell 16.0, 0.0
+    check [strong.field2 gt c.field2 and strong.pressure lt c.pressure and m.fabs [strong.pressure add 0.5 mul strong.field2 sub c.pressure sub 0.5 mul c.field2] lt 0.000001], 'magnetic pressure supports the torus'
+    gas.begin []
+    gas.slab 7000.0, 1.0, 1.0, 2.0
+    float first = gas.intensity 3
+    check [first gt 0.0 and gas.transmission 0 gt gas.transmission 8], 'frequency dependent absorption'
+    gas.begin []
+    gas.slab 7000.0, 1.0, 1.0, 1.0
+    gas.slab 7000.0, 1.0, 1.0, 1.0
+    check [m.fabs [gas.intensity 3 sub first] lt 0.0000001], 'isothermal transfer invariant under slab splitting'
+    gas.color 0, 1.0
+    gas.configure 0.0, 0
+    kr.set_spin 0.0
+    = 0
+]
+
+# Independent integration in t, r = 1 + b cosh(t). dl/dt = r.
+# Evaluate the circumferential derivative by finite differences.
+fn reference_height [float q] float [
+    float b = kr.horizon sub 1.0
+    float u = 1.0 add q mul q div b
+    float end = m.log [u add m.sqrt [u mul u sub 1.0]]
+    float h = end div 8192.0
+    float sum = 0.0
+    int i = 0
+    while [i lt 8192] [
+        float e = m.exp [[m.to_float i add 0.5] mul h]
+        float r = 1.0 add 0.5 mul b mul [e add 1.0 div e]
+        float dr = 0.5 mul b mul [e sub 1.0 div e]
+        float slope = [[funnel.radius [r add 0.00001]] sub [funnel.radius [r sub 0.00001]]] div 0.00002
+        sum = sum add h mul m.sqrt [r mul r sub slope mul slope mul dr mul dr]
+        i = i add 1
+    ]
+    = sum
+]
+
+fn geometry_checks [] int [
+    float max_gap = 0.0
+    float max_height = 0.0
+    float max_reverse = 0.0
+    float first = 0.0
+    int i = 0 sub 19
+    while [i le 19] [
+        kr.set_spin [m.to_float i div 20.0]
+        float z = 0.0
+        float q = 0.0
+        int j = 1
+        while [j le 208] [
+            float target = m.to_float j mul 0.125
+            float next = funnel.advance q, target
+            z = z add funnel.rise q, next
+            q = next
+            float r = kr.horizon add q mul q
+            float d = m.sqrt [m.max 0.0, [r mul r sub 2.0 mul r add kr.a mul kr.a]]
+            float distance = d add m.log [[r sub 1.0 add d] div [kr.horizon sub 1.0]]
+            max_gap = m.max max_gap, [m.fabs [distance sub target]]
+            if [j eq 8 or j eq 96 or j eq 208] [
+                max_height = m.max max_height, [m.fabs [z sub reference_height q]]
+            ]
+            j = j add 1
+        ]
+        if [i eq 0 sub 19] [ first = z ]
+        if [i eq 19] [ max_reverse = m.fabs [first sub z] ]
+        i = i add 1
+    ]
+    io.print 'Embedding 39 spins  max distance error [max_gap]  max sampled height error [max_height] rg'
+    check [max_gap lt 0.000000001], 'proper distance from the rim for every mesh row'
+    check [max_height lt 0.000001], 'embedding versus independent hyperbolic quadrature'
+    check [max_reverse lt 0.0000000001], 'spin reversal leaves spatial embedding unchanged'
+    kr.set_spin 0.9
+    float r = 6.0
+    space.Position p = space.position r, 0.8, 0.0, 0.6, 0.0, kr.a, kr.horizon, false
+    space.Position v = space.position r, 0.8, 0.0, 0.6, [space.twist r, kr.a, kr.horizon], kr.a, kr.horizon, true
+    float ellipsoid = [p.x mul p.x add p.y mul p.y] div [r mul r add kr.a mul kr.a] add p.z mul p.z div [r mul r]
+    check [m.fabs [ellipsoid sub 1.0] lt 0.00000001], 'Kerr-Schild constant-r spheroid'
+    check [m.fabs [v.x sub p.x] add m.fabs [v.y sub p.y] lt 0.0000001], 'same lattice point in both azimuth conventions'
+    # Independent quadrature of a/Delta from infinity, u=1/r.
+    float rotation = 0.0
+    int n = 0
+    while [n lt 4096] [
+        float u = [m.to_float n add 0.5] div [4096.0 mul r]
+        rotation = rotation sub kr.a div [[1.0 sub 2.0 mul u add kr.a mul kr.a mul u mul u] mul r mul 4096.0]
+        n = n add 1
+    ]
+    check [m.fabs [rotation sub space.twist r, kr.a, kr.horizon] lt 0.00000001], 'ingoing azimuth versus integrated a/Delta'
+    float error = 0.0
+    int sample = 0 sub 2048
+    while [sample le 2048] [
+        float angle = m.to_float sample div 128.0
+        space.Position point = space.position 24.0, 1.0, 0.0, 0.0, angle, kr.a, kr.horizon, true
+        float dx = point.x sub [24.0 mul m.cos angle sub kr.a mul m.sin angle]
+        float dy = point.y sub [24.0 mul m.sin angle add kr.a mul m.cos angle]
+        error = m.max error, [[m.fabs dx] add m.fabs dy]
+        sample = sample add 1
+    ]
+    check [error lt 0.000000000001], 'grid rotation agrees with direct trig across signed azimuths'
+    float across = space.distance2 [0.0 sub 16.3], 8.0, 0.6, 0.0
+    check [across lt 0.000000000001], 'grid chord intersects negative coordinate plane'
+    float parallel = space.distance2 4.03, 7.96, 0.0, 0.0
+    check [m.fabs [parallel sub 0.0025] lt 0.00000001], 'parallel ray resolves wire distance'
+    kr.set_spin 0.0
+    space.configure 2, false
+    kr.trace 0.0, 0.0, 1.0, 0.0, false, 0.055
+    check [space.brightness gt 0.7], 'polar radial ray runs along the axial grid wire'
+    kr.integrate [kr.Launch [0.0, 0.0, 0.0, 0.0, 0.0]], 1.0, 0.0, false, 0.055
+    check [space.brightness eq 0.0], 'rejected ray does not reuse its neighbor wire'
+    space.configure 1, false
+    check [not space.tracing], 'orbital embedding does not alter the geodesics'
+    space.configure 1, true
+    check [space.overlay and space.tracing and not space.isolated], 'first grid keeps the scene in free fall'
+    kr.set_spin 0.9
+    kr.frame true, gr.pi, 0.0
+    # A principal null ray has fixed ingoing azimuth. At psi=0 it
+    # meets the y-directed wire x=4, z=0 on its way to infinity.
+    kr.Launch path = kr.Launch [0.0 sub kr.a, 0.0, 4.0, 0.0 sub 1.0, 1.0]
+    kr.Ray sky = kr.integrate path, 0.0, 1.0, true, 0.055
+    check [space.brightness gt 0.7 and m.fabs [sky.sx sub 1.0] lt 0.001], 'grid and sky on one ray through both horizons'
+    kr.frame true, gr.pi, [gr.pi mul 0.5]
+    kr.Ray rotated = kr.integrate path, 0.0, 1.0, true, 0.125
+    check [space.brightness gt 0.7 and m.fabs [rotated.sy sub 1.0] lt 0.001], 'motion grid follows ingoing azimuth'
+    space.configure 2, true
+    check [space.isolated and not space.overlay], 'second grid isolates the lattice during a fall'
+    space.configure 3, true
+    check [not space.tracing and space.brightness eq 0.0], 'celestial grid clears previous lattice samples'
+    kr.frame false, 0.0, 0.0
+    space.configure 0, false
+    kr.set_spin 0.0
+    = 0
+]

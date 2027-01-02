@@ -1,0 +1,189 @@
+fn load_match_target [int unused] str [
+    # Complex targets are grouped so the following '[' remains the match body
+    # delimiter instead of being mistaken for array indexing.
+    if [str.eq g_kind, 'lb'] [
+        next_tok 0
+        str grouped = parse_expr 0
+        str grouped_type = g_expr_type
+        str grouped_addr = g_expr_addr
+        expect_kind 'rb'
+        g_expr_type = grouped_type
+        g_expr_addr = grouped_addr
+        = grouped
+    ]
+
+    if [str.eq g_kind, 'int' or str.eq g_kind, 'float' or str.eq g_kind, 'str' or str.eq g_kind, 'minus' or str.eq g_kind, 'amp'] [
+        = parse_primary 0
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'true'] [ = parse_primary 0 ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'false'] [ = parse_primary 0 ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'null'] [ = parse_primary 0 ]
+
+    # Preserve the compact `match name [...]` spelling for a simple local or
+    # global. More complex expressions use the grouped form above.
+    if [str.eq g_kind, 'id'] [
+        str name = g_text
+        next_tok 0
+        str typ = local_type name
+        if [str.eq typ, ''] [
+            str msg = str.concat 'unknown match target: ', name
+            fail_prev msg
+            g_expr_type = 'int'
+            g_expr_addr = ''
+            = '0'
+        ]
+        str addr = local_addr name
+        if [str.starts typ, 'arr '] [
+            g_expr_type = typ
+            g_expr_addr = addr
+            = addr
+        ]
+        str loaded = ir_load typ, addr
+        g_expr_type = typ
+        g_expr_addr = addr
+        = loaded
+    ]
+    fail 'unsupported match target'
+    g_expr_type = 'int'
+    g_expr_addr = ''
+    = '0'
+]
+
+fn append_text [str acc, str value] str [
+    str args = ''
+    args = ir_args_add args, 0, 'str', acc
+    args = ir_args_add args, 1, 'str', value
+    = ir_call 'str', 'str.concat', args, 2
+]
+
+# Converts a printable value to str: str, int, char, bool or float.
+fn text_for_value [str loaded, str typ, bool printing] str [
+    if [str.eq typ, 'str'] [ = loaded ]
+    if [str.eq typ, 'int' or str.eq typ, 'char' or str.eq typ, 'bool'] [
+        str iv = intify loaded, typ
+        str args = ''
+        args = ir_args_add args, 0, 'int', iv
+        = ir_call 'str', 'int.str', args, 1
+    ]
+    if [str.eq typ, 'long'] [ = wide1 'long.str', 'str', 'long', loaded ]
+    if [str.eq typ, 'f32'] [
+        str widened = from_wide loaded, 'f32', 'float'
+        = wide1 'float.str', 'str', 'float', widened
+    ]
+    if [str.eq typ, 'float'] [
+        str args = ''
+        args = ir_args_add args, 0, 'float', loaded
+        = ir_call 'str', 'float.str', args, 1
+    ]
+    if [printing] [ fail_prev str.concat 'io.print cannot print a value of type ', typ ]
+    else [
+        str msg = str.concat 'cannot put a value of type ', typ
+        fail_prev str.concat msg, ' in a string; write \\[ for a plain bracket'
+    ]
+    = ir_string_const ''
+]
+
+# A copy of the current string token's text with '[' where the source has \[ and a dot
+# everywhere else. The lexer has already dropped the backslashes.
+fn escaped_brackets [int unused] str [
+    str marks = ''
+    int i = g_tok_start add 1
+    while [i lt g_tok_end sub 1] [
+        int mark = 46
+        if [bytes.at g_src_bytes, i eq 92] [
+            i = i add 1
+            if [bytes.at g_src_bytes, i eq 91] [ mark = 91 ]
+        ]
+        marks = append_char marks, mark
+        i = i add 1
+    ]
+    = marks
+]
+
+fn is_plain_name [str name] int [
+    int n = str.len name
+    if [n eq 0] [ = 0 ]
+    int i = 0
+    while [i lt n] [
+        int c = str.at name, i
+        bool letter = [c ge 65 and c le 90] or [c ge 97 and c le 122] or c eq 95
+        bool digit = c ge 48 and c le 57
+        if [not letter and [i eq 0 or not digit]] [ = 0 ]
+        i = i add 1
+    ]
+    = 1
+]
+
+# Parse a string token and put variables in place of their names in brackets. In
+# io.print every bracket has to name a variable. Elsewhere brackets that do not are text,
+# because strings such as '[package]' are common there. \[ is text everywhere.
+fn parse_string_text [bool printing] str [
+    str text = g_text
+    int n = str.len text
+    int i = 0
+    # Plain literals need neither a temporary empty string nor a heap copy.
+    while [i lt n and str.at text, i ne 91] [ i = i add 1 ]
+    if [i eq n] [
+        next_tok 0
+        = ir_string_const text
+    ]
+    str escaped = escaped_brackets 0
+    next_tok 0
+    str out = ''
+    int segment = 0
+
+    while [i lt n] [
+        if [str.at text, i ne 91 or str.at escaped, i eq 91] [
+            i = i add 1
+            continue
+        ]
+        int close = i add 1
+        while [close lt n and str.at text, close ne 93] [ close = close add 1 ]
+        str name = str.slice text, [i add 1], close
+        str typ = ''
+        if [printing] [
+            if [close ge n] [
+                fail_prev 'unterminated io.print interpolation'
+                = ir_string_const ''
+            ]
+            typ = local_type name
+            if [str.eq typ, ''] [
+                fail_prev str.concat 'unknown io.print interpolation name: ', name
+                = ir_string_const ''
+            ]
+        ]
+        else [
+            if [close lt n and is_plain_name name] [ typ = local_type name ]
+            if [str.eq typ, ''] [
+                i = i add 1
+                continue
+            ]
+        ]
+        if [str.eq out, ''] [ out = ir_string_const '' ]
+        if [i gt segment] [
+            str literal = str.slice text, segment, i
+            out = append_text out, ir_string_const literal
+        ]
+        str loaded = ir_load typ, local_addr name
+        str value = text_for_value loaded, typ, printing
+        out = append_text out, value
+        i = close add 1
+        segment = i
+    ]
+
+    if [segment eq 0] [ = ir_string_const text ]
+    if [segment lt n] [
+        str tail = str.slice text, segment, n
+        out = append_text out, ir_string_const tail
+    ]
+    = out
+]
+
+fn emit_print_stmt [int unused] int [
+    expect_id 'io'
+    expect_kind 'dot'
+    expect_id 'print'
+    if [str.eq g_kind, 'str'] [ = ir_print_line parse_string_text true ]
+    str value = parse_expr 0
+    = ir_print_line text_for_value value, g_expr_type, true
+]

@@ -1,0 +1,16 @@
+fn release [ptr int p] int [
+    sys.free p
+    = 0
+]
+fn make [int n] ptr int [
+    ptr int p = sys.alloc n
+    p[0] = n
+    = p
+]
+fn main [] int [
+    ptr int a = make 1
+    ptr int b = make 2
+    release a
+    release b
+    = 0
+]

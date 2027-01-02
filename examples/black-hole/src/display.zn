@@ -1,0 +1,265 @@
+# Optional fixed-function OpenGL presentation. No generated shader code.
+link 'GL'
+use 'zinc-x11' as x11
+use './ink' as ink
+use './render' as render
+# sbc:borrow
+extern fn memcpy [ptr int dest, ptr int data, long size] ptr int
+# sbc:borrow
+extern fn memset [ptr int dest, int value, long size] ptr int
+extern fn glBindTexture [int target, int texture] int
+extern fn glBlendFunc [int src, int dst] int
+# sbc:borrow
+extern fn XDefaultScreen [ptr char d] int
+# sbc:borrow
+extern fn XDefaultVisual [ptr char d, int screen] ptr char
+# sbc:borrow
+extern fn XVisualIDFromVisual [ptr char visual] long
+# sbc:new
+extern fn XGetVisualInfo [ptr char d, long mask, ptr int hint, ptr int count] ptr char
+extern fn XFree [ptr char data] int
+# sbc:handle
+extern fn glXCreateContext [ptr char d, ptr char visual, ptr char share, int direct] ptr char
+# sbc:borrow
+extern fn glXMakeCurrent [ptr char d, long window, ptr char context] int
+extern fn glXDestroyContext [ptr char d, ptr char context] int
+# sbc:borrow
+extern fn glXSwapBuffers [ptr char d, long window] int
+# sbc:borrow
+extern fn glXGetConfig [ptr char d, ptr char visual, int flag, ptr int out] int
+extern fn glGetString [int property] str
+extern fn glGetError [] int
+extern fn glClear [int mask] int
+# sbc:keep
+extern fn XCreateImage [ptr char d, ptr char visual, int depth, int format, int offset, ptr int data, int w, int h, int pad, int pitch] ptr char
+extern fn XDestroyImage [ptr char image] int
+# sbc:borrow
+extern fn XDefaultDepth [ptr char d, int screen] int
+# sbc:borrow
+extern fn XDefaultGC [ptr char d, int screen] ptr char
+# sbc:borrow
+extern fn XPutImage [ptr char d, long win, ptr char gc, ptr char image, int sx, int sy, int dx, int dy, int w, int h] int
+# sbc:borrow
+extern fn XClearWindow [ptr char d, long win] int
+# sbc:borrow
+extern fn XFlush [ptr char d] int
+extern fn glViewport [int x, int y, int w, int h] int
+extern fn glEnable [int cap] int
+extern fn glDisable [int cap] int
+extern fn glTexParameteri [int target, int key, int value] int
+# sbc:borrow
+extern fn glTexImage2D [int target, int level, int internal, int w, int h, int border, int format, int kind, ptr int data] int
+# sbc:borrow
+extern fn glTexSubImage2D [int target, int level, int x, int y, int w, int h, int format, int kind, ptr int data] int
+extern fn glBegin [int primitive] int
+extern fn glTexCoord2i [int s, int t] int
+extern fn glVertex2i [int x, int y] int
+extern fn glEnd [] int
+
+ptr char context = null
+ptr int layer = null
+pub fn active [] bool [ = context ne null ]
+
+ptr char resized = null
+ptr int scaled = null
+int last_w = 0
+int last_h = 0
+int fit_w = 1280
+int fit_h = 720
+
+# sbc:trust
+fn discard [] int [
+    if [resized] [ XDestroyImage resized ]
+    resized = null
+    scaled = null
+    = 0
+]
+
+pub fn release [] int [
+    discard []
+    if [context] [
+        glXMakeCurrent [x11.native_display []], 0, null
+        # sbc:trust
+        glXDestroyContext [x11.native_display []], context
+        context = null
+    ]
+    = 0
+]
+
+pub fn enable [] int [
+    ptr char d = x11.native_display []
+    if [not d] [ = 0 ]
+    ptr int hint = sys.alloc 16
+    ptr int count = sys.alloc 1
+    if [not hint or not count] [ = 0 ]
+    hint[3] = 0
+    hint[2] = XVisualIDFromVisual [XDefaultVisual d, [XDefaultScreen d]]
+    ptr char visual = XGetVisualInfo d, 1, hint, count
+    sys.free hint
+    if [visual] [
+        if [glXGetConfig d, visual, 5, count eq 0 and count[0] ne 0] [
+            context = glXCreateContext d, visual, null, 1
+        ]
+        # sbc:trust
+        XFree visual
+    ]
+    sys.free count
+    if [not context] [ = 0 ]
+    if [not glXMakeCurrent d, [x11.native_window []], context] [ = release [] ]
+    glViewport 0, 0, [x11.width []], [x11.height []]
+    glDisable 3024
+    glEnable 3553
+    # Linear sampling at pixel centers matches the CPU quarter weights.
+    glBindTexture 3553, 1
+    glTexParameteri 3553, 10241, 9729
+    glTexParameteri 3553, 10240, 9729
+    glTexParameteri 3553, 10242, 33071
+    glTexParameteri 3553, 10243, 33071
+    glTexImage2D 3553, 0, 32849, [x11.width [] div 2], [x11.height [] div 2], 0, 32993, 5121, null
+    glBindTexture 3553, 2
+    glTexParameteri 3553, 10241, 9729
+    glTexParameteri 3553, 10240, 9729
+    glTexParameteri 3553, 10242, 33071
+    glTexParameteri 3553, 10243, 33071
+    glTexImage2D 3553, 0, 32856, [x11.width []], [x11.height []], 0, 32993, 5121, null
+    if [glGetError [] ne 0] [ = release [] ]
+    str renderer = glGetString 7937
+    io.print 'OpenGL presentation on [renderer]'
+    = 1
+]
+
+pub fn prepare [bool allow_scale] int [
+    layer = render.scale_layer [allow_scale and context ne null]
+    ink.overlay [layer ne null]
+    if [layer] [ memset [x11.pixels []], 0, [x11.width [] mul x11.height [] mul 4] ]
+    = 0
+]
+
+# Capture on demand, without reading back from a possibly obscured window.
+pub fn capture [] ptr int [
+    ptr int pixels = x11.pixels []
+    if [not layer] [ = pixels ]
+    int size = x11.width [] mul x11.height []
+    ptr int copy = sys.alloc size
+    if [not copy] [ = null ]
+    render.expand copy, layer, [x11.width [] div 2], [x11.height [] div 2]
+    int i = 0
+    while [i lt size] [
+        if [pixels[i] lt 0] [ copy[i] = pixels[i] band 16777215 ]
+        i = i add 1
+    ]
+    = copy
+]
+
+fn quad [] int [
+    glBegin 7
+    glTexCoord2i 0, 0
+    glVertex2i [0 sub 1], 1
+    glTexCoord2i 1, 0
+    glVertex2i 1, 1
+    glTexCoord2i 1, 1
+    glVertex2i 1, [0 sub 1]
+    glTexCoord2i 0, 1
+    glVertex2i [0 sub 1], [0 sub 1]
+    glEnd []
+    = 0
+]
+
+# Keep the optical sensor and HUD in one coordinate system. Resize
+# only the final composited frame, never the workers' shared maps.
+fn mix [int a, int b, int t] int [
+    int rb = [a band 16711935] mul [256 sub t] add [b band 16711935] mul t
+    int g = [a band 65280] mul [256 sub t] add [b band 65280] mul t
+    = [[rb shr 8] band 16711935] bor [[g shr 8] band 65280]
+]
+
+fn software [int left, int top] int [
+    if [fit_w eq 1280 and fit_h eq 720 and left eq 0 and top eq 0] [ = x11.present [] ]
+    ptr char d = x11.native_display []
+    int screen = XDefaultScreen d
+    if [not resized] [
+        scaled = sys.alloc [fit_w mul fit_h]
+        if [not scaled] [ = 0 ]
+        resized = XCreateImage d, [XDefaultVisual d, screen], [XDefaultDepth d, screen], 2, 0, scaled, fit_w, fit_h, 32, 0
+        if [not resized] [
+            # sbc:trust
+            sys.free scaled
+            scaled = null
+            = 0
+        ]
+    ]
+    ptr int src = x11.pixels []
+    int step = 83886080 div fit_w
+    int j = 0
+    int pos = 0
+    while [j lt fit_h] [
+        int v = [j mul 2 add 1] mul 92160 div fit_h sub 128
+        if [v lt 0] [ v = 0 ]
+        if [v gt 184063] [ v = 184063 ]
+        int row = [v shr 8] mul 1280
+        int u = step div 2 sub 32768
+        int end = pos add fit_w
+        while [pos lt end] [
+            int x = u
+            if [x lt 0] [ x = 0 ]
+            if [x gt 83820543] [ x = 83820543 ]
+            int k = row add [x shr 16]
+            int t = [x shr 8] band 255
+            scaled[pos] = mix [mix src[k], src[k add 1], t], [mix src[k add 1280], src[k add 1281], t], [v band 255]
+            pos = pos add 1
+            u = u add step
+        ]
+        j = j add 1
+    ]
+    XPutImage d, [x11.native_window []], [XDefaultGC d, screen], resized, 0, 0, left, top, fit_w, fit_h
+    XFlush d
+    = 1
+]
+
+pub fn present [] int [
+    int w = x11.window_width []
+    int h = x11.window_height []
+    if [w ne last_w or h ne last_h] [
+        discard []
+        last_w = w
+        last_h = h
+        fit_w = w
+        if [fit_w mul 9 gt h mul 16] [ fit_w = h mul 16 div 9 ]
+        if [not context and fit_w gt 3840] [ fit_w = 3840 ]
+        fit_h = fit_w mul 9 div 16
+        if [fit_h lt 1] [ fit_h = 1 ]
+        if [not context] [ XClearWindow [x11.native_display []], [x11.native_window []] ]
+    ]
+    int left = [w sub fit_w] div 2
+    int top = [h sub fit_h] div 2
+    if [not context] [ = software left, top ]
+    glViewport left, [h sub top sub fit_h], fit_w, fit_h
+    if [w ne fit_w or h ne fit_h] [ glClear 16384 ]
+    if [layer] [
+        glBindTexture 3553, 1
+        glTexSubImage2D 3553, 0, 0, 0, [x11.width [] div 2], [x11.height [] div 2], 32993, 5121, layer
+        quad []
+        glEnable 3042
+        glBlendFunc 770, 771
+    ]
+    glBindTexture 3553, 2
+    glTexSubImage2D 3553, 0, 0, 0, [x11.width []], [x11.height []], 32993, 5121, [x11.pixels []]
+    quad []
+    glDisable 3042
+    if [glGetError [] ne 0] [
+        if [layer] [
+            ptr int copy = capture []
+            if [copy] [
+                memcpy [x11.pixels []], copy, [x11.width [] mul x11.height [] mul 4]
+                # sbc:trust
+                sys.free copy
+            ]
+            layer = null
+        ]
+        release []
+        last_w = 0
+        = x11.present []
+    ]
+    glXSwapBuffers [x11.native_display []], [x11.native_window []]
+    = 1
+]

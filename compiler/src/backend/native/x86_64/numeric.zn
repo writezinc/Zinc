@@ -1,0 +1,109 @@
+# A decimal significand of up to 15 digits and powers of ten through
+# 10^15 are exact doubles. Round once, at the final division. Reject
+# longer literals until a general decimal converter is available.
+fn native_float_literal [str text, bool global] int [
+    float magnitude = 0.0
+    float scale = 1.0
+    int digits = 0
+    int decimals = 0
+    bool fraction = false
+    int i = 0
+    bool negative = str.at text, 0 eq 45
+    if [negative] [ i = 1 ]
+    while [i lt str.len text] [
+        int ch = str.at text, i
+        if [ch eq 46 and not fraction] [ fraction = true ]
+        else [
+            if [ch lt 48 or ch gt 57] [ = native_reject 'invalid float literal' ]
+            if [digits or ch ne 48] [ digits = digits add 1 ]
+            if [fraction] [
+                decimals = decimals add 1
+                scale = scale mul 10.0
+            ]
+            if [digits gt 15 or decimals gt 15] [ = native_reject 'float literal exceeds 15 significant or fractional digits' ]
+            magnitude = magnitude mul 10.0 add [ch sub 48]
+        ]
+        i = i add 1
+    ]
+    ptr float storage = sys.alloc 1
+    if [not storage] [ = native_reject 'could not allocate float literal' ]
+    storage[0] = magnitude div scale
+    # The compiler host and x86-64 target both use little-endian binary64.
+    ptr int halves = storage as ptr int
+    int low = halves[0]
+    int high = halves[1]
+    sys.free storage
+    if [negative] [ high = high bxor [1 shl 31] ]
+    if [global] [
+        native_data_i32 low
+        = native_data_i32 high
+    ]
+    native_emit_bytes g_native_code, '72|184'
+    native_i32 g_native_code, low
+    = native_i32 g_native_code, high
+]
+
+fn native_float_bits [bytes code, str value] int [
+    if [native_find_slot value ge 0] [ = native_load_pointer code, value, 0 ]
+    = native_float_literal value, false
+]
+
+# Standalone calls carry binary64 bits in the same eight-byte slots as
+# pointers. Only arithmetic uses XMM registers. SCG remains integer-only.
+fn native_lower_float [bytes code, str op, str out, str kind, str left, str right] int [
+    if [str.eq op, 'int_to_float' or str.eq op, 'bool_to_float'] [
+        native_load code, kind, 0
+        native_emit_bytes code, '242|15|42|192|102|72|15|126|192'
+        = native_store_rax code, out
+    ]
+    if [str.eq op, 'float_to_int' or str.eq op, 'truthy_float'] [
+        native_float_bits code, kind
+        if [str.eq op, 'float_to_int'] [
+            native_emit_bytes code, '102|72|15|110|192|242|15|44|192'
+        ] else [
+            # Ignore the sign bit. Both signed zeros are false and NaN is true.
+            native_emit_bytes code, '72|209|224|15|149|192|15|182|192'
+        ]
+        = native_store_eax code, out
+    ]
+    native_float_bits code, left
+    native_emit_bytes code, '102|72|15|110|192'
+    native_float_bits code, right
+    native_emit_bytes code, '102|72|15|110|200'
+    if [str.eq op, 'arith_float'] [
+        if [g_native_cc and str.eq kind, 'mod'] [
+            if [g_native_windows] [ win_call code, 'fmod' ]
+            else [ native_cc_call code, 'fmod' ]
+            native_emit_bytes code, '102|72|15|126|192'
+            = native_store_rax code, out
+        ]
+        int opcode = 0
+        if [str.eq kind, 'add'] [ opcode = 88 ]
+        if [str.eq kind, 'sub'] [ opcode = 92 ]
+        if [str.eq kind, 'mul'] [ opcode = 89 ]
+        if [str.eq kind, 'div'] [ opcode = 94 ]
+        if [not opcode] [ = native_reject str.concat 'unsupported float operation: ', kind ]
+        native_emit_bytes code, '242|15'
+        native_byte code, opcode
+        native_emit_bytes code, '193|102|72|15|126|192'
+        = native_store_rax code, out
+    ]
+    # cmpsd predicates EQ_OQ, LT_OS, LE_OS and NEQ_UQ. Reverse the
+    # operands for greater comparisons so unordered comparisons stay false.
+    int predicate = 0
+    if [str.eq kind, 'ne'] [ predicate = 4 ]
+    if [str.eq kind, 'lt' or str.eq kind, 'gt'] [ predicate = 1 ]
+    if [str.eq kind, 'le' or str.eq kind, 'ge'] [ predicate = 2 ]
+    native_emit_bytes code, '242|15|194'
+    if [str.eq kind, 'gt' or str.eq kind, 'ge'] [
+        native_byte code, 200
+        native_byte code, predicate
+        native_emit_bytes code, '102|15|126|200'
+    ] else [
+        native_byte code, 193
+        native_byte code, predicate
+        native_emit_bytes code, '102|15|126|192'
+    ]
+    native_emit_bytes code, '131|224|1'
+    = native_store_eax code, out
+]

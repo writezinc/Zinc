@@ -1,0 +1,243 @@
+# Linux/glibc executable and runtime linker. Calls target six-byte RIP-relative jumps
+# through a GOT populated at startup with R_X86_64_GLOB_DAT relocations.
+bool g_native_dynamic = false
+
+fn dynamic_start [] int [
+    # Pass rtld_fini, argc, argv and stack_end to __libc_start_main.
+    # The Zinc main function follows the call and halt instruction.
+    native_emit_bytes g_native_code, '49|237|73|137|209|94|72|137|226|72|131|228|240|80|84|69|49|192|49|201|72|141|61|6|0|0|0'
+    native_cc_call g_native_code, '__libc_start_main'
+    = native_byte g_native_code, 244
+]
+
+fn dynamic_header [bytes image, int index, int kind, int flags, int offset, int size, int align] int [
+    int at = 64 add [index mul 56]
+    native_elf_segment image, at, flags, offset, size
+    if [g_native_runtime] [
+        # ET_DYN virtual addresses are relative to the loader's base.
+        object_u image, [at add 16], offset, 8
+        object_u image, [at add 24], offset, 8
+    ]
+    object_u image, at, kind, 4
+    object_u image, [at add 48], align, 8
+    = 1
+]
+
+fn dynamic_tag [bytes image, int table, int index, int tag, int value] int [
+    int at = table add [index mul 16]
+    object_u image, at, tag, 8
+    = object_u image, [at add 8], value, 8
+]
+
+# Keep the shared runtime usable by standard ELF tools and external C
+# callers. Its section headers and section names live outside both LOADs.
+fn dynamic_section [bytes image, int sh, int index, str name, int kind, int flags, int offset, int size, int link, int info, int align, int width] int [
+    int header = sh add [index mul 64]
+    int label = index mul 16
+    object_string image, [sh add 640 add label], name
+    object_section image, header, label, kind, flags, offset, size, link, info, align, width
+    if [flags] [ object_u image, [header add 16], offset, 8 ]
+    = 1
+]
+
+fn dynamic_sections [bytes image, int sh, int symbols, int rela, int hash, int strings, int size, int rw, int got, int payload, int m] int [
+    object_u image, 40, sh, 8
+    object_u image, 58, 64, 2
+    object_u image, 60, 10, 2
+    object_u image, 62, 9, 2
+    dynamic_section image, sh, 1, '.text', 1, 6, 512, [symbols sub 512], 0, 0, 16, 0
+    dynamic_section image, sh, 2, '.dynsym', 11, 2, symbols, [rela sub symbols], 5, 1, 8, 24
+    dynamic_section image, sh, 3, '.rela.dyn', 4, 2, rela, [hash sub rela], 2, 0, 8, 24
+    dynamic_section image, sh, 4, '.hash', 5, 2, hash, [strings sub hash], 2, 0, 8, 4
+    dynamic_section image, sh, 5, '.dynstr', 3, 2, strings, size, 0, 0, 1, 0
+    dynamic_section image, sh, 6, '.dynamic', 6, 3, rw, 256, 5, 0, 8, 16
+    dynamic_section image, sh, 7, '.got', 1, 3, got, [payload sub got], 0, 0, 8, 8
+    dynamic_section image, sh, 8, '.data', 1, 3, payload, m, 0, 0, 8, 0
+    = dynamic_section image, sh, 9, '.shstrtab', 3, 0, [sh add 640], 160, 0, 0, 1, 0
+]
+
+fn dynamic_write [str output, bytes code, bytes data, str root] int [
+    if [g_native_network or str.len g_native_link_args or str.len g_link_libs] [
+        = native_reject 'networking and extra libraries require native-ld or native-cc'
+    ]
+    str runtime = ''
+    if [not g_native_runtime] [
+        if [str.eq root, '.'] [ root = fs.cwd [] ]
+        if [not str.starts root, '/'] [ = native_reject 'native-dynamic requires an absolute ZINC_ROOT' ]
+        # The loader expands tokens such as $ORIGIN even in DT_NEEDED.
+        int i = 0
+        while [i lt str.len root] [
+            if [str.at root, i eq 36] [ = native_reject 'dynamic runtime path cannot contain a dollar sign' ]
+            i = i add 1
+        ]
+        runtime = str.concat root, '/build/libzinc-native.so'
+        if [not fs.exists runtime] [ = native_reject 'run make native-shared-runtime first' ]
+    ]
+    if [g_native_runtime] [
+        # Only libc is loaded by the shared runtime. Reject unresolved
+        # dependencies before publishing the library used by the compiler.
+        str allowed = 'calloc\nreallocarray\nfree\nstrlen\ngetenv\nfork\nexecvp\nsnprintf\n'
+        ptr NativeRelocation ref = g_native_relocations
+        while [ref] [
+            if [ref.kind eq 4 and str.len ref.name and not list_has_line allowed, ref.name] [
+                = native_reject str.concat 'unsupported shared runtime import: ', ref.name
+            ]
+            ref = ref.next
+        ]
+    ]
+    int n = bytes.len code
+    int m = bytes.len data
+    int count = g_native_symbols sub 3
+    int length = str.len runtime
+    int base = 4194304
+    int records = count
+    if [g_native_runtime] [
+        base = 0
+        ptr RuntimeExport entry = g_runtime_exports
+        while [entry] [
+            records = records sub 1
+            entry = entry.next
+        ]
+    ]
+    # Leave room for headers, alignment, addresses and per-symbol tables.
+    int room = 2143289344 sub 16384
+    if [n gt room or m gt [room sub n]] [ = native_reject 'dynamic program too large' ]
+    room = room sub n sub m
+    if [length gt room or g_native_names gt [room sub length]] [ = native_reject 'dynamic strings too large' ]
+    if [count gt [[room sub length sub g_native_names] div 72]] [ = native_reject 'dynamic symbol table too large' ]
+
+    if [g_native_runtime] [
+        room = room sub length sub g_native_names sub [count mul 72]
+        if [g_native_pointer_count gt [room div 24]] [ = native_reject 'too many runtime data relocations' ]
+        records = records add g_native_pointer_count
+    ]
+    int jumps = 512 add n
+    int symbols = object_align8 [jumps add [6 mul count]]
+    int rela = symbols add [24 mul [count add 1]]
+    int hash = rela add [24 mul records]
+    int strings = hash add [4 mul [count add 4]]
+    int size = 32 add length add g_native_names
+    int rw = [strings add size add 4095] band [0 sub 4096]
+    int got = rw add 256
+    int payload = [got add [8 mul count] add 4095] band [0 sub 4096]
+    int total = payload add m
+    int file_size = total
+    if [g_native_runtime] [ file_size = [object_align8 total] add 800 ]
+    bytes image = bytes.alloc file_size
+    if [not image] [ = native_reject 'cannot allocate dynamic executable' ]
+    object_u image, 0, 1179403647, 4
+    object_u image, 4, 65794, 4
+    if [g_native_runtime] [
+        object_u image, 16, 3, 2
+        dynamic_sections image, [object_align8 total], symbols, rela, hash, strings, size, rw, got, payload, m
+    ] else [
+        object_u image, 16, 2, 2
+        object_u image, 24, [base add 512 add g_native_entry_offset], 8
+    ]
+    object_u image, 18, 62, 2
+    object_u image, 20, 1, 4
+    object_u image, 32, 64, 8
+    object_u image, 52, 64, 2
+    object_u image, 54, 56, 2
+    object_u image, 56, 7, 2
+    dynamic_header image, 0, 6, 4, 64, 392, 8
+    # A shared library has no interpreter. Leave the PT_NULL slot zero.
+    if [not g_native_runtime] [
+        str loader = '/lib64/ld-linux-x86-64.so.2'
+        object_string image, 456, loader
+        dynamic_header image, 1, 3, 4, 456, [str.len loader add 1], 1
+    ]
+    dynamic_header image, 2, 1, 5, 0, rw, 4096
+    dynamic_header image, 3, 1, 6, rw, [total sub rw], 4096
+    dynamic_header image, 4, 2, 6, rw, 256, 8
+    dynamic_header image, 5, 1685382482, 4, rw, [payload sub rw], 1
+    dynamic_header image, 6, 1685382481, 6, 0, 0, 16
+    native_elf_copy image, 512, code
+    native_elf_copy image, payload, data
+
+    # A single SysV hash bucket chains only defined runtime functions.
+    object_u image, hash, 1, 4
+    object_u image, [hash add 4], [count add 1], 4
+    object_string image, [strings add 1], 'libc.so.6'
+    int cursor = 11
+    dynamic_tag image, rw, 0, 1, 1
+    dynamic_tag image, rw, 1, 4, [base add hash]
+    dynamic_tag image, rw, 2, 5, [base add strings]
+    dynamic_tag image, rw, 3, 10, size
+    dynamic_tag image, rw, 4, 6, [base add symbols]
+    dynamic_tag image, rw, 5, 11, 24
+    dynamic_tag image, rw, 6, 7, [base add rela]
+    dynamic_tag image, rw, 7, 8, [24 mul records]
+    dynamic_tag image, rw, 8, 9, 24
+    dynamic_tag image, rw, 9, 30, 8
+    if [not g_native_runtime] [
+        object_string image, [strings add 11], 'libm.so.6'
+        object_string image, [strings add 21], runtime
+        dynamic_tag image, rw, 10, 1, 11
+        dynamic_tag image, rw, 11, 1, 21
+        cursor = 22 add length
+    ]
+    int head = 0
+    ptr RuntimeExport export = g_runtime_exports
+    while [export] [
+        # ET_REL reserves three symbol indices. The dynamic table reserves
+        # only index zero. Export and import indices may be interleaved.
+        int index = export.index sub 2
+        int symbol = symbols add [24 mul index]
+        object_u image, symbol, cursor, 4
+        object_u image, [symbol add 4], 18, 1
+        object_u image, [symbol add 6], 1, 2
+        object_u image, [symbol add 8], [512 add export.offset], 8
+        object_string image, [strings add cursor], export.name
+        cursor = cursor add str.len export.name add 1
+        object_u image, [hash add 12 add [4 mul index]], head, 4
+        head = index
+        export = export.next
+    ]
+    object_u image, [hash add 8], head, 4
+    int rel = rela
+    ptr NativeRelocation item = g_native_relocations
+    while [item] [
+        int site = 512 add item.offset
+        if [item.kind eq 1] [
+            if [g_native_runtime] [
+                # R_X86_64_RELATIVE for absolute pointers in writable data.
+                object_u image, rel, [payload add item.offset], 8
+                object_u image, [rel add 8], 8, 4
+                object_u image, [rel add 16], [payload add item.addend], 8
+                rel = rel add 24
+            ] else [
+                object_u image, [payload add item.offset], [base add payload add item.addend], 8
+            ]
+        ] else [
+            int target = payload
+            if [item.kind eq 4] [
+                int id = item.symbol sub 3
+                target = jumps add [6 mul id]
+                if [str.len item.name] [
+                    int slot = got add [8 mul id]
+                    int sym = symbols add [24 mul [id add 1]]
+                    object_u image, target, 9727, 2
+                    object_u image, [target add 2], [slot sub target sub 6], 4
+                    object_u image, sym, cursor, 4
+                    bytes.set image, [sym add 4], 18
+                    object_string image, [strings add cursor], item.name
+                    cursor = cursor add str.len item.name add 1
+                    object_u image, rel, [base add slot], 8
+                    object_u image, [rel add 8], 6, 4
+                    object_u image, [rel add 12], [id add 1], 4
+                    rel = rel add 24
+                ]
+            ]
+            object_u image, site, [target sub site add item.addend], 4
+        ]
+        item = item.next
+    ]
+    if [rel ne hash or cursor gt size] [
+        bytes.free image
+        = native_reject 'inconsistent dynamic symbol or relocation table'
+    ]
+    int ok = fs.write_bytes output, image
+    bytes.free image
+    = ok
+]

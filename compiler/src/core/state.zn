@@ -1,0 +1,168 @@
+# Struct metadata for the self-hosted LLVM compiler.
+str g_struct_counts = ''
+str g_struct_indices = ''
+str g_struct_types = ''
+str g_struct_field_names = ''
+str g_struct_defined = ''
+str g_struct_names = ''
+int g_struct_name_count = 0
+
+fn struct_key [str name, str field] str [
+    str r = str.concat name, '@'
+    = str.concat r, field
+]
+
+fn struct_index_key [str name, int index] str [
+    str r = str.concat name, '@'
+    = str.concat r, int.str index
+]
+
+fn is_struct_type [str typ] int [
+    str count = map_get g_struct_counts, typ
+    if [str.eq count, ''] [ = 0 ]
+    = 1
+]
+
+# Internal array encoding is: arr <count> <element-type>.
+# Keeping the count first makes nested arrays unambiguous because the
+# element type consumes the remainder of the string recursively.
+fn array_count_text [str typ] str [
+    if [not str.starts typ, 'arr '] [ = '' ]
+    int n = str.len typ
+    int i = 4
+    while [i lt n and str.at typ, i ne 32] [ i = i add 1 ]
+    if [i ge n] [ = '' ]
+    = str.slice typ, 4, i
+]
+
+fn array_elem_type [str typ] str [
+    if [not str.starts typ, 'arr '] [ = '' ]
+    int n = str.len typ
+    int i = 4
+    while [i lt n and str.at typ, i ne 32] [ i = i add 1 ]
+    if [i ge n] [ = '' ]
+    int start = i add 1
+    = str.slice typ, start, n
+]
+
+fn struct_field_index [str name, str field] str [
+    str key = struct_key name, field
+    = map_get g_struct_indices, key
+]
+
+fn struct_field_type [str name, str field] str [
+    str key = struct_key name, field
+    = map_get g_struct_types, key
+]
+
+fn struct_field_name [str name, int index] str [
+    str key = struct_index_key name, index
+    = map_get g_struct_field_names, key
+]
+
+# Zinc compiler state. Canonical runtime symbols use Zinc names; the runtime
+# also exports legacy symbols as forwarding aliases.
+use io
+use str
+use int
+
+str g_src = ''
+bytes g_src_bytes = null
+int g_pos = 0
+int g_line = 1
+str g_source_file = ''
+str g_kind = 'eof'
+str g_text = ''
+int g_error = 0
+int g_error_count = 0
+int g_fatal_error = 0
+str g_error_message = ''
+int g_check_mode = 0
+str g_check_overlay = ''
+str g_check_overlays = ''
+# Path to the short name in its symbols, and the names already taken.
+str g_module_labels = ''
+str g_module_labels_used = ''
+# Generic modules: what each type name means in each copy, and the types files declare.
+str g_module_type_bindings = ''
+str g_module_type_names = ''
+str g_diagnostic_json = ''
+str g_warning_json = ''
+int g_warning_count = 0
+int g_tok_start = 0
+int g_tok_end = 0
+int g_tok_line = 1
+str g_tok_file = ''
+int g_prev_start = 0
+int g_prev_end = 0
+int g_prev_line = 1
+str g_prev_file = ''
+
+str g_out = ''
+str g_types = ''
+str g_newline = '\n'
+# A debug build (--debug, zinc -g) checks array indexes while the program runs.
+bool g_debug = false
+# zinc --profile
+bool g_profile = false
+int g_llvm_profile_count = 0
+# zinc -g: the source line of each IR record, the variables by slot, and the
+# metadata written for a debugger.
+ptr int g_ir_lines = null
+int g_ir_line_now = 0
+int g_llvm_dbg_function_line = 0
+str g_llvm_dbg_path = ''
+str g_dbg_locals = ''
+str g_dbg_params = ''
+str g_llvm_dbg_scope = ''
+int g_llvm_dbg_line = 0
+int g_llvm_dbg_next = 0
+str g_llvm_dbg_meta = ''
+str g_llvm_dbg_files = ''
+str g_llvm_dbg_types = ''
+str g_llvm_dbg_globals = ''
+int g_string_id = 0
+int g_temp = 0
+int g_label = 0
+int g_terminated = 0
+str g_current_label = ''
+# Set when the program has a `temp [ ... ]` block anywhere. Then stores that can
+# outlive a block ask the runtime whether the string must be copied out.
+bool g_uses_temp = false
+# The program names long or f32, which not every backend builds yet.
+bool g_uses_wide = false
+# Loop bodies that can make strings are temp blocks, unless ZINC_AUTO_TEMP=0.
+bool g_auto_temp = false
+# Set when the source can make a string at all. A program that cannot needs no
+# blocks and no temp runtime.
+bool g_makes_strings = false
+# --for-clang: clang optimizes the IR, so Zinc's optimizer would only repeat it.
+bool g_ir_for_clang = false
+# --quick: --for-clang without Zinc's check of its own IR. That check finds
+# mistakes of the compiler, not of the program, and LLVM verifies the IR too.
+bool g_ir_unchecked = false
+# How many loops the LLVM backend is inside while lowering a function.
+int g_llvm_loop_depth = 0
+# Functions that cannot make a string, by symbol: calls to them need no block.
+str g_string_free = ''
+int g_temp_depth = 0
+int g_loop_temp_depth = 0
+str g_break_label = ''
+str g_continue_label = ''
+str g_current_ret = 'int'
+str g_target_name = 'llvm'
+
+str g_globals = ''
+str g_locals = ''
+str g_local_addrs = ''
+str g_fn_ret = ''
+str g_fn_argc = ''
+str g_fn_params = ''
+# Foreign functions: Zinc symbol -> C symbol, Zinc symbol -> ABI list (i32,i64,double,ptr; result after '>').
+str g_extern_cnames = ''
+str g_extern_abis = ''
+str g_extern_names = ''
+str g_link_libs = ''
+
+str g_expr_type = 'int'
+str g_expr_addr = ''

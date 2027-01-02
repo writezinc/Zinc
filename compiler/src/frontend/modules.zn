@@ -1,0 +1,1364 @@
+str g_module_seen = ''
+str g_module_stack = ''
+str g_module_load_chain = ''
+int g_module_error = 0
+str g_module_error_message = ''
+str g_module_aliases = ''
+str g_module_alias_selections = ''
+str g_module_alias_renames = ''
+str g_module_functions = ''
+str g_module_explicit_exports = ''
+str g_module_public_functions = ''
+str g_module_unqualified_functions = ''
+str g_module_structs = ''
+str g_module_public_structs = ''
+str g_module_public_globals = ''
+str g_module_struct_owners = ''
+str g_module_public_struct_fields = ''
+str g_module_unqualified_globals = ''
+str g_module_unqualified_structs = ''
+str g_module_global_names = ''
+str g_module_import_children = ''
+str g_module_import_selections = ''
+str g_module_import_reexport_parents = ''
+str g_module_import_renames = ''
+str g_module_reexport_function_names = ''
+str g_module_reexport_global_names = ''
+str g_parsed_import_renames = ''
+int g_module_import_count = 0
+str g_module_entry_path = ''
+str g_module_source_paths = ''
+str g_module_alias_clashes = ''
+str g_module_plain_imports = ''
+str g_module_unqualified_tiers = ''
+int g_decl_public = 0
+
+fn module_record_source_path [str path] int [
+    g_module_source_paths = str.concat g_module_source_paths, module_file path
+    g_module_source_paths = str.concat g_module_source_paths, str.chr 10
+    = 0
+]
+
+fn module_read_source [str instance] str [
+    str path = module_file instance
+    if [g_check_mode] [
+        str snapshot = map_get g_check_overlays, module_key path
+        if [not str.eq snapshot, ''] [ = io.read_text snapshot ]
+    ]
+    if [g_check_mode and not str.eq g_check_overlay, '' and str.eq path, g_module_entry_path] [
+        = io.read_text g_check_overlay
+    ]
+    = io.read_text path
+]
+
+fn module_source_exists [str path] int [
+    if [g_check_mode] [
+        str snapshot = map_get g_check_overlays, module_key path
+        if [not str.eq snapshot, ''] [ = 1 ]
+    ]
+    = fs.exists path
+]
+
+fn module_fail [str msg] int [
+    if [g_module_error eq 0] [ g_module_error_message = msg ]
+    g_module_error = 1
+    = 0
+]
+
+fn module_key [str path] str [
+    # map_put uses '=' and newlines as separators. Encode filesystem paths so
+    # arbitrary path punctuation cannot corrupt cycle/dedup state. Every name
+    # lookup needs this key, so it is made once for each path.
+    if [g_fn_index] [
+        str known = fn_index_get 11, path
+        if [str.len known] [ = known ]
+        sys.free known
+    ]
+    str key = ''
+    int n = str.len path
+    int i = 0
+    while [i lt n] [
+        key = str.concat key, int.str str.at path, i
+        key = str.concat key, '_'
+        i = i add 1
+    ]
+    if [g_fn_index and n gt 0] [ fn_index_put 11, path, key ]
+    = key
+]
+
+# The short name other files' symbols carry, so that a debugger, a profiler and
+# an error message show `geo$triple`. It is the file's name, then with its folder
+# or a number when two files share one. Zinc names cannot contain `$`.
+fn module_label [str path] str [
+    str known = map_get g_module_labels, path
+    if [str.len known] [ = known ]
+    if [path_is_instance path] [
+        str file = module_file path
+        str types = str.slice path, [str.len file add 1], [str.len path sub 1]
+        int cut = str.len file sub 1
+        while [cut ge 0 and str.at file, cut ne 47] [ cut = cut sub 1 ]
+        str stem = module_label_text str.slice file, [cut add 1], [str.len file sub 3]
+        str joined = str.concat [str.concat stem, '_'], module_label_text types
+        = module_label_take path, joined
+    ]
+    int end = str.len path
+    int i = end sub 1
+    while [i ge 0 and str.at path, i ne 47] [
+        if [str.at path, i eq 46 and end eq str.len path] [ end = i ]
+        i = i sub 1
+    ]
+    str label = module_label_text str.slice path, [i add 1], end
+    if [not str.eq [map_get g_module_labels_used, label], ''] [
+        int folder = i sub 1
+        while [folder ge 0 and str.at path, folder ne 47] [ folder = folder sub 1 ]
+        if [i gt 0] [
+            str parent = module_label_text str.slice path, [folder add 1], i
+            label = str.concat [str.concat parent, '_'], label
+        ]
+    ]
+    = module_label_take path, label
+]
+
+fn module_label_take [str path, str wanted] str [
+    str label = wanted
+    str base = label
+    int number = 2
+    while [not str.eq [map_get g_module_labels_used, label], ''] [
+        label = str.concat [str.concat base, '_'], int.str number
+        number = number add 1
+    ]
+    g_module_labels_used = map_put g_module_labels_used, label, '1'
+    g_module_labels = map_put g_module_labels, path, label
+    = label
+]
+
+# A file name as part of a symbol: letters, digits and underscores, not starting
+# with a digit.
+fn module_label_text [str text] str [
+    str out = ''
+    int i = 0
+    while [i lt str.len text] [
+        int c = str.at text, i
+        if [c eq 95 or [c ge 48 and c le 57] or [c ge 65 and c le 90] or [c ge 97 and c le 122]] [
+            out = str.concat out, str.slice text, i, [i add 1]
+        ]
+        else [ out = str.concat out, '_' ]
+        i = i add 1
+    ]
+    if [str.eq out, ''] [ = 'm' ]
+    if [str.at out, 0 ge 48 and str.at out, 0 le 57] [ = str.concat 'm', out ]
+    = out
+]
+
+fn module_function_symbol [str path, str name] str [
+    if [str.eq path, g_module_entry_path] [ = name ]
+    = str.concat [str.concat [module_label path], '$'], name
+]
+
+fn module_struct_symbol [str path, str name] str [
+    if [str.eq path, g_module_entry_path] [ = name ]
+    = str.concat [str.concat [module_label path], '$'], name
+]
+
+# Two `$` so that a global and a function of one name stay apart.
+fn module_global_symbol [str path, str name] str [
+    if [str.eq path, g_module_entry_path] [ = name ]
+    = str.concat [str.concat [module_label path], '$$'], name
+]
+
+# Whether a file is part of the standard library that ships with Zinc.
+fn module_is_standard [str path] bool [
+    str zinc_root = process.env 'ZINC_ROOT'
+    if [not zinc_root] [ zinc_root = '.' ]
+    = str.starts path, [str.concat [path_normalize path_append_part zinc_root, 'std'], '/']
+]
+
+# The key `alias` is known by in `file`: the file's own `as`, then one that
+# means the same file everywhere it is written.
+fn module_scope_of [str file, str alias] str [
+    str own = str.concat [str.concat [module_key file], '/'], alias
+    if [str.len [map_get g_module_aliases, own]] [ = own ]
+    = alias
+]
+
+fn module_scope [str alias] str [
+    = module_scope_of g_tok_file, alias
+]
+
+fn resolve_module_global [str written, str name] str [
+    str alias = module_scope written
+    str path = map_get g_module_aliases, alias
+    if [str.eq path, ''] [ = '' ]
+    if [not module_alias_allows alias, name] [ = '' ]
+    str source_name = module_alias_source_name alias, name
+    str explicit_exports = map_get g_module_explicit_exports, path
+    if [not str.eq explicit_exports, ''] [
+        str public_key = str.concat path, '#'
+        public_key = str.concat public_key, source_name
+        str public_symbol = map_get g_module_public_globals, public_key
+        if [str.eq public_symbol, ''] [ = '' ]
+        = public_symbol
+    ]
+    = module_global_symbol path, source_name
+]
+
+fn module_struct_key [str path, str name] str [
+    str key = str.concat path, '#'
+    = str.concat key, name
+]
+
+fn module_struct_field_is_public [str typ, str field] int [
+    str owner = map_get g_module_struct_owners, typ
+    if [str.eq owner, '' or str.eq owner, g_tok_file] [ = 1 ]
+    str explicit_exports = map_get g_module_explicit_exports, owner
+    if [str.eq explicit_exports, ''] [ = 1 ]
+    str key = str.concat typ, '@'
+    key = str.concat key, field
+    str visibility = map_get g_module_public_struct_fields, key
+    = not str.eq visibility, ''
+]
+
+fn module_struct_is_constructible [str typ] int [
+    str owner = map_get g_module_struct_owners, typ
+    if [str.eq owner, '' or str.eq owner, g_tok_file] [ = 1 ]
+    str explicit_exports = map_get g_module_explicit_exports, owner
+    if [str.eq explicit_exports, ''] [ = 1 ]
+    int index = 0
+    str field = struct_field_name typ, index
+    while [not str.eq field, ''] [
+        if [not module_struct_field_is_public typ, field] [ = 0 ]
+        index = index add 1
+        field = struct_field_name typ, index
+    ]
+    = 1
+]
+
+fn resolve_module_struct [str written, str name] str [
+    str alias = module_scope written
+    str path = map_get g_module_aliases, alias
+    if [str.eq path, ''] [ = '' ]
+    if [not module_alias_allows alias, name] [ = '' ]
+    str source_name = module_alias_source_name alias, name
+    str key = module_struct_key path, source_name
+    str explicit_exports = map_get g_module_explicit_exports, path
+    str public_symbol = map_get g_module_public_structs, key
+    if [not str.eq explicit_exports, '' and str.eq public_symbol, ''] [ = '' ]
+    if [not str.eq public_symbol, ''] [ = public_symbol ]
+    = map_get g_module_structs, key
+]
+
+fn path_pop [str path] str [
+    int n = str.len path
+    if [n eq 0] [ = '' ]
+    int i = n sub 1
+    while [i ge 0 and str.at path, i ne 47] [ i = i sub 1 ]
+    if [i lt 0] [ = '' ]
+    if [i eq 0] [ = '/' ]
+    = str.slice path, 0, i
+]
+
+fn path_last_is_parent [str path] int [
+    if [str.eq path, '..'] [ = 1 ]
+    int n = str.len path
+    if [n lt 3] [ = 0 ]
+    int a = n sub 3
+    int b = n sub 2
+    int c = n sub 1
+    if [str.at path, a eq 47 and str.at path, b eq 46 and str.at path, c eq 46] [ = 1 ]
+    = 0
+]
+
+fn path_append_part [str path, str part] str [
+    if [str.eq path, ''] [ = part ]
+    if [str.eq path, '/'] [ = str.concat path, part ]
+    str out = str.concat path, '/'
+    = str.concat out, part
+]
+
+fn path_normalize [str path] str [
+    int n = str.len path
+    int absolute = 0
+    if [n gt 0 and str.at path, 0 eq 47] [ absolute = 1 ]
+    str out = ''
+    if [absolute] [ out = '/' ]
+
+    int i = 0
+    while [i lt n] [
+        while [i lt n and str.at path, i eq 47] [ i = i add 1 ]
+        if [i ge n] [ break ]
+        int start = i
+        while [i lt n and str.at path, i ne 47] [ i = i add 1 ]
+        str part = str.slice path, start, i
+        if [str.eq part, '' or str.eq part, '.'] [ continue ]
+        if [str.eq part, '..'] [
+            if [absolute] [
+                if [not str.eq out, '/'] [ out = path_pop out ]
+            ]
+            else [
+                if [str.eq out, '' or path_last_is_parent out] [
+                    out = path_append_part out, '..'
+                ]
+                else [ out = path_pop out ]
+            ]
+            continue
+        ]
+        out = path_append_part out, part
+    ]
+
+    if [str.eq out, ''] [ = '.' ]
+    = out
+]
+
+fn path_dirname [str path] str [
+    str clean = path_normalize path
+    int n = str.len clean
+    int i = n sub 1
+    while [i ge 0 and str.at clean, i ne 47] [ i = i sub 1 ]
+    if [i lt 0] [ = '.' ]
+    if [i eq 0] [ = '/' ]
+    = str.slice clean, 0, i
+]
+
+fn import_spec_is_local [str spec] int [
+    int n = str.len spec
+    if [n eq 0] [ = 0 ]
+    if [str.at spec, 0 eq 46 or str.at spec, 0 eq 47] [ = 1 ]
+    = 0
+]
+
+fn import_spec_has_zinc_extension [str spec] int [
+    int n = str.len spec
+    if [n lt 3] [ = 0 ]
+    int ext_start = n sub 3
+    str ext = str.slice spec, ext_start, n
+    = str.eq ext, '.zn'
+]
+
+fn resolve_local_module_file [str spec, str candidate] str [
+    if [not import_spec_is_local spec or import_spec_has_zinc_extension spec] [ = candidate ]
+    str source_file = str.concat candidate, '.zn'
+    if [module_source_exists source_file] [ = source_file ]
+    str module_dir = path_append_part candidate, 'mod.zn'
+    if [module_source_exists module_dir] [ = module_dir ]
+    str index_file = path_append_part candidate, 'index.zn'
+    if [module_source_exists index_file] [ = index_file ]
+    = candidate
+]
+
+fn resolve_import_path [str importer, str spec] str [
+    int n = str.len spec
+    if [n gt 0 and str.at spec, 0 eq 47] [ = path_normalize spec ]
+    # The standard library that ships with this Zinc.
+    if [str.starts spec, 'std/'] [
+        str zinc_root = process.env 'ZINC_ROOT'
+        if [not zinc_root] [ zinc_root = '.' ]
+        str file = str.concat [path_append_part zinc_root, spec], '.zn'
+        = path_normalize file
+    ]
+    if [n gt 0 and str.at spec, 0 ne 46] [
+        int has_extension = 0
+        if [n ge 3] [
+            int ext_start = n sub 3
+            str ext = str.slice spec, ext_start, n
+            if [str.eq ext, '.zn'] [ has_extension = 1 ]
+        ]
+        if [not has_extension] [ = resolve_package_import importer, spec ]
+    ]
+    str base = path_dirname importer
+    str joined = str.concat base, '/'
+    joined = str.concat joined, spec
+    = path_normalize joined
+]
+
+fn manifest_field [str root, str wanted_section, str wanted_key] str [
+    str manifest = path_append_part root, 'zinc.toml'
+    str source = io.read_text manifest
+    str section = ''
+    int n = str.len source
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at source, i eq 10] [
+            str line = str.trim str.slice source, start, i
+            start = i add 1
+            int line_n = str.len line
+            int last = line_n sub 1
+            if [line_n ge 2 and str.at line, 0 eq 91 and str.at line, last eq 93] [
+                section = str.slice line, 1, last
+            ]
+            else [
+                if [str.eq section, wanted_section] [
+                    int key_end = 0
+                    while [key_end lt line_n and str.at line, key_end ne 61] [ key_end = key_end add 1 ]
+                    if [key_end lt line_n] [
+                        str key = str.trim str.slice line, 0, key_end
+                        if [str.eq key, wanted_key] [
+                            int value_start = key_end add 1
+                            str raw = str.trim str.slice line, value_start, line_n
+                            int raw_n = str.len raw
+                            int raw_last = raw_n sub 1
+                            if [raw_n ge 2 and str.at raw, 0 eq 34 and str.at raw, raw_last eq 34] [
+                                int raw_end = raw_n sub 1
+                                = str.slice raw, 1, raw_end
+                            ]
+                            = raw
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = ''
+]
+
+fn manifest_dependency_field [str root, str dependency_name, str wanted_field] str [
+    str manifest = path_append_part root, 'zinc.toml'
+    str source = io.read_text manifest
+    str section = ''
+    int n = str.len source
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at source, i eq 10] [
+            str line = str.trim str.slice source, start, i
+            start = i add 1
+            int line_n = str.len line
+            int last = line_n sub 1
+            if [line_n ge 2 and str.at line, 0 eq 91 and str.at line, last eq 93] [
+                section = str.slice line, 1, last
+            ]
+            else [
+                if [str.eq section, 'dependencies'] [
+                    int key_end = 0
+                    while [key_end lt line_n and str.at line, key_end ne 61] [ key_end = key_end add 1 ]
+                    if [key_end lt line_n] [
+                        str key = str.trim str.slice line, 0, key_end
+                        if [str.eq key, dependency_name] [
+                            int j = key_end add 1
+                            int field_len = str.len wanted_field
+                            while [j lt line_n] [
+                                int field_end = j add field_len
+                                if [field_end le line_n] [
+                                    str candidate = str.slice line, j, field_end
+                                    int boundary = j eq 0
+                                    if [j gt 0] [
+                                        int previous = j sub 1
+                                        int previous_char = str.at line, previous
+                                        if [previous_char eq 32 or previous_char eq 9 or previous_char eq 44 or previous_char eq 123] [ boundary = 1 ]
+                                    ]
+                                    if [boundary and str.eq candidate, wanted_field] [
+                                        int value_start = field_end
+                                        while [value_start lt line_n] [
+                                            int space_char = str.at line, value_start
+                                            if [space_char ne 32 and space_char ne 9] [ break ]
+                                            value_start = value_start add 1
+                                        ]
+                                        if [value_start lt line_n and str.at line, value_start eq 61] [
+                                            value_start = value_start add 1
+                                            while [value_start lt line_n] [
+                                                int space_char2 = str.at line, value_start
+                                                if [space_char2 ne 32 and space_char2 ne 9] [ break ]
+                                                value_start = value_start add 1
+                                            ]
+                                            if [value_start lt line_n and str.at line, value_start eq 34] [
+                                                value_start = value_start add 1
+                                                int value_end = value_start
+                                                while [value_end lt line_n and str.at line, value_end ne 34] [ value_end = value_end add 1 ]
+                                                if [value_end lt line_n] [ = str.slice line, value_start, value_end ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                                j = j add 1
+                            ]
+                            = ''
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = ''
+]
+
+fn manifest_dependency_path [str root, str dependency_name] str [
+    = manifest_dependency_field root, dependency_name, 'path'
+]
+
+fn manifest_dependency_tag [str root, str dependency_name] str [
+    = manifest_dependency_field root, dependency_name, 'tag'
+]
+
+fn module_project_cache_root [str fallback] str [
+    str current = path_dirname g_module_entry_path
+    while [not str.eq current, '' and not str.eq current, '.'] [
+        str manifest = path_append_part current, 'zinc.toml'
+        if [fs.exists manifest] [ = current ]
+        str parent = path_dirname current
+        if [str.eq parent, current] [ break ]
+        current = parent
+    ]
+    = fallback
+]
+
+fn resolve_package_import [str importer, str package_name] str [
+    str current = path_dirname importer
+    while [not str.eq current, '' and not str.eq current, '.'] [
+        str manifest = path_append_part current, 'zinc.toml'
+        if [fs.exists manifest] [
+            module_record_source_path manifest
+            str relative_root = manifest_dependency_path current, package_name
+            str package_root = ''
+            if [str.starts relative_root, 'zinc:'] [
+                # A package shipped in the packages/ folder of this Zinc.
+                str zinc_root = process.env 'ZINC_ROOT'
+                if [not zinc_root or not str.eq [str.slice relative_root, 5, str.len relative_root], package_name] [
+                    str bad_bundled = str.concat 'cannot resolve bundled package: ', package_name
+                    module_fail bad_bundled
+                    = ''
+                ]
+                str packages_dir = path_append_part zinc_root, 'packages'
+                package_root = path_normalize path_append_part packages_dir, package_name
+            ]
+            else [ if [not str.eq relative_root, ''] [
+                package_root = path_normalize path_append_part current, relative_root
+            ]
+            else [
+                str tag = manifest_dependency_tag current, package_name
+                if [str.starts tag, 'v'] [ tag = str.slice tag, 1, str.len tag ]
+                if [not str.eq tag, ''] [
+                    str cache_root = module_project_cache_root current
+                    str cache_dir = path_append_part cache_root, '.zinc/packages'
+                    str checkout = str.concat package_name, '-'
+                    checkout = str.concat checkout, tag
+                    package_root = path_normalize path_append_part cache_dir, checkout
+                    str installed_manifest = path_append_part package_root, 'zinc.toml'
+                    if [not fs.exists installed_manifest] [
+                        str missing_git = str.concat 'git dependency is not installed; run zinc install: ', package_name
+                        module_fail missing_git
+                        = ''
+                    ]
+                ]
+            ] ]
+            if [not str.eq package_root, ''] [
+                str entry = manifest_field package_root, 'package', 'entry'
+                if [str.eq entry, ''] [
+                    str msg = str.concat 'package entry is missing for dependency: ', package_name
+                    module_fail msg
+                    = ''
+                ]
+                = path_normalize path_append_part package_root, entry
+            ]
+        ]
+        str parent = path_dirname current
+        if [str.eq parent, current] [ break ]
+        current = parent
+    ]
+    str msg = str.concat 'package dependency not found: ', package_name
+    module_fail msg
+    = ''
+]
+
+fn source_import_clean [str line] str [
+    str clean = str.trim line
+    if [str.starts clean, 'pub use '] [ = str.slice clean, 4, str.len clean ]
+    = clean
+]
+
+fn source_import_is_reexport [str line] int [
+    str clean = str.trim line
+    = str.starts clean, 'pub use '
+]
+
+fn source_import_path [str line] str [
+    str clean = source_import_clean line
+    if [not str.starts clean, 'use '] [ = '' ]
+    int n = str.len clean
+    if [n lt 6] [ = '' ]
+    if [str.at clean, 4 ne 39] [ = '' ]
+    int i = 5
+    while [i lt n and str.at clean, i ne 39] [ i = i add 1 ]
+    if [i ge n] [ = '' ]
+    = str.slice clean, 5, i
+]
+
+fn source_import_alias [str line] str [
+    str clean = source_import_clean line
+    if [not str.starts clean, 'use '] [ = '' ]
+    int n = str.len clean
+    int i = 5
+    while [i lt n and str.at clean, i ne 39] [ i = i add 1 ]
+    if [i ge n] [ = '' ]
+    i = i add 1
+    while [i lt n and str.at clean, i eq 32] [ i = i add 1 ]
+    if [i ge n] [ = '' ]
+    str rest = str.slice clean, i, n
+    if [not str.starts rest, 'as '] [ = '' ]
+    int alias_end = 3
+    while [alias_end lt str.len rest and str.at rest, alias_end ne 32 and str.at rest, alias_end ne 9] [ alias_end = alias_end add 1 ]
+    = str.slice rest, 3, alias_end
+]
+
+fn import_space [int c] int [
+    = c eq 32 or c eq 9
+]
+
+fn import_identifier_char [int c] int [
+    if [c ge 65 and c le 90] [ = 1 ]
+    if [c ge 97 and c le 122] [ = 1 ]
+    if [c ge 48 and c le 57] [ = 1 ]
+    = c eq 95
+]
+
+fn source_import_only_names [str line] str [
+    g_parsed_import_renames = ''
+    str clean = source_import_clean line
+    int n = str.len clean
+    int i = 5
+    while [i lt n and str.at clean, i ne 39] [ i = i add 1 ]
+    if [i ge n] [ = '@invalid@' ]
+    i = i add 1
+    while [i lt n and str.at clean, i eq 32] [ i = i add 1 ]
+    if [i eq n] [ = '*' ]
+    str suffix = str.slice clean, i, n
+    if [str.starts suffix, 'as '] [
+        i = i add 3
+        while [i lt n and not import_space str.at clean, i] [ i = i add 1 ]
+        while [i lt n and import_space str.at clean, i] [ i = i add 1 ]
+        if [i eq n] [ = '*' ]
+        str after_alias = str.slice clean, i, n
+        if [not str.starts after_alias, 'only ['] [ = '@invalid@' ]
+    ]
+    else [ if [not str.starts suffix, 'only ['] [ = '@invalid@' ] ]
+    i = i add 6
+    str selected = ','
+    int found_close = 0
+    while [i lt n] [
+        while [i lt n] [
+            int c = str.at clean, i
+            if [import_space c or c eq 44] [ i = i add 1 ]
+            else [ break ]
+        ]
+        if [i lt n and str.at clean, i eq 93] [
+            found_close = 1
+            i = i add 1
+            break
+        ]
+        int start = i
+        while [i lt n and import_identifier_char str.at clean, i] [ i = i add 1 ]
+        if [i eq start] [ = '@invalid@' ]
+        selected = str.concat selected, str.slice clean, start, i
+        selected = str.concat selected, ','
+        int name_end = i
+        while [i lt n and import_space str.at clean, i] [ i = i add 1 ]
+        int as_end = i add 3
+        str as_text = ''
+        if [as_end le n] [ as_text = str.slice clean, i, as_end ]
+        if [str.eq as_text, 'as '] [
+            i = i add 3
+            while [i lt n and import_space str.at clean, i] [ i = i add 1 ]
+            int alias_start = i
+            while [i lt n and import_identifier_char str.at clean, i] [ i = i add 1 ]
+            if [i eq alias_start] [ = '@invalid@' ]
+            str export_name = str.slice clean, alias_start, i
+            str source_name = str.slice clean, start, name_end
+            g_parsed_import_renames = map_put g_parsed_import_renames, source_name, export_name
+            while [i lt n and import_space str.at clean, i] [ i = i add 1 ]
+        ]
+        if [i lt n and str.at clean, i eq 93] [
+            found_close = 1
+            i = i add 1
+            break
+        ]
+        if [i ge n or str.at clean, i ne 44] [ = '@invalid@' ]
+        i = i add 1
+    ]
+    while [i lt n and import_space str.at clean, i] [ i = i add 1 ]
+    if [not found_close or i ne n] [ = '@invalid@' ]
+    if [str.eq selected, ','] [ = '@invalid@' ]
+    = selected
+]
+
+fn selection_name_at [str selection, int wanted] str [
+    if [str.eq selection, '*'] [ = '' ]
+    int n = str.len selection
+    int i = 1
+    int index = 0
+    while [i lt n] [
+        int start = i
+        while [i lt n and str.at selection, i ne 44] [ i = i add 1 ]
+        if [index eq wanted] [ = str.slice selection, start, i ]
+        index = index add 1
+        i = i add 1
+    ]
+    = ''
+]
+
+fn list_has_name [str list, str name] int [
+    int i = 0
+    str item = selection_name_at list, i
+    while [not str.eq item, ''] [
+        if [str.eq item, name] [ = 1 ]
+        i = i add 1
+        item = selection_name_at list, i
+    ]
+    = 0
+]
+
+fn merge_module_selections [str first, str second] str [
+    if [str.eq first, '*' or str.eq second, '*'] [ = '*' ]
+    str merged = ','
+    int index = 0
+    str name = selection_name_at first, index
+    while [not str.eq name, ''] [
+        if [not list_has_name merged, name] [
+            merged = str.concat merged, name
+            merged = str.concat merged, ','
+        ]
+        index = index add 1
+        name = selection_name_at first, index
+    ]
+    index = 0
+    name = selection_name_at second, index
+    while [not str.eq name, ''] [
+        if [not list_has_name merged, name] [
+            merged = str.concat merged, name
+            merged = str.concat merged, ','
+        ]
+        index = index add 1
+        name = selection_name_at second, index
+    ]
+    = merged
+]
+
+fn module_alias_allows [str alias, str name] int [
+    str selection = map_get g_module_alias_selections, alias
+    if [str.eq selection, '' or str.eq selection, '*'] [ = 1 ]
+    str source_name = module_alias_source_name alias, name
+    = list_has_name selection, source_name
+]
+
+fn module_alias_source_name [str alias, str name] str [
+    str key = str.concat alias, '#'
+    key = str.concat key, name
+    str source_name = map_get g_module_alias_renames, key
+    if [str.eq source_name, ''] [ = name ]
+    = source_name
+]
+
+fn append_module_name [str table, str path, str name] str [
+    str old = map_get table, path
+    if [list_has_name old, name] [ = table ]
+    str next = str.concat old, ','
+    next = str.concat next, name
+    next = str.concat next, ','
+    = map_put table, path, next
+]
+
+# How the names of an imported file can be used without its alias: 2 when some
+# file imports it without `as`, 1 when every import names it, 0 not at all. A
+# plain import's name wins over an aliased one's, and the standard library and
+# generic modules give none when they are named.
+fn module_unqualified_tier [str path] int [
+    if [str.len [map_get g_module_plain_imports, [module_key path]]] [ = 2 ]
+    if [path_is_instance path or module_is_standard path] [ = 0 ]
+    = 1
+]
+
+# What to do with a name from `path`: 1 take it, 2 it is ambiguous, 0 leave it.
+fn unqualified_choice [str path, str key, str old, str symbol] int [
+    int tier = module_unqualified_tier path
+    if [tier eq 0] [ = 0 ]
+    str before = map_get g_module_unqualified_tiers, key
+    int old_tier = 0
+    if [str.len before] [ old_tier = str.at before, 0 sub 48 ]
+    if [str.eq old, '' or tier gt old_tier] [
+        g_module_unqualified_tiers = map_put g_module_unqualified_tiers, key, [int.str tier]
+        = 1
+    ]
+    if [tier eq old_tier and not str.eq old, symbol] [ = 2 ]
+    = 0
+]
+
+fn register_unqualified_module_global [str path, str name, str symbol] int [
+    str old_symbol = map_get g_module_unqualified_globals, name
+    int choice = unqualified_choice path, [str.concat 'g/', name], old_symbol, symbol
+    if [choice eq 1] [ g_module_unqualified_globals = map_put g_module_unqualified_globals, name, symbol ]
+    if [choice eq 2] [ g_module_unqualified_globals = map_put g_module_unqualified_globals, name, '@ambiguous@' ]
+    = 0
+]
+
+fn register_unqualified_module_struct [str path, str name, str symbol] int [
+    str old_symbol = map_get g_module_unqualified_structs, name
+    int choice = unqualified_choice path, [str.concat 's/', name], old_symbol, symbol
+    if [choice eq 1] [ g_module_unqualified_structs = map_put g_module_unqualified_structs, name, symbol ]
+    if [choice eq 2] [ g_module_unqualified_structs = map_put g_module_unqualified_structs, name, '@ambiguous@' ]
+    = 0
+]
+
+fn register_unqualified_module_function [str path, str name, str symbol] int [
+    str old_symbol = fn_index_get 6, name
+    int choice = unqualified_choice path, [str.concat 'f/', name], old_symbol, symbol
+    if [choice eq 1] [ fn_index_put 6, name, symbol ]
+    if [choice eq 2] [ fn_index_put 6, name, '@ambiguous@' ]
+    = 0
+]
+
+# ", from a/x.zn and b/x.zn; ..." for the message about an ambiguous name.
+fn ambiguous_hint [str name] str [
+    str owners = ''
+    str paths = g_module_source_paths
+    int n = str.len paths
+    int start = 0
+    int i = 0
+    while [i lt n] [
+        if [str.at paths, i eq 10] [
+            str path = str.slice paths, start, i
+            str key = module_struct_key path, name
+            bool has = not str.eq [fn_index_get 4, key], ''
+            if [not str.eq [map_get g_module_structs, key], ''] [ has = true ]
+            if [not str.eq [map_get g_module_public_structs, key], ''] [ has = true ]
+            if [not str.eq [map_get g_globals, [module_global_symbol path, name]], ''] [ has = true ]
+            if [has and module_unqualified_tier path gt 0] [
+                int cut = str.len path sub 1
+                int slashes = 0
+                while [cut gt 0 and slashes lt 2] [
+                    cut = cut sub 1
+                    if [str.at path, cut eq 47] [ slashes = slashes add 1 ]
+                ]
+                if [slashes eq 2] [ cut = cut add 1 ]
+                if [str.len owners] [ owners = str.concat owners, ' and ' ]
+                owners = str.concat owners, str.slice path, cut, [str.len path]
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    if [str.eq owners, ''] [ = '' ]
+    str hint = str.concat ', from ', owners
+    hint = str.concat hint, '; import one with `as other` and write other.'
+    = str.concat hint, name
+]
+
+# Applies a line's block brackets to depth, ignoring strings and comments. A
+# string that goes on in the next line adds g_in_string to the depth.
+int g_in_string = 1000000
+
+fn source_line_depth [str line, int depth] int [
+    int n = str.len line
+    int i = 0
+    int quoted = 0
+    if [depth ge g_in_string] [
+        quoted = 1
+        depth = depth sub g_in_string
+    ]
+    while [i lt n] [
+        int c = str.at line, i
+        if [quoted] [
+            if [c eq 92] [ i = i add 1 ]
+            else [ if [c eq 39] [ quoted = 0 ] ]
+        ]
+        else [
+            if [c eq 35] [ = depth ]
+            if [c eq 39] [ quoted = 1 ]
+            if [c eq 91] [ depth = depth add 1 ]
+            if [c eq 93 and depth gt 0] [ depth = depth sub 1 ]
+        ]
+        i = i add 1
+    ]
+    if [quoted] [ = depth add g_in_string ]
+    = depth
+]
+
+fn index_module_functions [str path, bytes lines] int [
+    int n = bytes.len lines
+    int start = 0
+    int i = 0
+    int depth = 0
+    int explicit_exports = 0
+    while [i le n] [
+        if [i eq n or bytes.at lines, i eq 10] [
+            str raw_line = source_span lines, start, i
+            str line = str.trim raw_line
+            int top_level = depth eq 0
+            if [top_level and [str.starts line, 'enum' or str.starts line, 'generic']] [ g_has_declarations = true ]
+            int public_fn = 0
+            int name_start = 0
+            if [top_level and str.starts line, 'pub fn '] [
+                public_fn = 1
+                explicit_exports = 1
+                name_start = 7
+            ]
+            else [
+                if [top_level and str.starts line, 'fn '] [ name_start = 3 ]
+            ]
+            if [top_level and str.starts line, 'pub extern fn '] [
+                public_fn = 1
+                explicit_exports = 1
+                name_start = 14
+            ]
+            if [top_level and str.starts line, 'extern fn '] [ name_start = 10 ]
+            if [top_level and str.starts line, 'pub '] [ explicit_exports = 1 ]
+            if [top_level and str.starts line, 'pub struct '] [
+                int public_name_end = 11
+                int line_n = str.len line
+                while [public_name_end lt line_n and str.at line, public_name_end ne 32 and str.at line, public_name_end ne 91] [
+                    public_name_end = public_name_end add 1
+                ]
+                if [public_name_end gt 11] [
+                    str public_name = str.slice line, 11, public_name_end
+                    str public_key = module_struct_key path, public_name
+                    str public_symbol = module_struct_symbol path, public_name
+                    g_module_public_structs = map_put g_module_public_structs, public_key, public_symbol
+                ]
+            ]
+            if [name_start gt 0] [
+                int line_n = str.len line
+                int name_end = name_start
+                while [name_end lt line_n and str.at line, name_end ne 32 and str.at line, name_end ne 91] [
+                    name_end = name_end add 1
+                ]
+                if [name_end gt name_start] [
+                    str name = str.slice line, name_start, name_end
+                    str key = str.concat path, '#'
+                    key = str.concat key, name
+                    str symbol = module_function_symbol path, name
+                    fn_index_put 4, key, symbol
+                    if [public_fn] [
+                        fn_index_put 5, key, symbol
+                    ]
+                ]
+            ]
+            start = i add 1
+            depth = source_line_depth raw_line, depth
+        ]
+        i = i add 1
+    ]
+    if [explicit_exports] [
+        g_module_explicit_exports = map_put g_module_explicit_exports, path, '1'
+    ]
+
+    = 0
+]
+
+fn add_module_import_edge [str child, str selection, str reexport_parent, str renames] int [
+    str key = int.str g_module_import_count
+    g_module_import_children = map_put g_module_import_children, key, child
+    g_module_import_selections = map_put g_module_import_selections, key, selection
+    g_module_import_reexport_parents = map_put g_module_import_reexport_parents, key, reexport_parent
+    int index = 0
+    str name = selection_name_at selection, index
+    while [not str.eq name, ''] [
+        str export_name = map_get renames, name
+        if [not str.eq export_name, ''] [
+            str rename_key = str.concat key, '#'
+            rename_key = str.concat rename_key, name
+            g_module_import_renames = map_put g_module_import_renames, rename_key, export_name
+        ]
+        index = index add 1
+        name = selection_name_at selection, index
+    ]
+    g_module_import_count = g_module_import_count add 1
+    = 0
+]
+
+fn module_name_selected_by_import [str path, str name] int [
+    int edge = 0
+    while [edge lt g_module_import_count] [
+        str edge_key = int.str edge
+        str child = map_get g_module_import_children, edge_key
+        if [str.eq child, path] [
+            str selection = map_get g_module_import_selections, edge_key
+            if [str.eq selection, '*'] [ = 1 ]
+            if [list_has_name selection, name] [ = 1 ]
+        ]
+        edge = edge add 1
+    ]
+    = 0
+]
+
+fn register_module_unqualified_functions [str path, str source] int [
+    if [str.eq path, g_module_entry_path or path_is_instance path] [ = 0 ]
+    # str.at checks the NUL-terminated length on each access. Scan an
+    # indexed byte buffer once, including the final unterminated line.
+    bytes lines = bytes.from_str source
+    if [not lines] [
+        module_fail 'could not allocate module scan buffer'
+        = 0
+    ]
+    int n = bytes.len lines
+    int start = 0
+    int i = 0
+    int depth = 0
+    while [i le n] [
+        if [i eq n or bytes.at lines, i eq 10] [
+            str raw_line = source_span lines, start, i
+            str line = str.trim raw_line
+            int name_start = 0
+            int public_fn = 0
+            if [depth eq 0 and str.starts line, 'pub fn '] [
+                name_start = 7
+                public_fn = 1
+            ]
+            else [ if [depth eq 0 and str.starts line, 'fn '] [ name_start = 3 ] ]
+            if [depth eq 0 and str.starts line, 'pub extern fn '] [
+                name_start = 14
+                public_fn = 1
+            ]
+            if [depth eq 0 and str.starts line, 'extern fn '] [ name_start = 10 ]
+            int visible = 0
+            str explicit_exports = map_get g_module_explicit_exports, path
+            if [str.eq explicit_exports, ''] [ visible = 1 ]
+            if [public_fn] [ visible = 1 ]
+            if [name_start gt 0 and visible] [
+                int name_end = name_start
+                int line_n = str.len line
+                while [name_end lt line_n and str.at line, name_end ne 32 and str.at line, name_end ne 91] [ name_end = name_end add 1 ]
+                if [name_end gt name_start] [
+                    str name = str.slice line, name_start, name_end
+                    if [module_name_selected_by_import path, name] [
+                        str key = module_struct_key path, name
+                        str symbol = fn_index_get 4, key
+                        if [not str.eq symbol, ''] [ register_unqualified_module_function path, name, symbol ]
+                    ]
+                ]
+            ]
+            depth = source_line_depth raw_line, depth
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    bytes.free lines
+    = 0
+]
+
+fn register_all_unqualified_functions [int unused] int [
+    str paths = g_module_source_paths
+    int n = str.len paths
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at paths, i eq 10] [
+            str path = str.slice paths, start, i
+            if [not str.eq path, ''] [
+                str source = module_read_source path
+                register_module_unqualified_functions path, source
+                str reexport_names = map_get g_module_reexport_function_names, path
+                int reexport_index = 0
+                str reexport_name = selection_name_at reexport_names, reexport_index
+                while [not str.eq reexport_name, ''] [
+                    if [module_name_selected_by_import path, reexport_name] [
+                        str public_key = module_struct_key path, reexport_name
+                        str public_symbol = fn_index_get 5, public_key
+                        if [not str.eq public_symbol, ''] [ register_unqualified_module_function path, reexport_name, public_symbol ]
+                    ]
+                    reexport_index = reexport_index add 1
+                    reexport_name = selection_name_at reexport_names, reexport_index
+                ]
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn register_module_reexport_signatures [int unused] int [
+    int edge = g_module_import_count sub 1
+    while [edge ge 0] [
+        str edge_key = int.str edge
+        str parent = map_get g_module_import_reexport_parents, edge_key
+        if [not str.eq parent, ''] [
+            str child = map_get g_module_import_children, edge_key
+            str selection = map_get g_module_import_selections, edge_key
+            int index = 0
+            str name = selection_name_at selection, index
+            while [not str.eq name, ''] [
+                str child_key = module_struct_key child, name
+                str rename_key = str.concat edge_key, '#'
+                rename_key = str.concat rename_key, name
+                str export_name = map_get g_module_import_renames, rename_key
+                if [str.eq export_name, ''] [ export_name = name ]
+                str parent_key = module_struct_key parent, export_name
+                str fn_symbol = fn_index_get 5, child_key
+                if [not str.eq fn_symbol, ''] [
+                    str old_fn_symbol = fn_index_get 5, parent_key
+                    if [not str.eq old_fn_symbol, '' and not str.eq old_fn_symbol, fn_symbol] [
+                        str duplicate_fn = str.concat 'duplicate facade function export: ', export_name
+                        module_fail duplicate_fn
+                    ]
+                    else [
+                        fn_index_put 5, parent_key, fn_symbol
+                        g_module_reexport_function_names = append_module_name g_module_reexport_function_names, parent, export_name
+                    ]
+                ]
+                str struct_symbol = map_get g_module_public_structs, child_key
+                if [not str.eq struct_symbol, ''] [
+                    str old_struct_symbol = map_get g_module_public_structs, parent_key
+                    if [not str.eq old_struct_symbol, '' and not str.eq old_struct_symbol, struct_symbol] [
+                        str duplicate_struct = str.concat 'duplicate facade type export: ', export_name
+                        module_fail duplicate_struct
+                    ]
+                    else [ g_module_public_structs = map_put g_module_public_structs, parent_key, struct_symbol ]
+                ]
+                str global_symbol = map_get g_module_public_globals, child_key
+                if [not str.eq global_symbol, ''] [
+                    g_module_public_globals = map_put g_module_public_globals, parent_key, global_symbol
+                    g_module_reexport_global_names = append_module_name g_module_reexport_global_names, parent, export_name
+                ]
+                index = index add 1
+                name = selection_name_at selection, index
+            ]
+        ]
+        edge = edge sub 1
+    ]
+    = 0
+]
+
+fn module_marker [str path] str [
+    str out = '#@module '
+    out = str.concat out, path
+    = str.concat out, str.chr 10
+]
+
+fn module_cycle_diagnostic [str target] str [
+    str msg = 'module import cycle: '
+    int n = str.len g_module_load_chain
+    int start = 0
+    int i = 0
+    int found = 0
+    while [i le n] [
+        if [i eq n or str.at g_module_load_chain, i eq 10] [
+            str item = str.slice g_module_load_chain, start, i
+            start = i add 1
+            if [found or str.eq item, target] [
+                if [found] [ msg = str.concat msg, ' -> ' ]
+                msg = str.concat msg, item
+                found = 1
+            ]
+        ]
+        i = i add 1
+    ]
+    if [found] [ msg = str.concat msg, ' -> ' ]
+    = str.concat msg, target
+]
+
+fn module_load_chain_pop [] int [
+    int n = str.len g_module_load_chain
+    if [n eq 0] [ = 0 ]
+    int i = n sub 2
+    while [i ge 0 and str.at g_module_load_chain, i ne 10] [ i = i sub 1 ]
+    if [i lt 0] [ g_module_load_chain = '' ]
+    else [
+        int prefix_end = i add 1
+        g_module_load_chain = str.slice g_module_load_chain, 0, prefix_end
+    ]
+    = 0
+]
+
+# What `key` stands for, and the names `only [..]` lets through it.
+fn record_module_alias [str key, str alias_path, str selection] int [
+    str merged_selection = merge_module_selections [map_get g_module_alias_selections, key], selection
+    g_module_aliases = map_put g_module_aliases, key, alias_path
+    g_module_alias_selections = map_put g_module_alias_selections, key, merged_selection
+    if [str.eq selection, '*'] [ = 0 ]
+    int alias_index = 0
+    str selected_name = selection_name_at selection, alias_index
+    while [not str.eq selected_name, ''] [
+        int last_edge = g_module_import_count sub 1
+        str rename_key = str.concat [str.concat [int.str last_edge], '#'], selected_name
+        str exported_name = map_get g_module_import_renames, rename_key
+        if [str.eq exported_name, ''] [ exported_name = selected_name ]
+        str alias_rename_key = str.concat [str.concat key, '#'], exported_name
+        str old_source_name = map_get g_module_alias_renames, alias_rename_key
+        if [not str.eq old_source_name, '' and not str.eq old_source_name, selected_name] [
+            str collision = str.concat 'module alias name refers to multiple imports: ', exported_name
+            module_fail collision
+        ]
+        else [ g_module_alias_renames = map_put g_module_alias_renames, alias_rename_key, selected_name ]
+        alias_index = alias_index add 1
+        selected_name = selection_name_at selection, alias_index
+    ]
+    = 0
+]
+
+fn record_shared_alias [str alias, str alias_path, str selection] int [
+    if [str.len [map_get g_module_alias_clashes, alias]] [ = 0 ]
+    str old_path = map_get g_module_aliases, alias
+    if [not str.eq old_path, '' and not str.eq old_path, alias_path] [
+        # It means different files: only the files that wrote it may use it.
+        g_module_alias_clashes = map_put g_module_alias_clashes, alias, '1'
+        g_module_aliases = map_put g_module_aliases, alias, ''
+        = 0
+    ]
+    = record_module_alias alias, alias_path, selection
+]
+
+fn load_module [str path] str [
+    str canonical = path_normalize path
+    str key = module_key canonical
+    str active = map_get g_module_stack, key
+    if [not str.eq active, ''] [
+        str msg = module_cycle_diagnostic canonical
+        module_fail msg
+        = ''
+    ]
+    str seen = map_get g_module_seen, key
+    if [not str.eq seen, ''] [ = '' ]
+
+    str source = module_read_source canonical
+    if [not source] [
+        str missing = 'cannot read module: '
+        missing = str.concat missing, canonical
+        module_fail missing
+        = ''
+    ]
+
+    module_record_source_path canonical
+
+    # str.at checks the NUL-terminated length on each access. Scan an
+    # indexed byte buffer once, including the final unterminated line.
+    bytes lines = bytes.from_str source
+    if [not lines] [
+        module_fail 'could not allocate module scan buffer'
+        = ''
+    ]
+    index_module_functions canonical, lines
+    index_module_types canonical, lines
+    # The files this one imported without an alias, for the types it may name.
+    str plain = ''
+    g_module_stack = map_put g_module_stack, key, '1'
+    g_module_load_chain = str.concat g_module_load_chain, canonical
+    g_module_load_chain = str.concat g_module_load_chain, str.chr 10
+    str dependencies = ''
+    int n = bytes.len lines
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or bytes.at lines, i eq 10] [
+            str line = source_span lines, start, i
+            str spec = source_import_path line
+            if [not str.eq spec, ''] [
+                str child = resolve_import_path canonical, spec
+                child = resolve_local_module_file spec, child
+                if [str.eq child, ''] [
+                    bytes.free lines
+                    g_module_stack = map_put g_module_stack, key, ''
+                    module_load_chain_pop []
+                    = ''
+                ]
+                str type_args = import_type_args line
+                line = import_without_type_args line
+                str alias = source_import_alias line
+                str selection = source_import_only_names line
+                if [str.len type_args] [
+                    if [str.eq alias, ''] [ module_fail 'a use with types needs a name: add as name' ]
+                    child = instance_module_path canonical, child, type_args, plain
+                ]
+                if [str.eq alias, ''] [
+                    plain = str.concat [str.concat plain, child], str.chr 10
+                    g_module_plain_imports = map_put g_module_plain_imports, [module_key child], '1'
+                ]
+                if [str.eq selection, '@invalid@'] [
+                    module_fail 'invalid import clause; expected optional as alias and only [name, ...]'
+                ]
+                str reexport_parent = ''
+                if [source_import_is_reexport line] [
+                    if [not str.eq alias, ''] [ module_fail 'pub use does not accept a module alias' ]
+                    if [str.eq selection, '*'] [ module_fail 'pub use requires an explicit only [name, ...] list' ]
+                    reexport_parent = canonical
+                ]
+                str renames = g_parsed_import_renames
+                add_module_import_edge child, selection, reexport_parent, renames
+                if [not str.eq alias, ''] [
+                    str alias_path = path_normalize child
+                    str own = str.concat [str.concat key, '/'], alias
+                    str old_path = map_get g_module_aliases, own
+                    if [not str.eq old_path, '' and not str.eq old_path, alias_path] [
+                        str alias_error = str.concat 'module alias is already used: ', alias
+                        module_fail alias_error
+                    ]
+                    else [
+                        record_module_alias own, alias_path, selection
+                        # The bare name still works in other files while it means one file.
+                        if [not module_is_standard canonical] [ record_shared_alias alias, alias_path, selection ]
+                    ]
+                ]
+                str child_source = load_module child
+                if [not str.eq child_source, ''] [
+                    dependencies = str.concat dependencies, child_source
+                    int dep_n = str.len dependencies
+                    if [dep_n gt 0] [
+                        int dep_last = dep_n sub 1
+                        if [str.at dependencies, dep_last ne 10] [
+                            dependencies = str.concat dependencies, str.chr 10
+                        ]
+                    ]
+                ]
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+
+    bytes.free lines
+    g_module_stack = map_put g_module_stack, key, ''
+    module_load_chain_pop []
+    if [g_module_error] [ = '' ]
+    g_module_seen = map_put g_module_seen, key, '1'
+    source = bind_module_types canonical, source
+    if [g_module_error] [ = '' ]
+    str out = dependencies
+    out = str.concat out, module_marker canonical
+    out = str.concat out, source
+    int out_n = str.len out
+    if [out_n gt 0] [
+        int out_last = out_n sub 1
+        if [str.at out, out_last ne 10] [ out = str.concat out, str.chr 10 ]
+    ]
+    = out
+]
+
+fn load_program [str entry] str [
+    g_has_declarations = false
+    fn_index_reset []
+    g_module_seen = ''
+    g_module_stack = ''
+    g_module_load_chain = ''
+    g_module_error = 0
+    g_module_error_message = ''
+    g_module_aliases = map_new []
+    g_module_type_bindings = map_new []
+    g_module_type_names = map_new []
+    g_module_alias_selections = map_new []
+    g_module_alias_renames = map_new []
+    g_module_functions = ''
+    g_module_explicit_exports = map_new []
+    g_module_public_functions = ''
+    g_module_unqualified_functions = ''
+    g_module_structs = map_new []
+    g_module_public_structs = map_new []
+    g_module_public_globals = map_new []
+    g_module_unqualified_globals = map_new []
+    g_module_unqualified_structs = map_new []
+    g_module_global_names = map_new []
+    g_module_import_children = map_new []
+    g_module_import_selections = map_new []
+    g_module_import_reexport_parents = map_new []
+    g_module_import_renames = map_new []
+    g_module_reexport_function_names = map_new []
+    g_module_reexport_global_names = map_new []
+    g_module_import_count = 0
+    g_decl_public = 0
+    g_module_source_paths = ''
+    g_module_alias_clashes = map_new []
+    g_module_plain_imports = map_new []
+    g_module_unqualified_tiers = map_new []
+    g_module_entry_path = path_normalize entry
+    str source = load_module entry
+    if [not g_module_error] [ register_module_reexport_signatures 0 ]
+    if [not g_module_error] [ register_all_unqualified_functions 0 ]
+    = source
+]

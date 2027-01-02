@@ -1,0 +1,57 @@
+name: Windows
+
+# Windows runners are slow, so this runs when Windows code
+# changes, once a week for everything else, and by hand from the Actions tab.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/windows.yml'
+      - 'tools/bootstrap-windows.ps1'
+      - 'tests/windows/**'
+      - '**/*windows*'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/windows.yml'
+      - 'tools/bootstrap-windows.ps1'
+      - 'tests/windows/**'
+      - '**/*windows*'
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        id: msys
+        with:
+          msystem: CLANG64
+          update: true
+          pacboy: >-
+            clang:p lld:p llvm-tools:p python:p curl:p openssl:p
+            libsodium:p sdl3:p libjpeg-turbo:p libpng:p cairo:p
+            librsvg:p glib2:p libsndfile:p
+      - name: Use CLANG64 from native Windows shells
+        run: Add-Content -Path $env:GITHUB_PATH -Value '${{ steps.msys.outputs.msys2-location }}\clang64\bin'
+      - name: Bootstrap and verify Windows self-hosting
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap-windows.ps1
+      - name: Check Windows runtime, packages, networking and custom linking
+        run: |
+          foreach ($test in 'native-check','package-check','network-link-check','link-args-check') {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests/windows/$test.ps1"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }

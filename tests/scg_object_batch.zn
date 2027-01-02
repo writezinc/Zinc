@@ -1,0 +1,46 @@
+use '../compiler/src/backend/native/x86_64/object.zn' as object
+
+fn main [int argc, ptr str argv] int [
+    if [argc ne 2] [ = 1 ]
+    bytes caller = bytes.alloc 14
+    bytes leaf = bytes.alloc 6
+    ptr object.ScgRelocation inner = sys.alloc 1
+    ptr object.ScgRelocation external = sys.alloc 1
+    ptr object.ScgObjectFunction first = sys.alloc 1
+    ptr object.ScgObjectFunction second = sys.alloc 1
+    ptr object.ScgObjectFunction third = sys.alloc 1
+    if [not caller or not leaf or not inner or not external or not first or not second or not third] [ = 2 ]
+    # sub rsp,8; call symbol; add rsp,8; ret
+    bytes.set caller, 0, 72
+    bytes.set caller, 1, 131
+    bytes.set caller, 2, 236
+    bytes.set caller, 3, 8
+    bytes.set caller, 4, 232
+    bytes.set caller, 9, 72
+    bytes.set caller, 10, 131
+    bytes.set caller, 11, 196
+    bytes.set caller, 12, 8
+    bytes.set caller, 13, 195
+    bytes.set leaf, 0, 184
+    bytes.set leaf, 1, 42
+    bytes.set leaf, 5, 195
+    inner[0] = object.ScgRelocation ['batch_leaf', 5, null]
+    external[0] = object.ScgRelocation ['external_compute', 5, null]
+    third[0] = object.ScgObjectFunction ['batch_external', caller, external, null]
+    second[0] = object.ScgObjectFunction ['batch_leaf', leaf, null, third]
+    first[0] = object.ScgObjectFunction ['batch_caller', caller, inner, second]
+    if [not object.native_object_write_batch argv[1], first] [ = 3 ]
+    second.symbol = 'batch_caller'
+    if [object.native_object_write_batch argv[1], first] [ = 4 ]
+    second.symbol = 'batch_leaf'
+    inner.offset = 12
+    if [object.native_object_write_batch argv[1], first] [ = 5 ]
+    sys.free inner
+    sys.free external
+    sys.free first
+    sys.free second
+    sys.free third
+    bytes.free caller
+    bytes.free leaf
+    = 0
+]

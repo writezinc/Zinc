@@ -1,0 +1,401 @@
+# zinc-x11: a window with a pixel framebuffer, keyboard and mouse, on X11 (XWayland works).
+#
+#     use 'zinc-x11' as x11
+#     x11.open 320, 180, 3, 'My game'      # 320x180 pixels shown 3x larger
+#     ptr int px = x11.pixels []           # 0xRRGGBB per pixel, row by row
+#     while [x11.poll []] [ ... draw ... x11.present [] ]
+#
+# Set ZINC_X11_HEADLESS=1 to run without a display; snapshot writes the frame as a PPM image.
+link 'X11'
+link 'Xfixes'
+
+# sbc:handle
+extern fn XOpenDisplay [ptr char name] ptr char
+# sbc:borrow
+extern fn XDefaultScreen [ptr char d] int
+# sbc:borrow
+extern fn XRootWindow [ptr char d, int screen] long
+# sbc:borrow
+extern fn XBlackPixel [ptr char d, int screen] long
+# sbc:borrow
+extern fn XCreateSimpleWindow [ptr char d, long parent, int x, int y, int w, int h, int border, long border_pixel, long background] long
+# sbc:borrow
+extern fn XStoreName [ptr char d, long w, str name] int
+# sbc:borrow
+extern fn XSelectInput [ptr char d, long w, long mask] int
+# sbc:borrow
+extern fn XMapWindow [ptr char d, long w] int
+# sbc:borrow
+extern fn XDefaultVisual [ptr char d, int screen] ptr char
+# sbc:borrow
+extern fn XDefaultDepth [ptr char d, int screen] int
+# sbc:borrow
+extern fn XDefaultGC [ptr char d, int screen] ptr char
+# sbc:keep
+extern fn XCreateImage [ptr char d, ptr char visual, int depth, int format, int offset, ptr int data, int w, int h, int pad, int bytes_per_line] ptr char
+# sbc:borrow
+extern fn XPutImage [ptr char d, long drawable, ptr char gc, ptr char image, int sx, int sy, int dx, int dy, int w, int h] int
+extern fn XDestroyImage [ptr char image] int
+# sbc:borrow
+extern fn XPending [ptr char d] int
+# sbc:borrow
+extern fn XNextEvent [ptr char d, ptr int event] int
+# sbc:borrow
+extern fn XLookupKeysym [ptr int event, int index] long
+# sbc:borrow
+extern fn XFlush [ptr char d] int
+# sbc:borrow
+extern fn XInternAtom [ptr char d, str name, int only_if_exists] long
+# sbc:borrow
+extern fn XSetWMProtocols [ptr char d, long w, ptr int atoms, int count] int
+# sbc:borrow
+extern fn XGrabPointer [ptr char d, long w, int owner_events, int mask, int pointer_mode, int keyboard_mode, long confine, long cursor, long time] int
+# sbc:borrow
+extern fn XUngrabPointer [ptr char d, long time] int
+# sbc:borrow
+extern fn XWarpPointer [ptr char d, long src, long dest, int sx, int sy, int sw, int sh, int dx, int dy] int
+# sbc:borrow
+extern fn XkbSetDetectableAutoRepeat [ptr char d, int detectable, ptr int supported] int
+# sbc:borrow
+extern fn XFixesHideCursor [ptr char d, long w] int
+# sbc:borrow
+extern fn XFixesShowCursor [ptr char d, long w] int
+extern fn XCloseDisplay [ptr char d] int
+
+# Key codes: lowercase letters, digits and space use their character code.
+pub int key_escape = 283
+pub int key_shift = 481
+pub int key_arrow_left = 337
+pub int key_arrow_up = 338
+pub int key_arrow_right = 339
+pub int key_arrow_down = 340
+pub int key_enter = 269
+pub int key_tab = 265
+
+ptr char g_display = null
+int g_window = 0
+ptr char g_gc = null
+ptr char g_image = null
+ptr int g_pixels = null
+ptr int g_scaled = null
+int client_w = 0
+int client_h = 0
+pub fn window_width [] int [ = client_w ]
+pub fn window_height [] int [ = client_h ]
+int g_width = 0
+int g_height = 0
+int g_scale = 1
+int g_headless = 0
+int g_closed = 0
+int g_delete_atom = 0
+ptr int g_event = null
+ptr int g_keys = null
+ptr int g_key_frame = null
+int g_buttons = 0
+int g_button_hits = 0
+int g_mouse_dx = 0
+int g_mouse_dy = 0
+int g_grabbed = 0
+int g_frame = 1
+
+pub fn open [int width, int height, int scale, str title] int [
+    # X11 image coordinates must fit signed 16 bits. Cap the scaled
+    # framebuffer at 64 MiB and check products before allocating.
+    if [width le 0 or height le 0 or scale le 0] [ = 0 ]
+    if [width gt 32767 div scale or height gt 32767 div scale] [ = 0 ]
+    int ww = width mul scale
+    int wh = height mul scale
+    if [ww gt 16777216 div wh] [ = 0 ]
+    close []
+    client_w = ww
+    client_h = wh
+    g_width = width
+    g_height = height
+    g_scale = scale
+    g_pixels = sys.alloc [width mul height]
+    g_keys = sys.alloc 512
+    g_key_frame = sys.alloc 512
+    g_event = sys.alloc 48
+    if [not g_pixels or not g_keys or not g_key_frame or not g_event] [
+        close []
+        = 0
+    ]
+    int i = 0
+    while [i lt 512] [
+        g_keys[i] = 0
+        g_key_frame[i] = 0
+        i = i add 1
+    ]
+    str headless = process.env 'ZINC_X11_HEADLESS'
+    if [headless and not str.eq headless, ''] [
+        g_headless = 1
+        = 1
+    ]
+    g_display = XOpenDisplay null
+    if [not g_display] [
+        io.print 'zinc-x11: cannot open the X display (is DISPLAY set?)'
+        close []
+        = 0
+    ]
+    int screen = XDefaultScreen g_display
+    int root = XRootWindow g_display, screen
+    int black = XBlackPixel g_display, screen
+    g_window = XCreateSimpleWindow g_display, root, 0, 0, ww, wh, 0, black, black
+    if [not g_window] [
+        close []
+        = 0
+    ]
+    XStoreName g_display, g_window, title
+    # Key press/release, button press/release, pointer motion, focus changes.
+    XSelectInput g_display, g_window, [1 bor 2 bor 4 bor 8 bor 64 bor 2097152 bor 131072]
+    ptr int atoms = sys.alloc 2
+    if [not atoms] [
+        close []
+        = 0
+    ]
+    g_delete_atom = XInternAtom g_display, 'WM_DELETE_WINDOW', 0
+    atoms[0] = g_delete_atom
+    atoms[1] = 0
+    XSetWMProtocols g_display, g_window, atoms, 1
+    sys.free atoms
+    XkbSetDetectableAutoRepeat g_display, 1, null
+    g_gc = XDefaultGC g_display, screen
+    ptr int buffer = g_pixels
+    if [g_scale gt 1] [
+        g_scaled = sys.alloc [ww mul wh]
+        if [not g_scaled] [
+            close []
+            = 0
+        ]
+        buffer = g_scaled
+    ]
+    g_image = XCreateImage g_display, [XDefaultVisual g_display, screen], [XDefaultDepth g_display, screen], 2, 0, buffer, ww, wh, 32, 0
+    if [not g_image] [
+        close []
+        = 0
+    ]
+    XMapWindow g_display, g_window
+    XFlush g_display
+    = 1
+]
+
+pub fn pixels [] ptr int [ = g_pixels ]
+pub fn width [] int [ = g_width ]
+pub fn height [] int [ = g_height ]
+
+pub fn set_title [str title] int [
+    if [not g_display] [ = 0 ]
+    XStoreName g_display, g_window, title
+    = 0
+]
+
+# Show the framebuffer, scaled up by whole pixels.
+pub fn present [] int [
+    if [not g_image] [ = 0 ]
+    int ww = g_width mul g_scale
+    if [g_scale gt 1] [
+        int y = 0
+        while [y lt g_height] [
+            int src = y mul g_width
+            int dst = y mul g_scale mul ww
+            int x = 0
+            while [x lt g_width] [
+                int c = g_pixels[src add x]
+                int o = dst add x mul g_scale
+                int k = 0
+                while [k lt g_scale] [
+                    g_scaled[o add k] = c
+                    k = k add 1
+                ]
+                x = x add 1
+            ]
+            int r = 1
+            while [r lt g_scale] [
+                int copy = dst add r mul ww
+                int j = 0
+                while [j lt ww] [
+                    g_scaled[copy add j] = g_scaled[dst add j]
+                    j = j add 1
+                ]
+                r = r add 1
+            ]
+            y = y add 1
+        ]
+    ]
+    XPutImage g_display, g_window, g_gc, g_image, 0, 0, 0, 0, ww, [g_height mul g_scale]
+    XFlush g_display
+    = 0
+]
+
+# Handle pending window events. Returns 0 once the window has been closed.
+pub fn poll [] int [
+    if [not g_pixels] [ = 0 ]
+    g_frame = g_frame add 1
+    g_mouse_dx = 0
+    g_mouse_dy = 0
+    g_button_hits = 0
+    if [g_headless] [
+        if [g_closed] [ = 0 ]
+        = 1
+    ]
+    int cx = client_w div 2
+    int cy = client_h div 2
+    while [XPending g_display gt 0] [
+        XNextEvent g_display, g_event
+        int kind = g_event[0]
+        # ConfigureNotify, LP64 XConfigureEvent width and height.
+        if [kind eq 22] [
+            client_w = g_event[14]
+            client_h = g_event[15]
+            cx = client_w div 2
+            cy = client_h div 2
+            if [g_grabbed] [ release [] ]
+        ]
+        if [kind eq 2 or kind eq 3] [
+            int sym = XLookupKeysym g_event, 0
+            int k = sym band 511
+            if [kind eq 2] [
+                if [g_keys[k] eq 0] [ g_key_frame[k] = g_frame ]
+                g_keys[k] = 1
+            ] else [ g_keys[k] = 0 ]
+        ]
+        if [kind eq 4] [
+            int b = g_event[21]
+            if [b ge 1 and b le 7] [
+                g_buttons = g_buttons bor [1 shl b]
+                g_button_hits = g_button_hits bor [1 shl b]
+            ]
+        ]
+        if [kind eq 5] [
+            int rb = g_event[21]
+            if [rb ge 1 and rb le 7] [ g_buttons = g_buttons band [[1 shl rb] bxor 255] ]
+        ]
+        if [kind eq 6 and g_grabbed] [
+            g_mouse_dx = g_mouse_dx add [g_event[16] sub cx]
+            g_mouse_dy = g_mouse_dy add [g_event[17] sub cy]
+        ]
+        if [kind eq 33 and g_event[14] eq g_delete_atom] [ g_closed = 1 ]
+        if [kind eq 10] [ release [] ]
+    ]
+    if [g_grabbed and [g_mouse_dx ne 0 or g_mouse_dy ne 0]] [
+        XWarpPointer g_display, 0, g_window, 0, 0, 0, 0, cx, cy
+    ]
+    if [g_closed] [ = 0 ]
+    = 1
+]
+
+pub fn key_down [int key] int [
+    if [not g_keys] [ = 0 ]
+    = g_keys[key band 511]
+]
+
+# 1 only on the frame the key went down.
+pub fn key_hit [int key] int [
+    if [not g_key_frame] [ = 0 ]
+    if [g_key_frame[key band 511] eq g_frame] [ = 1 ]
+    = 0
+]
+
+# Buttons: 1 left, 2 middle, 3 right, 4 and 5 the wheel.
+pub fn mouse_down [int button] int [ = [g_buttons shr button] band 1 ]
+pub fn mouse_hit [int button] int [ = [g_button_hits shr button] band 1 ]
+pub fn mouse_dx [] int [ = g_mouse_dx ]
+pub fn mouse_dy [] int [ = g_mouse_dy ]
+pub fn grabbed [] int [ = g_grabbed ]
+
+# Capture the mouse for looking around: hidden, held in the window, reported as movement.
+pub fn grab [] int [
+    if [not g_display or g_grabbed] [ = 0 ]
+    int ok = XGrabPointer g_display, g_window, 1, [4 bor 8 bor 64], 1, 1, g_window, 0, 0
+    if [ok ne 0] [ = 0 ]
+    XFixesHideCursor g_display, g_window
+    XWarpPointer g_display, 0, g_window, 0, 0, 0, 0, [client_w div 2], [client_h div 2]
+    g_grabbed = 1
+    = 1
+]
+
+pub fn release [] int [
+    if [g_headless or g_grabbed eq 0] [ = 0 ]
+    XUngrabPointer g_display, 0
+    XFixesShowCursor g_display, g_window
+    g_grabbed = 0
+    = 0
+]
+
+pub fn close [] int [
+    release []
+    # XDestroyImage frees the buffer passed to XCreateImage.
+    if [g_image] [
+        # sbc:trust
+        XDestroyImage g_image
+        if [g_scaled] [ g_scaled = null ]
+        else [ g_pixels = null ]
+    ]
+    # sbc:trust
+    if [g_display] [ XCloseDisplay g_display ]
+    # sbc:trust
+    if [g_pixels] [ sys.free g_pixels ]
+    # sbc:trust
+    if [g_scaled] [ sys.free g_scaled ]
+    # sbc:trust
+    if [g_event] [ sys.free g_event ]
+    # sbc:trust
+    if [g_keys] [ sys.free g_keys ]
+    # sbc:trust
+    if [g_key_frame] [ sys.free g_key_frame ]
+    g_display = null
+    g_window = 0
+    g_gc = null
+    g_image = null
+    g_pixels = null
+    g_scaled = null
+    g_event = null
+    g_keys = null
+    g_key_frame = null
+    g_width = 0
+    g_height = 0
+    g_scale = 1
+    g_headless = 0
+    g_closed = 0
+    g_delete_atom = 0
+    g_buttons = 0
+    g_button_hits = 0
+    g_mouse_dx = 0
+    g_mouse_dy = 0
+    g_grabbed = 0
+    g_frame = 1
+    = 0
+]
+
+# Write the framebuffer as a binary PPM image (works headless too).
+pub fn snapshot [str path] int [
+    if [not g_pixels] [ = 0 ]
+    str header = 'P6 '
+    header = str.concat header, int.str g_width
+    header = str.concat header, ' '
+    header = str.concat header, int.str g_height
+    header = str.concat header, ' 255'
+    header = str.concat header, str.chr 10
+    int count = g_width mul g_height
+    bytes body = bytes.alloc [count mul 3]
+    int i = 0
+    while [i lt count] [
+        int c = g_pixels[i]
+        int o = i mul 3
+        bytes.set body, o, [[c shr 16] band 255]
+        bytes.set body, [o add 1], [[c shr 8] band 255]
+        bytes.set body, [o add 2], [c band 255]
+        i = i add 1
+    ]
+    bytes head = bytes.from_str header
+    bytes file = bytes.concat head, body
+    int ok = fs.write_bytes path, file
+    bytes.free head
+    bytes.free body
+    bytes.free file
+    = ok
+]
+
+# Borrowed X11 handles for presentation backends. Valid until close().
+pub fn native_display [] ptr char [ = g_display ]
+pub fn native_window [] int [ = g_window ]

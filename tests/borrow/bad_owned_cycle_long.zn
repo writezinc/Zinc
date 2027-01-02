@@ -1,0 +1,24 @@
+# expect: may already own that block
+# The same through a third block.
+struct Node [
+    # sbc:own
+    str name
+    # sbc:own
+    ptr Node next
+]
+fn mk [] ptr Node [
+    ptr Node n = sys.alloc 1
+    n.name = str.slice 'abc', 0, 3
+    = n
+]
+fn second [ptr Node n] ptr Node [ = n.next ]
+fn main [] int [
+    ptr Node x = mk []
+    x.next = mk []
+    ptr Node y = second x
+    ptr Node w = mk []
+    if [y] [ y.next = w ]
+    if [y] [ w.next = x ]
+    io.print x.name
+    = 0
+]

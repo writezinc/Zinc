@@ -1,0 +1,5 @@
+use './modules/selective.zn' only [hidden]
+
+fn main [] int [
+    = 0
+]

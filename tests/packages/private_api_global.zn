@@ -1,0 +1,5 @@
+use 'math' as math
+
+fn main [] int [
+    = math.private_origin
+]

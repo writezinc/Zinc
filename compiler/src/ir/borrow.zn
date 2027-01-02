@@ -1,0 +1,3732 @@
+# Selective borrow checking (SBC): a static check that nothing is used after it
+# was released, released twice, or released by code that does not own it.
+# Off unless ZINC_SBC is warn or strict. See docs/BORROW_CHECK.md.
+#
+# One rule carries the guarantee: a release must be of an object that nothing
+# else can still reach. Loads from memory and globals are then always safe, and
+# only releases and what follows them need to be looked at closely.
+#
+# As each function is finished, its pointer operations are copied into a small
+# program of their own, taken before temp copy-out: that has every alias the
+# copied program has, and copy-out already keeps block strings from dangling.
+# When all functions are known, sbc_finish computes what each one does with its
+# pointer parameters, then follows the control flow of those that release.
+
+int g_sbc = 0
+# ZINC_SBC_FULL=1 follows the control flow of every function, which has to give
+# the same diagnostics. It is there to test the selection.
+bool g_sbc_full = false
+
+struct SbcVec [
+    ptr int data
+    int count
+    int capacity
+]
+
+struct SbcFn [
+    str name
+    str file
+    int first
+    int last
+    int vars
+    int first_var
+    int params
+    int sites
+    int flags
+    int consumes
+    int retains
+    int ret_params
+    int ret_flags
+    # Owned slots: the ones it reads, stores into and releases, as bits by kind,
+    # the parameters it takes ownership of, and whether it returns a borrow.
+    int reads
+    int writes
+    int released
+    int adopts
+    int borrows
+    # The parameters it can be given from an owned slot: it provably does not
+    # release what is there while it may still use it.
+    int spares
+    # The parameters that must arrive owning no block, since it puts them under
+    # one it cannot place, and whether what it returns may own blocks.
+    int needs_leaf
+    int ret_kids
+    # Its access paths into owned slots.
+    int first_row
+    int rows
+    # The rounds in which the summary last changed and was last computed.
+    int changed_at
+    int computed_at
+]
+
+# Instructions, SBC_STRIDE integers each: op, a, b, c, line, start, end.
+ptr SbcVec g_sbc_code = null
+ptr SbcVec g_sbc_args = null
+# The name of each variable of each function, as an index into g_sbc_strings.
+ptr SbcVec g_sbc_varnames = null
+ptr str g_sbc_strings = null
+int g_sbc_string_count = 0
+int g_sbc_string_capacity = 0
+ptr IrNameTable g_sbc_string_ids = null
+ptr SbcFn g_sbc_fns = null
+int g_sbc_fn_count = 0
+int g_sbc_fn_capacity = 0
+ptr IrNameTable g_sbc_fn_ids = null
+# Source positions of the records of the function being built.
+ptr SbcVec g_sbc_pos = null
+# The names of its locals, by the address value that holds each one.
+ptr IrNameTable g_sbc_locals = null
+# `# sbc:...` comments by file and line, and the contracts of externs by name.
+ptr IrNameTable g_sbc_pragmas = null
+ptr IrNameTable g_sbc_externs = null
+ptr IrNameTable g_sbc_reported = null
+bool g_sbc_fn_trusted = false
+
+fn sbc_op_set [] int [ = 1 ]
+fn sbc_op_param [] int [ = 2 ]
+fn sbc_op_copy [] int [ = 3 ]
+fn sbc_op_phi [] int [ = 4 ]
+fn sbc_op_view [] int [ = 5 ]
+fn sbc_op_new [] int [ = 6 ]
+fn sbc_op_net [] int [ = 7 ]
+fn sbc_op_free [] int [ = 8 ]
+fn sbc_op_use [] int [ = 9 ]
+fn sbc_op_escape [] int [ = 10 ]
+fn sbc_op_extern [] int [ = 11 ]
+fn sbc_op_call [] int [ = 12 ]
+fn sbc_op_ret [] int [ = 13 ]
+fn sbc_op_label [] int [ = 14 ]
+fn sbc_op_jump [] int [ = 15 ]
+fn sbc_op_cjump [] int [ = 16 ]
+fn sbc_op_stop [] int [ = 17 ]
+# Something the checker does not understand, which it must not accept.
+fn sbc_op_lost [] int [ = 18 ]
+# Owned slots: through an access path that is followed, or through one that is
+# not (an element, or an address reached some other way).
+fn sbc_op_slot_load [] int [ = 19 ]
+fn sbc_op_slot_store [] int [ = 20 ]
+fn sbc_op_loose_load [] int [ = 21 ]
+fn sbc_op_loose_store [] int [ = 22 ]
+# A whole struct is written over the fields of element 0 of a base.
+fn sbc_op_overwrite [] int [ = 23 ]
+# The function returns: every emptied slot must have been filled again.
+fn sbc_op_leave [] int [ = 24 ]
+# The owned field of an element is released and set to null straight after.
+fn sbc_op_take [] int [ = 25 ]
+
+fn sbc_stride [] int [ = 7 ]
+
+# Objects: what a variable may point to.
+fn sbc_unknown [] int [ = 0 ]
+fn sbc_static [] int [ = 1 ]
+fn sbc_env [] int [ = 2 ]
+fn sbc_net [] int [ = 3 ]
+fn sbc_first_param [] int [ = 4 ]
+
+# The word after a variable's set: it may view a bytes buffer, may point to
+# released memory, and that memory was a net.call result.
+fn sbc_view [] int [ = 1 ]
+fn sbc_dangling [] int [ = 2 ]
+fn sbc_stale_net [] int [ = 4 ]
+# It may be a string that a temp block takes back when it ends.
+fn sbc_block_string [] int [ = 8 ]
+# It may be in an owned slot that is not being followed.
+fn sbc_borrow [] int [ = 16 ]
+# A parameter the caller still owns, which may be in one of the caller's slots.
+fn sbc_caller [] int [ = 32 ]
+# It was given another pointer type with `as`.
+fn sbc_recast [] int [ = 64 ]
+# It has been in an owned slot at some point.
+fn sbc_owned_once [] int [ = 128 ]
+
+# One bit for each of the first parameters: the value may be something other
+# than that parameter's block or one it owns. Clear is a proof; a block strictly
+# under a parameter is not the parameter, owned slots not going round.
+fn sbc_lineage_params [] int [ = 22 ]
+fn sbc_lineage_bit [int param] int [ = 1 shl [param add 8] ]
+fn sbc_lineage_all [] int [ = 1073741568 ]
+# A parameter that would be released if the caller has it in an owned slot.
+# That is no fault here; it is one at a call that passes such a value.
+fn sbc_at_risk [] int [ = 1 shl 30 ]
+
+# The word of an access path: nothing is known about it on some way here, and
+# it was released or moved out and not filled again.
+fn sbc_unseen [] int [ = 1 ]
+fn sbc_emptied [] int [ = 2 ]
+
+# Access paths followed in one function, as bits of a variable's second word.
+fn sbc_max_rows [] int [ = 30 ]
+
+# Function flags.
+fn sbc_trusted [] int [ = 1 ]
+fn sbc_releases [] int [ = 2 ]
+fn sbc_uses_net [] int [ = 4 ]
+fn sbc_uses_slots [] int [ = 8 ]
+
+# Where a function's results come from.
+fn sbc_ret_fresh [] int [ = 1 ]
+fn sbc_ret_unknown [] int [ = 2 ]
+fn sbc_ret_view [] int [ = 4 ]
+fn sbc_ret_static [] int [ = 8 ]
+
+# Parameters past this many are treated as freed and kept by their function.
+fn sbc_max_params [] int [ = 30 ]
+
+# ---- owned slots -----------------------------------------------------------
+#
+# A pointer field or global marked `# sbc:own` holds the only stored copy of
+# its block: nothing else in memory points there. So releasing it can only
+# leave locals dangling, plus the slot itself, which must be filled again before
+# anything can read it. These are kept whether or not the checker is on, since
+# allocation of a struct with owned fields has to clear them.
+
+# "Struct.index" or "$g:name" of an owned slot to its kind.
+ptr IrNameTable g_sbc_own = null
+ptr IrNameTable g_sbc_owning = null
+ptr SbcVec g_sbc_kind_types = null
+ptr str g_sbc_kind_names = null
+int g_sbc_kind_count = 0
+
+fn sbc_field_key [str name, int index] str [
+    str key = str.concat name, '.'
+    = str.concat key, int.str index
+]
+
+# A slot's kind, and the bit that stands for it in a summary.
+fn sbc_add_kind [str key, str label, str typ] int [
+    if [g_sbc_kind_count eq 1024] [ = fatal 'too many owned fields and globals' ]
+    g_sbc_kind_names[g_sbc_kind_count] = str.slice label, 0, str.len label
+    sbc_push g_sbc_kind_types, [sbc_string typ]
+    ir_names_add g_sbc_own, key, g_sbc_kind_count
+    g_sbc_kind_count = g_sbc_kind_count add 1
+    = 0
+]
+
+fn sbc_kind_bit [int kind] int [
+    if [kind gt 29] [ = 1 shl 29 ]
+    = 1 shl kind
+]
+
+fn sbc_kind_of [str key] int [
+    ptr IrNameNode node = ir_names_find g_sbc_own, key
+    if [node] [ = node.block ]
+    = 0 sub 1
+]
+
+fn sbc_pointer_type [str typ] bool [ = str.eq typ, 'str' or str.eq typ, 'bytes' or str.starts typ, 'ptr ' ]
+
+fn sbc_own_field [str name, int index, str typ, str field] int [
+    if [not sbc_pointer_type typ] [ = fatal '# sbc:own goes on a pointer field' ]
+    str label = str.concat [sbc_shown name], '.'
+    label = str.concat label, field
+    g_sbc_field_kinds = g_sbc_field_kinds add 1
+    = sbc_add_kind [sbc_field_key name, index], label, typ
+]
+
+fn sbc_own_global [str name, str typ, bool empty] int [
+    if [not sbc_pointer_type typ] [ = fatal '# sbc:own goes on a pointer global' ]
+    if [not empty] [ = fatal 'a global marked # sbc:own starts as null' ]
+    = sbc_add_kind [str.concat '$g:', name], [sbc_shown name], typ
+]
+
+# Whether values of a struct hold owned slots, itself or in a struct inside it.
+fn sbc_owning [str name] bool [
+    if [g_sbc_field_kinds eq 0 or not is_struct_type name] [ = false ]
+    ptr IrNameNode node = ir_names_find g_sbc_owning, name
+    if [node] [ = node.block eq 1 ]
+    ir_names_add g_sbc_owning, name, 0
+    ptr IrNameNode seen = ir_names_find g_sbc_owning, name
+    bool found = false
+    int i = 0
+    str field = struct_field_name name, 0
+    while [str.len field] [
+        str typ = struct_field_type name, field
+        if [sbc_kind_of [sbc_field_key name, i] ge 0] [ found = true ]
+        if [str.starts typ, 'arr '] [
+            int space = 4
+            while [space lt str.len typ and str.at typ, space ne 32] [ space = space add 1 ]
+            typ = str.slice typ, [space add 1], [str.len typ]
+        ]
+        if [sbc_owning typ] [ found = true ]
+        i = i add 1
+        field = struct_field_name name, i
+    ]
+    if [found] [ seen.block = 1 ]
+    = found
+]
+
+# Stores null in the owned fields of a struct just allocated, since releasing
+# whatever malloc left there would release memory the program does not own.
+fn sbc_zero_fields [str name, str address] int [
+    int i = 0
+    str field = struct_field_name name, 0
+    while [str.len field] [
+        str typ = struct_field_type name, field
+        bool owned = sbc_kind_of [sbc_field_key name, i] ge 0
+        if [owned or sbc_owning typ] [
+            str member = ir_field_addr name, address, int.str i
+            if [owned] [ ir_store typ, 'null', member ]
+            else [ sbc_zero_fields typ, member ]
+        ]
+        i = i add 1
+        field = struct_field_name name, i
+    ]
+    = 0
+]
+
+fn sbc_zero_owned [str value, str name] int [
+    str yes = ir_new_label 'own.zero'
+    str done = ir_new_label 'own.done'
+    ir_cbranch [ir_truthy_pointer value], yes, done
+    ir_label yes
+    sbc_zero_fields name, value
+    ir_branch done
+    ir_label done
+    = 0
+]
+
+# Values of the function being parsed that were given another pointer type,
+# and loads that only named the target of an assignment.
+ptr IrNameTable g_sbc_casts = null
+ptr IrNameTable g_sbc_targets = null
+
+fn sbc_note_target [str value] int [
+    ir_names_bind g_sbc_targets, value, ''
+    = 0
+]
+
+fn sbc_note_cast [str value, str to] int [
+    ir_names_bind g_sbc_casts, value, to
+    = 0
+]
+
+fn sbc_vec_new [] ptr SbcVec [
+    ptr SbcVec v = sys.alloc 1
+    ptr int data = sys.alloc 64
+    if [not v or not data] [ fatal 'could not allocate borrow check data' ]
+    v[0] = SbcVec [data, 0, 64]
+    = v
+]
+
+fn sbc_push [ptr SbcVec v, int x] int [
+    if [v.count eq v.capacity] [
+        v.capacity = v.capacity mul 2
+        v.data = sys.realloc v.data, v.capacity
+        if [not v.data] [ = fatal 'could not grow borrow check data' ]
+    ]
+    ptr int data = v.data
+    data[v.count] = x
+    v.count = v.count add 1
+    = 0
+]
+
+fn sbc_at [ptr SbcVec v, int i] int [
+    ptr int data = v.data
+    = data[i]
+]
+
+fn sbc_put [ptr SbcVec v, int i, int x] int [
+    ptr int data = v.data
+    data[i] = x
+    = 0
+]
+
+fn sbc_free_vec [ptr SbcVec v] int [
+    sys.free v.data
+    sys.free v
+    = 0
+]
+
+fn sbc_string [str text] int [
+    ptr IrNameNode node = ir_names_find g_sbc_string_ids, text
+    if [node] [ = node.block ]
+    if [g_sbc_string_count eq g_sbc_string_capacity] [
+        g_sbc_string_capacity = g_sbc_string_capacity mul 2
+        g_sbc_strings = sys.realloc g_sbc_strings, g_sbc_string_capacity
+    ]
+    int id = g_sbc_string_count
+    g_sbc_strings[id] = str.slice text, 0, str.len text
+    g_sbc_string_count = id add 1
+    ir_names_add g_sbc_string_ids, text, id
+    = id
+]
+
+# Set by --borrow=MODE, which wins over ZINC_SBC and zinc.toml.
+str g_sbc_flag = ''
+
+# `borrow` under [build] in the nearest zinc.toml at or above the entry file.
+fn sbc_manifest_mode [] str [
+    str current = path_dirname g_module_entry_path
+    int done = 0
+    while [not done] [
+        str folder = current
+        if [str.eq folder, ''] [ folder = '.' ]
+        str manifest = path_append_part folder, 'zinc.toml'
+        if [fs.exists manifest] [ = manifest_field folder, 'build', 'borrow' ]
+        str parent = path_dirname current
+        if [str.eq parent, current] [ done = 1 ]
+        current = parent
+    ]
+    = ''
+]
+
+# The mode comes from --borrow, else ZINC_SBC, else zinc.toml. A value that is
+# not a mode is an error, so that a misspelled strict cannot pass as no check.
+fn sbc_begin_module [] int [
+    g_sbc = 0
+    g_sbc_pragmas = ir_names_new 64
+    g_sbc_own = ir_names_new 64
+    g_sbc_owning = ir_names_new 64
+    g_sbc_casts = ir_names_new 16
+    g_sbc_targets = ir_names_new 16
+    g_sbc_kind_types = sbc_vec_new []
+    g_sbc_kind_names = sys.alloc 1024
+    g_sbc_kind_count = 0
+    g_sbc_field_kinds = 0
+    g_sbc_last_type = 0
+    g_sbc_string_capacity = 256
+    g_sbc_strings = sys.alloc g_sbc_string_capacity
+    g_sbc_string_count = 0
+    g_sbc_string_ids = ir_names_new 4096
+    str mode = str.slice g_sbc_flag, 0, str.len g_sbc_flag
+    if [str.eq mode, ''] [
+        str variable = process.env 'ZINC_SBC'
+        if [variable] [ mode = variable ]
+    ]
+    if [str.eq mode, ''] [ mode = sbc_manifest_mode [] ]
+    if [str.eq mode, '' or str.eq mode, 'off'] [ = 0 ]
+    if [str.eq mode, 'warn'] [ g_sbc = 1 ]
+    else [
+        if [str.eq mode, 'strict'] [ g_sbc = 2 ]
+        else [ = fatal 'the borrow mode (--borrow, ZINC_SBC or [build] borrow) must be off, warn or strict' ]
+    ]
+    str full = process.env 'ZINC_SBC_FULL'
+    g_sbc_full = false
+    if [full and str.eq full, '1'] [ g_sbc_full = true ]
+    g_sbc_code = sbc_vec_new []
+    g_sbc_args = sbc_vec_new []
+    g_sbc_varnames = sbc_vec_new []
+    g_sbc_pos = sbc_vec_new []
+    g_sbc_vartypes = sbc_vec_new []
+    g_sbc_rows = sbc_vec_new []
+    # Type 0 stands for a type that is not known.
+    sbc_string ''
+    g_sbc_fn_capacity = 64
+    g_sbc_fns = sys.alloc g_sbc_fn_capacity
+    g_sbc_fn_count = 0
+    g_sbc_fn_ids = ir_names_new 1024
+    g_sbc_locals = ir_names_new 64
+    g_sbc_externs = ir_names_new 64
+    g_sbc_reported = ir_names_new 64
+    = 0
+]
+
+# The lexer hands over every `# sbc:` comment.
+fn sbc_pragma [str comment, str file, int line] int [
+    str key = str.concat file, ':'
+    key = str.concat key, int.str line
+    ir_names_bind g_sbc_pragmas, key, str.trim str.slice comment, 6, str.len comment
+    = 0
+]
+
+# The word of the pragma on the line above `line`, or ''.
+fn sbc_pragma_above [str file, int line] str [
+    str key = str.concat file, ':'
+    key = str.concat key, int.str [line sub 1]
+    ptr IrNameNode node = ir_names_find g_sbc_pragmas, key
+    if [node] [ = node.text ]
+    = ''
+]
+
+fn sbc_extern_declared [str name, str file, int line] int [
+    str word = sbc_pragma_above file, line
+    if [str.eq word, ''] [ = 0 ]
+    if [not str.eq word, 'borrow' and not str.eq word, 'keep' and not str.eq word, 'free' and not str.eq word, 'new' and not str.eq word, 'handle'] [
+        = fatal 'an extern takes # sbc:borrow, # sbc:keep, # sbc:free, # sbc:new or # sbc:handle'
+    ]
+    ir_names_bind g_sbc_externs, name, word
+    = 0
+]
+
+fn sbc_note_position [int index] int [
+    int wanted = [index add 1] mul 3
+    while [g_sbc_pos.count lt wanted] [ sbc_push g_sbc_pos, 0 ]
+    int at = index mul 3
+    sbc_put g_sbc_pos, at, g_prev_line
+    sbc_put g_sbc_pos, [at add 1], g_prev_start
+    sbc_put g_sbc_pos, [at add 2], g_prev_end
+    = 0
+]
+
+fn sbc_name_local [str addr, str name] int [
+    ir_names_bind g_sbc_locals, addr, name
+    = 0
+]
+
+# ---- encoding one function -------------------------------------------------
+
+# State of the encoder, for the function at hand.
+ptr int g_sbc_value_var = null
+# For the address of a pointer local: whether it has been stored into. And
+# whether the function has reached its first branch or label.
+ptr int g_sbc_slot_stored = null
+# How many struct fields are marked own. With none, there are no paths to
+# follow and no struct that owns anything.
+int g_sbc_field_kinds = 0
+# The type last given to a variable, as an index into g_sbc_strings.
+int g_sbc_last_type = 0
+# For a value read from an owned field that no path follows: its kind plus one.
+ptr int g_sbc_value_loose = null
+bool g_sbc_branched = false
+# 0: a pointer value. 1: the address of a pointer local. 2: an address reached
+# through a pointer.
+ptr int g_sbc_value_kind = null
+int g_sbc_value_limit = 0
+int g_sbc_var_count = 0
+int g_sbc_site_count = 0
+ptr SbcVec g_sbc_param_vars = null
+str g_sbc_params_text = ''
+int g_sbc_param_count = 0
+int g_sbc_record = 0
+int g_sbc_flags = 0
+int g_sbc_first_var = 0
+# For a condition that tests a pointer local against null: the local, and
+# whether the condition is true when it is null.
+# For an address value, what is stored there, for diagnostics.
+# The record that took the address of a field, plus one; -1 for an element.
+ptr int g_sbc_what = null
+ptr int g_sbc_test_slot = null
+ptr int g_sbc_test_null = null
+# The static type of each variable of each function, as a string.
+ptr SbcVec g_sbc_vartypes = null
+
+# Access paths, SBC_ROW integers each: base, kind, label.
+fn sbc_row_width [] int [ = 3 ]
+ptr SbcVec g_sbc_rows = null
+int g_sbc_first_row = 0
+int g_sbc_row_count = 0
+ptr IrNameTable g_sbc_row_ids = null
+# A base is the local or the path a pointer was read from: 2 * variable or
+# 2 * row + 1. None for a global, and the rest for what is not followed.
+fn sbc_no_base [] int [ = 0 sub 1 ]
+fn sbc_untracked [] int [ = 0 sub 2 ]
+fn sbc_element [] int [ = 0 sub 3 ]
+fn sbc_temporary [] int [ = 0 sub 4 ]
+# For a value that is a pointer: the base it was read from.
+ptr int g_sbc_value_from = null
+# For a value that is an address: the base below it, the fields walked from
+# there, and the kind of the owned slot there, or -1.
+ptr int g_sbc_addr_base = null
+ptr str g_sbc_addr_path = null
+ptr str g_sbc_addr_label = null
+ptr int g_sbc_addr_kind = null
+# For a value that is a struct: 1 for a temporary on the stack that holds one,
+# 2 for a copy read from it.
+ptr int g_sbc_value_struct = null
+# For an address inside such a temporary: which one.
+ptr int g_sbc_addr_temp = null
+# What a struct literal puts in owned fields, held back until the struct is
+# stored where it goes: temporary, path, label, kind, variable.
+ptr SbcVec g_sbc_pending = null
+
+fn sbc_new_var [str name] int [
+    sbc_push g_sbc_varnames, [sbc_string name]
+    sbc_push g_sbc_vartypes, 0
+    g_sbc_var_count = g_sbc_var_count add 1
+    = g_sbc_var_count sub 1
+]
+
+# Another variable with the name of `var`, without looking the name up again.
+fn sbc_new_var_like [int var] int [
+    sbc_push g_sbc_varnames, [sbc_at g_sbc_varnames, [g_sbc_first_var add var]]
+    sbc_push g_sbc_vartypes, 0
+    g_sbc_var_count = g_sbc_var_count add 1
+    = g_sbc_var_count sub 1
+]
+
+fn sbc_typed [int var, str typ] int [
+    if [var lt 0] [ = 0 ]
+    # Most are of the type the one before was.
+    if [not str.eq typ, g_sbc_strings[g_sbc_last_type]] [ g_sbc_last_type = sbc_string typ ]
+    = sbc_put g_sbc_vartypes, [g_sbc_first_var add var], g_sbc_last_type
+]
+
+fn sbc_lost [str why] int [ = sbc_emit [sbc_op_lost []], [sbc_string why], 0, 0 ]
+
+fn sbc_row_label [int row] str [
+    int at = [g_sbc_first_row add row] mul sbc_row_width []
+    = g_sbc_strings[sbc_at g_sbc_rows, [at add 2]]
+]
+
+# The access path `base` then `path`, or -1 when there are too many to follow.
+fn sbc_row [int base, str path, int kind, str label] int [
+    str key = str.concat [int.str base], ':'
+    key = str.concat key, path
+    ptr IrNameNode node = ir_names_find g_sbc_row_ids, key
+    if [node] [ = node.block ]
+    if [g_sbc_row_count eq sbc_max_rows []] [ = 0 sub 1 ]
+    int id = g_sbc_row_count
+    g_sbc_row_count = id add 1
+    sbc_push g_sbc_rows, base
+    sbc_push g_sbc_rows, kind
+    sbc_push g_sbc_rows, [sbc_string label]
+    ir_names_add g_sbc_row_ids, key, id
+    = id
+]
+
+# The owned slot an address stands for: a global, or a field of a followed
+# base. -1 when it is not an owned slot; `kind` then says so too.
+fn sbc_slot_kind [str addr] int [
+    if [g_sbc_kind_count eq 0] [ = 0 sub 1 ]
+    if [str.starts addr, '$g:'] [ = sbc_kind_of addr ]
+    int n = temp_value_number addr
+    if [n lt 0 or n ge g_sbc_value_limit] [ = 0 sub 1 ]
+    = g_sbc_addr_kind[n]
+]
+
+fn sbc_slot_row [str addr, int kind] int [
+    if [str.starts addr, '$g:'] [ = sbc_row [sbc_no_base []], addr, kind, g_sbc_kind_names[kind] ]
+    int n = temp_value_number addr
+    if [g_sbc_addr_base[n] lt 0] [ = 0 sub 1 ]
+    = sbc_row g_sbc_addr_base[n], g_sbc_addr_path[n], kind, g_sbc_addr_label[n]
+]
+
+fn sbc_var_label [int first_var, int var] str [
+    = g_sbc_strings[sbc_at g_sbc_varnames, [first_var add var]]
+]
+
+fn sbc_emit [int op, int a, int b, int c] int [
+    sbc_push g_sbc_code, op
+    sbc_push g_sbc_code, a
+    sbc_push g_sbc_code, b
+    sbc_push g_sbc_code, c
+    int at = g_sbc_record mul 3
+    if [[at add 2] lt g_sbc_pos.count] [
+        sbc_push g_sbc_code, [sbc_at g_sbc_pos, at]
+        sbc_push g_sbc_code, [sbc_at g_sbc_pos, [at add 1]]
+        sbc_push g_sbc_code, [sbc_at g_sbc_pos, [at add 2]]
+    ]
+    else [
+        sbc_push g_sbc_code, 0
+        sbc_push g_sbc_code, 0
+        sbc_push g_sbc_code, 0
+    ]
+    = 0
+]
+
+# The variable an operand stands for, or -1 when it cannot hold a pointer.
+# Variables 0, 1 and 2 are null, static data and an unknown pointer.
+fn sbc_operand [str text] int [
+    if [str.starts text, '$v'] [
+        int n = temp_value_number text
+        if [n lt 0 or n ge g_sbc_value_limit] [ = 0 sub 1 ]
+        = g_sbc_value_var[n]
+    ]
+    if [str.eq text, 'null' or str.eq text, '$zero'] [ = 0 ]
+    if [str.starts text, '$s:'] [ = 1 ]
+    if [str.starts text, '$p:'] [
+        int i = 0
+        while [i lt g_sbc_param_count] [
+            str pname = ir_param_name g_sbc_params_text, i
+            if [str.eq pname, [str.slice text, 3, str.len text]] [ = sbc_at g_sbc_param_vars, i ]
+            i = i add 1
+        ]
+    ]
+    = 0 sub 1
+]
+
+# The variable for an operand that is a pointer value. One the encoder did not
+# see being made is an error and not merely unknown, which would miss aliases.
+fn sbc_value [str text] int [
+    int var = sbc_operand text
+    if [var ge 0] [ = var ]
+    if [not str.starts text, '$g:' and not str.starts text, '$a:'] [
+        sbc_emit [sbc_op_lost []], [sbc_string 'cannot follow where this pointer comes from'], 0, 0
+    ]
+    = 2
+]
+
+# The number of a value that is the address of a pointer local, or -1.
+fn sbc_slot [str text] int [
+    int n = temp_value_number text
+    if [n lt 0 or n ge g_sbc_value_limit] [ = 0 sub 1 ]
+    if [g_sbc_value_var[n] lt 0 or g_sbc_value_kind[n] ne 1] [ = 0 sub 1 ]
+    = g_sbc_value_var[n]
+]
+
+fn sbc_define [str out, int var, int kind] int [
+    int n = temp_value_number out
+    if [n lt 0 or n ge g_sbc_value_limit] [ = 0 ]
+    g_sbc_value_var[n] = var
+    g_sbc_value_kind[n] = kind
+    = 0
+]
+
+# Where a value was read from, for the paths that start there.
+fn sbc_read_from [str out, int base] int [
+    int n = temp_value_number out
+    if [n ge 0 and n lt g_sbc_value_limit] [ g_sbc_value_from[n] = base ]
+    = 0
+]
+
+fn sbc_origin [str value] int [
+    int n = temp_value_number value
+    if [n lt 0 or n ge g_sbc_value_limit] [ = sbc_untracked [] ]
+    = g_sbc_value_from[n]
+]
+
+fn sbc_fresh_builtin [str name] bool [
+    if [str.eq name, 'str.concat' or str.eq name, 'str.slice' or str.eq name, 'str.trim' or str.eq name, 'str.chr'] [ = true ]
+    if [str.eq name, 'int.str' or str.eq name, 'long.str' or str.eq name, 'float.str' or str.eq name, 'bytes.to_str'] [ = true ]
+    if [str.eq name, 'io.read_line' or str.eq name, 'io.read_text' or str.eq name, 'fs.read_text'] [ = true ]
+    if [str.eq name, 'fs.cwd' or str.eq name, 'fs.list' or str.eq name, 'fs.read_bytes'] [ = true ]
+    if [str.eq name, 'path.join' or str.eq name, 'path.dirname' or str.eq name, 'path.basename'] [ = true ]
+    if [str.eq name, 'path.ext' or str.eq name, 'path.normalize'] [ = true ]
+    = str.eq name, 'bytes.alloc' or str.eq name, 'bytes.from_str' or str.eq name, 'bytes.slice' or str.eq name, 'bytes.concat'
+]
+
+# Builtins that read what they are given and keep nothing. One that is missing
+# here is treated as code that may keep or free its arguments.
+fn sbc_reading_builtin [str name] bool [
+    if [str.eq name, 'str.len' or str.eq name, 'str.at' or str.eq name, 'str.eq' or str.eq name, 'str.starts'] [ = true ]
+    if [str.eq name, 'bytes.len' or str.eq name, 'bytes.at' or str.eq name, 'bytes.set' or str.eq name, 'bytes.eq'] [ = true ]
+    if [str.eq name, 'io.write_text' or str.eq name, 'fs.write_text' or str.eq name, 'fs.write_bytes'] [ = true ]
+    if [str.eq name, 'fs.copy' or str.eq name, 'fs.exists' or str.eq name, 'fs.remove' or str.eq name, 'fs.rename'] [ = true ]
+    if [str.eq name, 'fs.mkdir' or str.eq name, 'fs.rmdir' or str.eq name, 'fs.chdir'] [ = true ]
+    if [str.eq name, 'sys.panic'] [ = true ]
+    = str.eq name, 'process.exec' or str.eq name, 'process.spawn' or str.eq name, 'process.wait'
+]
+
+fn sbc_encode_call [str out, str ret, str name, int count, str args] int [
+    # temp blocks are the runtime's own business.
+    if [str.eq name, 'zinc_temp_begin' or str.eq name, 'zinc_temp_end'] [ = 0 ]
+    # long and f32 operations are plain arithmetic.
+    if [is_wide_intrinsic name] [ = 0 ]
+    if [str.eq name, 'zinc.fn.call'] [ = sbc_lost 'the borrow check does not follow a call through a function pointer yet' ]
+    ptr SbcVec vars = sbc_vec_new []
+    ptr SbcVec bases = sbc_vec_new []
+    int i = 0
+    while [i lt count] [
+        str typ = ir_arg_type args, i
+        int var = 0 sub 1
+        int from = sbc_untracked []
+        if [is_pointer_like typ] [
+            var = sbc_value ir_arg_value args, i
+            from = sbc_origin ir_arg_value args, i
+        ]
+        sbc_push vars, var
+        sbc_push bases, from
+        i = i add 1
+    ]
+    if [sbc_owning ret] [ sbc_lost 'a struct with owned fields cannot be returned by value; return a pointer' ]
+    int dst = 0 sub 1
+    if [is_pointer_like ret] [
+        dst = sbc_new_var [str.concat 'the result of ', [sbc_shown name]]
+        sbc_typed dst, ret
+        sbc_define out, dst, 0
+    ]
+    # A foreign function marked # sbc:new hands over memory nothing else holds,
+    # as sys.alloc does, and only reads what it is given.
+    bool makes = false
+    bool text = dst ge 0 and str.eq ret, 'str' and not str.eq name, 'net.call' and not str.eq name, 'process.env'
+    bool external = not str.eq [map_get g_extern_abis, name], ''
+    if [not external and not str.eq [fn_index_get 1, name], ''] [
+        int site = 0 sub 1
+        if [dst ge 0] [
+            site = g_sbc_site_count
+            g_sbc_site_count = site add 1
+        ]
+        int at = g_sbc_args.count
+        sbc_push g_sbc_args, site
+        sbc_push g_sbc_args, count
+        i = 0
+        while [i lt count] [
+            sbc_push g_sbc_args, [sbc_at vars, i]
+            i = i add 1
+        ]
+        i = 0
+        while [i lt count] [
+            sbc_push g_sbc_args, [sbc_at bases, i]
+            i = i add 1
+        ]
+        sbc_emit [sbc_op_call []], dst, [sbc_string name], at
+        sbc_free_vec vars
+        sbc_free_vec bases
+        = 0
+    ]
+    str contract = ''
+    if [external] [
+        ptr IrNameNode node = ir_names_find g_sbc_externs, name
+        if [node] [ contract = node.text ]
+    ]
+    makes = str.eq contract, 'new'
+    if [makes] [
+        if [dst lt 0] [ sbc_lost 'a # sbc:new function must return a pointer' ]
+        if [str.starts ret, 'ptr '] [
+            # What C leaves in an owned field would be released as if it were owned.
+            if [sbc_owning str.slice ret, 4, [str.len ret]] [
+                sbc_lost 'foreign code cannot make a struct with owned fields; use sys.alloc'
+            ]
+        ]
+    ]
+    bool known = sbc_fresh_builtin name or sbc_reading_builtin name or str.eq name, 'bytes.ptr' or str.eq name, 'bytes.free' or str.eq name, 'process.env' or str.eq name, 'net.call'
+    i = 0
+    while [i lt count] [
+        int v = sbc_at vars, i
+        if [v ge 0] [
+            if [known or makes or str.eq contract, 'borrow' or str.eq contract, 'handle'] [ sbc_emit [sbc_op_use []], v, 1, 0 ]
+            else [
+                if [str.eq contract, 'keep'] [ sbc_emit [sbc_op_escape []], v, 1, 0 ]
+                else [
+                    if [str.eq contract, 'free'] [ sbc_emit [sbc_op_free []], v, 4, [sbc_at bases, i] ]
+                    else [ sbc_emit [sbc_op_extern []], v, [sbc_string name], 0 ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    if [str.eq name, 'bytes.free' and count eq 1] [ sbc_emit [sbc_op_free []], [sbc_at vars, 0], 2, [sbc_at bases, 0] ]
+    # What foreign code returns may point into what it was given, unless it is a
+    # handle of the library's own.
+    if [external and dst ge 0 and str.eq contract, 'handle'] [
+        sbc_emit [sbc_op_set []], dst, 1, 0
+    ]
+    else [ if [external and dst ge 0 and not makes] [
+        int at = g_sbc_args.count
+        sbc_push g_sbc_args, 1
+        sbc_push g_sbc_args, 2
+        i = 0
+        while [i lt count] [
+            if [sbc_at vars, i ge 0] [
+                sbc_push g_sbc_args, [sbc_at vars, i]
+                sbc_put g_sbc_args, at, [[sbc_at g_sbc_args, at] add 1]
+            ]
+            i = i add 1
+        ]
+        sbc_emit [sbc_op_phi []], dst, 0, at
+    ]
+    else [
+    if [str.eq name, 'net.call'] [ sbc_emit [sbc_op_net []], dst, 0, 0 ]
+    else [
+        if [dst ge 0] [
+            if [str.eq name, 'bytes.ptr' and count eq 1] [ sbc_emit [sbc_op_view []], dst, [sbc_at vars, 0], 0 ]
+            else [
+                if [makes or [known and sbc_fresh_builtin name]] [
+                    int site2 = g_sbc_site_count
+                    g_sbc_site_count = site2 add 1
+                    sbc_emit [sbc_op_new []], dst, site2, [0 sub 1]
+                ]
+                else [
+                    int kind = 1
+                    if [str.eq name, 'process.env'] [ kind = 3 ]
+                    sbc_emit [sbc_op_set []], dst, kind, 0
+                ]
+            ]
+        ]
+    ]
+    ] ]
+    if [text and not makes] [ sbc_emit [sbc_op_set []], dst, 4, 1 ]
+    sbc_free_vec vars
+    sbc_free_vec bases
+    = 0
+]
+
+# The number of a value a condition can be followed through, or -1.
+fn sbc_condition [str value] int [
+    int n = temp_value_number value
+    if [n ge g_sbc_value_limit] [ = 0 sub 1 ]
+    = n
+]
+
+# What a diagnostic calls the pointer loaded from `addr`.
+fn sbc_loaded_name [str addr] str [
+    int at = sbc_condition addr
+    int made = 0
+    if [at ge 0] [ made = g_sbc_what[at] ]
+    if [made gt 0] [
+        int record = made sub 1
+        str struct_name = g_ir_bs[record]
+        str named = str.concat 'the value of field ', [sbc_shown struct_name]
+        named = str.concat named, '.'
+        = str.concat named, struct_field_name struct_name, [native_decimal g_ir_ds[record]]
+    ]
+    if [made lt 0] [ = 'an element of an array or buffer' ]
+    if [str.starts addr, '$g:'] [ = str.concat 'the value of global ', [sbc_shown str.slice addr, 3, [str.len addr]] ]
+    = 'a loaded pointer'
+]
+
+fn sbc_encode_load [str out, str typ, str addr] int [
+    int from = sbc_slot addr
+    if [from ge 0] [
+        int var = sbc_new_var_like from
+        sbc_typed var, typ
+        sbc_define out, var, 0
+        sbc_read_from out, [from mul 2]
+        sbc_emit [sbc_op_copy []], var, from, 0
+        # A value just loaded from a pointer local can be tested against null.
+        int n = sbc_condition out
+        if [n ge 0] [ g_sbc_test_slot[n] = from ]
+        = 0
+    ]
+    int address = sbc_operand addr
+    if [address ge 0] [ sbc_emit [sbc_op_use []], address, 0, 0 ]
+    if [ir_names_find g_sbc_targets, out] [ = 0 ]
+    if [sbc_owning typ] [
+        int n2 = sbc_condition addr
+        int to = sbc_condition out
+        if [n2 ge 0 and to ge 0] [
+            if [g_sbc_value_struct[n2] eq 1] [
+                g_sbc_value_struct[to] = 2
+                g_sbc_value_from[to] = n2
+            ]
+        ]
+        = 0
+    ]
+    if [not is_pointer_like typ] [ = 0 ]
+    int kind = sbc_slot_kind addr
+    if [kind ge 0] [
+        int row = sbc_slot_row addr, kind
+        str name = g_sbc_kind_names[kind]
+        if [row ge 0] [ name = sbc_row_label row ]
+        int owned = sbc_new_var name
+        sbc_typed owned, typ
+        sbc_define out, owned, 0
+        g_sbc_flags = g_sbc_flags bor sbc_uses_slots []
+        int site = g_sbc_site_count
+        g_sbc_site_count = site add 1
+        if [row ge 0] [
+            sbc_read_from out, [[row mul 2] add 1]
+            sbc_emit [sbc_op_slot_load []], owned, row, site
+        ]
+        else [
+            sbc_emit [sbc_op_loose_load []], owned, kind, site
+            int loose = sbc_condition out
+            if [loose ge 0] [ g_sbc_value_loose[loose] = kind add 1 ]
+        ]
+        = 0
+    ]
+    int loaded = sbc_new_var [sbc_loaded_name addr]
+    sbc_typed loaded, typ
+    sbc_define out, loaded, 0
+    sbc_emit [sbc_op_set []], loaded, 1, 0
+    if [str.eq typ, 'str' and not str.starts addr, '$g:'] [ sbc_emit [sbc_op_set []], loaded, 4, 1 ]
+    = 0
+]
+
+fn sbc_hold_back [int temp, str path, str label, int kind, int var] int [
+    sbc_push g_sbc_pending, temp
+    sbc_push g_sbc_pending, [sbc_string path]
+    sbc_push g_sbc_pending, [sbc_string label]
+    sbc_push g_sbc_pending, kind
+    = sbc_push g_sbc_pending, var
+]
+
+# The struct built in `temp` is stored at the address `to`: its owned fields are
+# stored now, into the fields they end up in.
+fn sbc_place_literal [int temp, int to] int [
+    int count = g_sbc_pending.count
+    int at = 0
+    while [at lt count] [
+        if [sbc_at g_sbc_pending, at eq temp] [
+            str path = g_sbc_strings[sbc_at g_sbc_pending, [at add 1]]
+            str label = g_sbc_strings[sbc_at g_sbc_pending, [at add 2]]
+            int kind = sbc_at g_sbc_pending, [at add 3]
+            int var = sbc_at g_sbc_pending, [at add 4]
+            int row = 0 sub 1
+            bool nested = false
+            if [to ge 0] [
+                path = str.concat g_sbc_addr_path[to], path
+                label = str.concat g_sbc_addr_label[to], label
+                if [g_sbc_addr_temp[to] ge 0] [
+                    sbc_hold_back g_sbc_addr_temp[to], path, label, kind, var
+                    nested = true
+                ]
+                else [
+                    if [g_sbc_addr_base[to] ge 0] [ row = sbc_row g_sbc_addr_base[to], path, kind, label ]
+                ]
+            ]
+            if [not nested] [
+                if [row ge 0] [ sbc_emit [sbc_op_slot_store []], var, row, 0 ]
+                else [ sbc_emit [sbc_op_loose_store []], var, kind, 0 ]
+            ]
+        ]
+        at = at add 5
+    ]
+    = 0
+]
+
+# Whether some access path starts at this variable.
+fn sbc_path_starts [int var] bool [
+    int row = 0
+    while [row lt g_sbc_row_count] [
+        if [sbc_at g_sbc_rows, [[g_sbc_first_row add row] mul sbc_row_width []] eq var mul 2] [ = true ]
+        row = row add 1
+    ]
+    = false
+]
+
+fn sbc_encode_store [str typ, str value, str addr] int [
+    int slot = sbc_slot addr
+    int var = 0 sub 1
+    if [is_pointer_like typ] [ var = sbc_value value ]
+    if [slot ge 0 and var ge 0] [
+        # What is assigned again before the first branch is a new variable from
+        # there on: nothing that follows can see the old value through it. So a
+        # parameter that is replaced, then released, is not the caller's.
+        int n = temp_value_number addr
+        if [g_sbc_slot_stored[n] and not g_sbc_branched and not sbc_path_starts slot] [
+            slot = sbc_new_var_like slot
+            sbc_typed slot, typ
+            g_sbc_value_var[n] = slot
+        ]
+        g_sbc_slot_stored[n] = 1
+        = sbc_emit [sbc_op_copy []], slot, var, 1
+    ]
+    int address = sbc_operand addr
+    if [address ge 0] [ sbc_emit [sbc_op_use []], address, 0, 0 ]
+    if [sbc_owning typ] [
+        int from = sbc_condition value
+        bool literal = false
+        if [from ge 0] [ literal = g_sbc_value_struct[from] eq 2 ]
+        if [not literal] [ = sbc_lost 'a struct with owned fields cannot be copied; keep it behind a pointer' ]
+        int to = sbc_condition addr
+        if [to ge 0] [
+            if [g_sbc_addr_base[to] ge 0 and str.len g_sbc_addr_path[to] eq 0] [
+                sbc_emit [sbc_op_overwrite []], g_sbc_addr_base[to], 0, 0
+            ]
+        ]
+        if [literal] [ sbc_place_literal g_sbc_value_from[from], to ]
+        = 0
+    ]
+    if [var lt 0] [ = 0 ]
+    int kind = sbc_slot_kind addr
+    if [kind ge 0] [
+        g_sbc_flags = g_sbc_flags bor sbc_uses_slots []
+        int here = sbc_condition addr
+        if [here ge 0] [
+            if [g_sbc_addr_temp[here] ge 0] [
+                = sbc_hold_back g_sbc_addr_temp[here], g_sbc_addr_path[here], g_sbc_addr_label[here], kind, var
+            ]
+        ]
+        int row = sbc_slot_row addr, kind
+        if [row ge 0] [ = sbc_emit [sbc_op_slot_store []], var, row, 0 ]
+        # The third operand is the address plus one, or none.
+        = sbc_emit [sbc_op_loose_store []], var, kind, [address add 1]
+    ]
+    = sbc_emit [sbc_op_escape []], var, 0, 0
+]
+
+# The address of a field or element: remember the path to it from a pointer
+# that was read from a local or from another owned slot.
+fn sbc_encode_address [str op, str out, str struct_name, str base, str index] int [
+    int to = sbc_condition out
+    int from = sbc_condition base
+    if [to lt 0] [ = 0 ]
+    int below = sbc_untracked []
+    str path = ''
+    str label = ''
+    if [from ge 0] [
+        if [g_sbc_value_struct[from] eq 1] [
+            below = sbc_temporary []
+            g_sbc_addr_temp[to] = from
+        ]
+        else [
+            if [g_sbc_value_kind[from] eq 2] [ g_sbc_addr_temp[to] = g_sbc_addr_temp[from] ]
+            if [g_sbc_value_var[from] ge 0] [
+                if [g_sbc_value_kind[from] eq 2] [
+                    below = g_sbc_addr_base[from]
+                    path = g_sbc_addr_path[from]
+                    label = g_sbc_addr_label[from]
+                ]
+                else [
+                    below = g_sbc_value_from[from]
+                    if [below ge 0] [
+                        if [below mod 2 eq 0] [ label = sbc_var_label g_sbc_first_var, [below div 2] ]
+                        else [ label = sbc_row_label [below div 2] ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+    if [g_sbc_addr_temp[to] ge 0 and below eq sbc_temporary []] [
+        # Inside a temporary the label is only the fields walked.
+        if [from ge 0] [
+            if [g_sbc_value_struct[from] eq 1] [ label = '' ]
+        ]
+    ]
+    if [str.eq op, 'field_addr'] [
+        if [g_sbc_field_kinds eq 0] [
+            g_sbc_addr_kind[to] = 0 sub 1
+            g_sbc_addr_base[to] = below
+            = 0
+        ]
+        int field = native_decimal index
+        str step = sbc_field_key struct_name, field
+        path = str.concat [str.concat path, '/'], step
+        label = str.concat [str.concat label, '.'], [struct_field_name struct_name, field]
+        g_sbc_addr_kind[to] = sbc_kind_of step
+    ]
+    else [
+        if [not str.eq op, 'pointer_addr' or not str.eq index, '0'] [ below = sbc_element [] ]
+    ]
+    g_sbc_addr_base[to] = below
+    g_sbc_addr_path[to] = path
+    g_sbc_addr_label[to] = label
+    = 0
+]
+
+fn sbc_encode_alloc [str op, str out, str typ, str old_value] int [
+    int old = 0 sub 1
+    if [str.eq op, 'realloc'] [
+        if [str.starts typ, 'ptr '] [
+            if [sbc_owning str.slice typ, 4, [str.len typ]] [ sbc_lost 'an array of structs with owned fields cannot be reallocated' ]
+        ]
+        old = sbc_value old_value
+        sbc_emit [sbc_op_free []], old, 3, [sbc_origin old_value]
+        g_sbc_flags = g_sbc_flags bor sbc_releases []
+    ]
+    int var = sbc_new_var 'an allocation'
+    sbc_typed var, typ
+    sbc_define out, var, 0
+    int site = g_sbc_site_count
+    g_sbc_site_count = site add 1
+    = sbc_emit [sbc_op_new []], var, site, old
+]
+
+fn sbc_encode_phi [int record, str out, str count] int [
+    int var = sbc_new_var 'a pointer'
+    sbc_typed var, g_ir_bs[record]
+    sbc_define out, var, 0
+    int incoming = native_decimal count
+    int at = g_sbc_args.count
+    sbc_push g_sbc_args, incoming
+    int k = 0
+    while [k lt incoming] [
+        str pair = ir_list_item g_ir_es[record], k
+        sbc_push g_sbc_args, sbc_value ir_pair_left pair
+        k = k add 1
+    ]
+    = sbc_emit [sbc_op_phi []], var, 0, at
+]
+
+# The operations that only work out an address.
+fn sbc_address_step [str op] bool [
+    = str.eq op, 'load' or str.eq op, 'field_addr' or str.eq op, 'pointer_addr' or str.eq op, 'array_addr' or str.eq op, 'arith_int'
+]
+
+# The record that made the value `name`, looking back from `from`, or -1.
+fn sbc_made_by [str name, int from] int [
+    int record = from
+    while [record ge 0] [
+        if [sbc_address_step g_ir_ops[record]] [
+            if [str.eq g_ir_as[record], name] [ = record ]
+        ]
+        record = record sub 1
+    ]
+    = 0 sub 1
+]
+
+# Whether two values are worked out the same way from the same places, with
+# nothing between them that could change what they read.
+fn sbc_same_value [str first, str second, int before, int after] bool [
+    if [not first or not second] [ = not first and not second ]
+    if [str.eq first, second] [ = true ]
+    if [not str.starts first, '$v' or not str.starts second, '$v'] [ = false ]
+    int one = sbc_made_by first, before
+    int two = sbc_made_by second, after
+    if [one lt 0 or two lt 0] [ = false ]
+    if [not str.eq g_ir_ops[one], g_ir_ops[two]] [ = false ]
+    if [not str.eq g_ir_bs[one], g_ir_bs[two]] [ = false ]
+    if [not sbc_same_value g_ir_cs[one], g_ir_cs[two], one, two] [ = false ]
+    = sbc_same_value g_ir_ds[one], g_ir_ds[two], one, two
+]
+
+# Whether the statement after the release at `record` stores null where the
+# released value was read from.
+fn sbc_nulled_next [int record] bool [
+    int read = sbc_made_by g_ir_as[record], record
+    if [read lt 0] [ = false ]
+    int next = record add 1
+    while [next lt g_ir_count] [
+        str op = g_ir_ops[next]
+        if [str.eq op, 'store'] [
+            if [not str.eq g_ir_bs[next], 'null'] [ = false ]
+            = sbc_same_value g_ir_cs[read], g_ir_cs[next], read, next
+        ]
+        if [not sbc_address_step op] [ = false ]
+        next = next add 1
+    ]
+    = false
+]
+
+# Adds what one record does with pointers to the program being built. The
+# operations are tried in the order they are common.
+fn sbc_encode_record [int record] int [
+    str op = g_ir_ops[record]
+    str a = g_ir_as[record]
+    str b = g_ir_bs[record]
+    str c = g_ir_cs[record]
+    if [str.eq op, 'label' or str.eq op, 'branch' or str.eq op, 'cbranch' or str.eq op, 'return'] [ g_sbc_branched = true ]
+    if [str.eq op, 'load'] [ = sbc_encode_load a, b, c ]
+    if [str.eq op, 'store'] [ = sbc_encode_store a, b, c ]
+    if [str.eq op, 'call'] [
+        if [str.eq c, 'bytes.free'] [ g_sbc_flags = g_sbc_flags bor sbc_releases [] ]
+        ptr IrNameNode contract = ir_names_find g_sbc_externs, c
+        if [contract] [
+            if [str.eq contract.text, 'keep' or str.eq contract.text, 'free'] [ g_sbc_flags = g_sbc_flags bor sbc_releases [] ]
+        ]
+        if [str.eq c, 'net.call'] [ g_sbc_flags = g_sbc_flags bor sbc_uses_net [] ]
+        = sbc_encode_call a, b, c, [native_decimal g_ir_ds[record]], g_ir_es[record]
+    ]
+    if [str.eq op, 'label'] [ = sbc_emit [sbc_op_label []], [sbc_string a], 0, 0 ]
+    if [str.eq op, 'branch'] [ = sbc_emit [sbc_op_jump []], [sbc_string a], 0, 0 ]
+    if [str.eq op, 'stack_alloc'] [
+        ptr IrNameNode node = ir_names_find g_sbc_locals, a
+        if [sbc_owning b] [
+            if [node] [ = sbc_lost 'a struct with owned fields cannot be a local; allocate it and keep a pointer' ]
+            int temp = sbc_condition a
+            if [temp ge 0] [ g_sbc_value_struct[temp] = 1 ]
+            = 0
+        ]
+        if [not is_pointer_like b] [ = 0 ]
+        str local = 'a local'
+        if [node] [ local = node.text ]
+        int var = sbc_new_var local
+        sbc_typed var, b
+        = sbc_define a, var, 1
+    ]
+    if [str.eq op, 'cbranch'] [
+        int cond = sbc_condition a
+        int refine = 0 sub 1
+        # Edge 0 is the one taken when true.
+        if [cond ge 0] [
+            if [g_sbc_test_slot[cond] ge 0] [ refine = [g_sbc_test_slot[cond] mul 2] add [1 sub g_sbc_test_null[cond]] ]
+        ]
+        = sbc_emit [sbc_op_cjump []], [sbc_string b], [sbc_string c], refine
+    ]
+    if [str.eq op, 'field_addr' or str.eq op, 'pointer_addr' or str.eq op, 'array_addr'] [
+        int here = sbc_condition a
+        if [here ge 0] [
+            if [str.eq op, 'field_addr'] [ g_sbc_what[here] = record add 1 ]
+            else [ g_sbc_what[here] = 0 sub 1 ]
+        ]
+        # Access paths matter only when some field or global is owned.
+        if [sbc_tracks_slots []] [ sbc_encode_address op, a, b, c, g_ir_ds[record] ]
+        int base = sbc_operand c
+        if [base lt 0] [
+            if [here lt 0 or g_sbc_addr_base[here] ne sbc_temporary []] [ = 0 ]
+            # A field of a struct being built on the stack.
+            base = 2
+        ]
+        else [ sbc_emit [sbc_op_use []], base, 0, 0 ]
+        int derived = sbc_new_var_like base
+        sbc_put g_sbc_vartypes, [g_sbc_first_var add derived], [sbc_at g_sbc_vartypes, [g_sbc_first_var add base]]
+        sbc_define a, derived, 2
+        = sbc_emit [sbc_op_copy []], derived, base, 0
+    ]
+    if [str.eq op, 'return'] [
+        if [sbc_owning a] [ sbc_lost 'a struct with owned fields cannot be returned by value; return a pointer' ]
+        if [is_pointer_like a] [
+            int result = sbc_value b
+            sbc_emit [sbc_op_ret []], result, 0, 0
+            = sbc_emit [sbc_op_leave []], 0, 0, 0
+        ]
+        sbc_emit [sbc_op_leave []], 0, 0, 0
+        = sbc_emit [sbc_op_stop []], 0, 0, 0
+    ]
+    if [str.eq op, 'truthy_pointer' or str.eq op, 'not_bool'] [
+        int to = sbc_condition a
+        int from = sbc_condition b
+        if [to lt 0 or from lt 0] [ = 0 ]
+        g_sbc_test_slot[to] = g_sbc_test_slot[from]
+        g_sbc_test_null[to] = 0
+        if [str.eq op, 'not_bool'] [ g_sbc_test_null[to] = 1 sub g_sbc_test_null[from] ]
+        = 0
+    ]
+    if [str.eq op, 'compare_pointer'] [
+        str other = g_ir_ds[record]
+        str tested = c
+        if [str.eq tested, 'null'] [
+            tested = other
+            other = 'null'
+        ]
+        int result = sbc_condition a
+        int source = sbc_condition tested
+        if [not str.eq other, 'null' or result lt 0 or source lt 0] [ = 0 ]
+        g_sbc_test_slot[result] = g_sbc_test_slot[source]
+        g_sbc_test_null[result] = str.eq b, 'eq'
+        = 0
+    ]
+    if [str.eq op, 'alloc' or str.eq op, 'realloc'] [ = sbc_encode_alloc op, a, b, c ]
+    if [str.eq op, 'free'] [
+        g_sbc_flags = g_sbc_flags bor sbc_releases []
+        int released = sbc_value a
+        int loose = sbc_condition a
+        if [loose ge 0] [
+            if [g_sbc_value_loose[loose] and sbc_nulled_next record] [
+                = sbc_emit [sbc_op_take []], released, [g_sbc_value_loose[loose] sub 1], 0
+            ]
+        ]
+        = sbc_emit [sbc_op_free []], released, 1, [sbc_origin a]
+    ]
+    if [str.eq op, 'phi'] [
+        if [not is_pointer_like b] [ = 0 ]
+        = sbc_encode_phi record, a, c
+    ]
+    if [str.eq op, 'unreachable'] [ = sbc_emit [sbc_op_stop []], 0, 0, 0 ]
+    if [str.eq op, 'print_line'] [
+        int printed = sbc_operand a
+        if [printed ge 0] [ sbc_emit [sbc_op_use []], printed, 4, 0 ]
+    ]
+    = 0
+]
+
+# Copies the pointer operations of the function just parsed, whose records are
+# in g_ir_ops, into a program of their own.
+fn sbc_encode_function [str name, str params, int param_count, str file] int [
+    if [not g_sbc or g_error] [ = 0 ]
+    int limit = g_temp add 1
+    g_sbc_value_limit = limit
+    g_sbc_value_var = sys.alloc limit
+    g_sbc_slot_stored = sys.alloc limit
+    g_sbc_value_loose = sys.alloc limit
+    g_sbc_branched = false
+    g_sbc_value_kind = sys.alloc limit
+    g_sbc_what = sys.alloc limit
+    g_sbc_test_slot = sys.alloc limit
+    g_sbc_test_null = sys.alloc limit
+    g_sbc_value_from = sys.alloc limit
+    g_sbc_addr_base = sys.alloc limit
+    g_sbc_addr_path = sys.alloc limit
+    g_sbc_addr_label = sys.alloc limit
+    g_sbc_addr_kind = sys.alloc limit
+    g_sbc_value_struct = sys.alloc limit
+    g_sbc_addr_temp = sys.alloc limit
+    g_sbc_pending = sbc_vec_new []
+    g_sbc_first_row = g_sbc_rows.count div sbc_row_width []
+    g_sbc_row_count = 0
+    if [g_sbc_row_ids] [ ir_names_free g_sbc_row_ids ]
+    g_sbc_row_ids = ir_names_new 16
+    int i = 0
+    while [i lt limit] [
+        g_sbc_value_from[i] = sbc_untracked []
+        g_sbc_addr_base[i] = sbc_untracked []
+        g_sbc_addr_path[i] = ''
+        g_sbc_addr_label[i] = ''
+        g_sbc_addr_kind[i] = 0 sub 1
+        g_sbc_value_struct[i] = 0
+        g_sbc_addr_temp[i] = 0 sub 1
+        g_sbc_value_var[i] = 0 sub 1
+        g_sbc_slot_stored[i] = 0
+        g_sbc_value_loose[i] = 0
+        g_sbc_value_kind[i] = 0
+        g_sbc_what[i] = 0
+        g_sbc_test_slot[i] = 0 sub 1
+        g_sbc_test_null[i] = 0
+        i = i add 1
+    ]
+    g_sbc_var_count = 0
+    g_sbc_site_count = 0
+    g_sbc_params_text = params
+    g_sbc_param_count = param_count
+    g_sbc_param_vars = sbc_vec_new []
+    int first_code = g_sbc_code.count
+    int first_var = g_sbc_varnames.count
+    g_sbc_first_var = first_var
+    g_sbc_record = 0
+
+    sbc_new_var 'null'
+    sbc_new_var 'a literal'
+    sbc_new_var 'a pointer'
+    sbc_emit [sbc_op_set []], 0, 0, 0
+    sbc_emit [sbc_op_set []], 1, 2, 0
+    sbc_emit [sbc_op_set []], 2, 1, 0
+    i = 0
+    while [i lt param_count] [
+        int var = 0 sub 1
+        str ptype = ir_param_type params, i
+        if [sbc_owning ptype] [ sbc_lost 'a struct with owned fields cannot be passed by value; pass a pointer' ]
+        if [is_pointer_like ptype] [
+            var = sbc_new_var ir_param_name params, i
+            sbc_typed var, ptype
+            # Nothing hands main the ownership of its arguments.
+            if [str.eq name, 'main'] [ sbc_emit [sbc_op_set []], var, 1, 0 ]
+            else [
+                sbc_emit [sbc_op_param []], var, i, 0
+                if [str.eq ptype, 'str'] [ sbc_emit [sbc_op_set []], var, 4, 1 ]
+                if [i ge sbc_max_params []] [
+                    sbc_emit [sbc_op_lost []], [sbc_string 'a pointer parameter past the thirtieth cannot be checked'], 0, 0
+                ]
+            ]
+        ]
+        sbc_push g_sbc_param_vars, var
+        i = i add 1
+    ]
+    int flags = 0
+    if [g_sbc_fn_trusted] [ flags = sbc_trusted [] ]
+
+    g_sbc_flags = flags
+    int record = 0
+    while [record lt g_ir_count] [
+        g_sbc_record = record
+        int count = g_sbc_var_count
+        sbc_encode_record record
+        str out = g_ir_as[record]
+        if [str.starts out, '$v'] [
+            ptr IrNameNode cast = ir_names_find g_sbc_casts, out
+            if [cast] [
+                # Nothing but an allocation may become a pointer to owned fields,
+                # or releasing them would release whatever is there.
+                if [str.starts cast.text, 'ptr '] [
+                    if [sbc_owning str.slice cast.text, 4, [str.len cast.text]] [
+                        sbc_lost 'another pointer cannot be given the type of a struct with owned fields'
+                    ]
+                ]
+                int made = sbc_operand out
+                if [made ge count] [ sbc_emit [sbc_op_set []], made, 5, 1 ]
+            ]
+        ]
+        record = record add 1
+    ]
+    flags = g_sbc_flags
+    sbc_settle_refinements first_code, first_var
+
+    # Every function is recorded: one that is not known about at a call could
+    # only be taken to do anything at all.
+    sbc_add_function name, file, first_code, first_var, param_count, flags
+    sbc_free_vec g_sbc_param_vars
+    sys.free g_sbc_value_var
+    sys.free g_sbc_slot_stored
+    sys.free g_sbc_value_loose
+    sys.free g_sbc_value_kind
+    sys.free g_sbc_what
+    sys.free g_sbc_test_slot
+    sys.free g_sbc_test_null
+    sys.free g_sbc_value_from
+    sys.free g_sbc_addr_base
+    sys.free g_sbc_addr_path
+    sys.free g_sbc_addr_label
+    sys.free g_sbc_addr_kind
+    sys.free g_sbc_value_struct
+    sys.free g_sbc_addr_temp
+    sbc_free_vec g_sbc_pending
+    ir_names_free g_sbc_casts
+    ir_names_free g_sbc_targets
+    g_sbc_casts = ir_names_new 16
+    g_sbc_targets = ir_names_new 16
+    = 0
+]
+
+# A branch on whether the result of sys.realloc is null says which of the old
+# and new blocks exists. That is only trusted for a local assigned once.
+fn sbc_settle_refinements [int first_code, int first_var] int [
+    int stride = sbc_stride []
+    int at = first_code
+    while [at lt g_sbc_code.count] [
+        if [sbc_at g_sbc_code, at eq sbc_op_cjump [] and sbc_at g_sbc_code, [at add 3] ge 0] [
+            int refine = sbc_at g_sbc_code, [at add 3]
+            int slot = refine div 2
+            int stores = 0
+            int stored = 0 sub 1
+            int other = first_code
+            while [other lt g_sbc_code.count] [
+                if [sbc_at g_sbc_code, other eq sbc_op_copy [] and sbc_at g_sbc_code, [other add 1] eq slot] [
+                    stores = stores add 1
+                    stored = sbc_at g_sbc_code, [other add 2]
+                ]
+                other = other add stride
+            ]
+            int site = 0 sub 1
+            if [stores eq 1] [
+                other = first_code
+                while [other lt g_sbc_code.count] [
+                    if [sbc_at g_sbc_code, other eq sbc_op_new [] and sbc_at g_sbc_code, [other add 1] eq stored and sbc_at g_sbc_code, [other add 3] ge 0] [
+                        site = sbc_at g_sbc_code, [other add 2]
+                    ]
+                    other = other add stride
+                ]
+            ]
+            int settled = 0 sub 1
+            if [site ge 0] [ settled = [site mul 2] add [refine mod 2] ]
+            sbc_put g_sbc_code, [at add 3], settled
+        ]
+        at = at add stride
+    ]
+    = 0
+]
+
+fn sbc_add_function [str name, str file, int first_code, int first_var, int params, int flags] int [
+    if [g_sbc_fn_count eq g_sbc_fn_capacity] [
+        g_sbc_fn_capacity = g_sbc_fn_capacity mul 2
+        g_sbc_fns = sys.realloc g_sbc_fns, g_sbc_fn_capacity
+    ]
+    int id = g_sbc_fn_count
+    g_sbc_fns[id] = SbcFn [[str.slice name, 0, [str.len name]], [str.slice file, 0, [str.len file]], first_code, g_sbc_code.count, g_sbc_var_count, first_var, params, g_sbc_site_count, flags, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4194303, 0, 1, g_sbc_first_row, g_sbc_row_count, 0, 0 sub 1]
+    g_sbc_fn_count = id add 1
+    ir_names_add g_sbc_fn_ids, name, id
+    = 0
+]
+
+fn sbc_callee [int name_id] int [
+    ptr IrNameNode node = ir_names_find g_sbc_fn_ids, g_sbc_strings[name_id]
+    if [node] [ = node.block ]
+    = 0 sub 1
+]
+
+# ---- object sets -----------------------------------------------------------
+
+fn sbc_words [int objects] int [ = [objects add 29] div 30 ]
+
+fn sbc_bit [ptr int set, int base, int obj] bool [
+    = [set[base add [obj div 30]] band [1 shl [obj mod 30]]] ne 0
+]
+
+fn sbc_add_bit [ptr int set, int base, int obj] int [
+    int w = base add [obj div 30]
+    set[w] = set[w] bor [1 shl [obj mod 30]]
+    = 0
+]
+
+fn sbc_drop_bit [ptr int set, int base, int obj] int [
+    int w = base add [obj div 30]
+    int mask = 1 shl [obj mod 30]
+    set[w] = set[w] bxor [set[w] band mask]
+    = 0
+]
+
+fn sbc_or [ptr int into, int at, ptr int from, int start, int words] bool [
+    bool changed = false
+    int i = 0
+    while [i lt words] [
+        int next = into[at add i] bor from[start add i]
+        if [next ne into[at add i]] [
+            into[at add i] = next
+            changed = true
+        ]
+        i = i add 1
+    ]
+    = changed
+]
+
+fn sbc_meet [ptr int a, int at, ptr int b, int start, int words] bool [
+    int i = 0
+    while [i lt words] [
+        if [[a[at add i] band b[start add i]] ne 0] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn sbc_empty [ptr int set, int at, int words] bool [
+    int i = 0
+    while [i lt words] [
+        if [set[at add i] ne 0] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+fn sbc_zero [ptr int set, int at, int words] int [
+    int i = 0
+    while [i lt words] [
+        set[at add i] = 0
+        i = i add 1
+    ]
+    = 0
+]
+
+# ---- diagnostics -------------------------------------------------------------
+
+fn sbc_report [int id, int at, str msg] int [
+    if [[g_sbc_fns[id].flags band sbc_trusted []] ne 0] [ = 0 ]
+    str file = g_sbc_fns[id].file
+    int line = sbc_at g_sbc_code, [at add 4]
+    int start = sbc_at g_sbc_code, [at add 5]
+    int finish = sbc_at g_sbc_code, [at add 6]
+    if [str.eq [sbc_pragma_above file, line], 'trust'] [ = 0 ]
+    str key = str.concat file, ':'
+    key = str.concat key, int.str start
+    key = str.concat key, msg
+    if [ir_names_find g_sbc_reported, key] [ = 0 ]
+    ir_names_add g_sbc_reported, key, 0
+    str full = str.concat 'sbc: ', msg
+    if [g_sbc eq 2] [ = append_diagnostic full, file, line, start, finish ]
+    if [g_check_mode] [
+        if [g_warning_count lt 20] [
+            if [g_warning_count gt 0] [ g_warning_json = str.concat g_warning_json, ',' ]
+            str item = diagnostic_json_from_span full, file, line, start, finish, 2
+            g_warning_json = str.concat g_warning_json, item
+            g_warning_count = g_warning_count add 1
+        ]
+    ]
+    else [
+        str diagnostic = make_diagnostic 'warning', full, file, line, start, finish
+        io.print '[diagnostic]'
+        sys.free diagnostic
+    ]
+    = 0
+]
+
+# A function's name as the source wrote it. A symbol from another module is
+# that module's label, `$`, then the name.
+fn sbc_shown [str name] str [
+    int i = str.len name sub 1
+    while [i ge 0] [
+        if [str.at name, i eq 36] [ = str.slice name, [i add 1], [str.len name] ]
+        i = i sub 1
+    ]
+    = name
+]
+
+# "'name'" for a variable the source named, otherwise what kind of value it is.
+fn sbc_describe [int id, int var] str [
+    str label = sbc_var_label g_sbc_fns[id].first_var, var
+    if [str.starts label, 'a ' or str.starts label, 'the '] [ = label ]
+    str quoted = str.concat [str.chr 39], label
+    = str.concat quoted, [str.chr 39]
+]
+
+# ---- access paths -----------------------------------------------------------
+
+fn sbc_row_base_id [int first_row, int row] int [ = sbc_at g_sbc_rows, [[first_row add row] mul sbc_row_width []] ]
+fn sbc_row_kind [int first_row, int row] int [ = sbc_at g_sbc_rows, [[[first_row add row] mul sbc_row_width []] add 1] ]
+
+# ---- what each function does with its pointers ------------------------------
+
+# Objects of a function: the special ones, its parameters, and two for each
+# place that makes an object, the latest one made there and all before it.
+fn sbc_objects [int id] int [ = [sbc_first_param [] add g_sbc_fns[id].params] add [2 mul g_sbc_fns[id].sites] ]
+fn sbc_site_object [int id, int site] int [ = [sbc_first_param [] add g_sbc_fns[id].params] add [2 mul site] ]
+
+# Brings the summary of one function up to date with those of its callees, from
+# points-to sets that ignore the order of its instructions. Each variable takes
+# words + 1 integers; the last says whether it may be a view into a buffer.
+fn sbc_summarize [int id, int round] int [
+    int words = sbc_words sbc_objects id
+    int stride = words add 1
+    int first = g_sbc_fns[id].first
+    int last = g_sbc_fns[id].last
+    int params = g_sbc_fns[id].params
+    int width = sbc_stride []
+    int freed = g_sbc_fns[id].vars mul stride
+    int escaped = freed add words
+    int returned = escaped add words
+    # Only functions that use owned slots need the rest: what is given to a
+    # slot, what came from a callee that moves things, and what each kind of
+    # slot may hold, for the thirty kinds there are bits for.
+    bool slots = g_sbc_kind_count ne 0
+    int adopted = returned add stride
+    int moved = adopted add words
+    int heap = moved add words
+    int total = heap
+    if [slots] [ total = heap add [30 mul words] ]
+    ptr int pts = sys.alloc total
+    if [not pts] [ = fatal 'could not allocate borrow check data' ]
+    sbc_zero pts, 0, total
+    int flags = g_sbc_fns[id].flags
+    int ret_flags = 0
+    int reads = g_sbc_fns[id].reads
+    int writes = g_sbc_fns[id].writes
+    int released = g_sbc_fns[id].released
+
+    bool changed = true
+    while [changed] [
+        changed = false
+        int at = first
+        while [at lt last] [
+            int op = sbc_at g_sbc_code, at
+            int a = sbc_at g_sbc_code, [at add 1]
+            int b = sbc_at g_sbc_code, [at add 2]
+            int c = sbc_at g_sbc_code, [at add 3]
+            int to = a mul stride
+            if [op eq sbc_op_set [] and b eq 4] [
+                if [[pts[to add words] band sbc_block_string []] eq 0] [
+                    pts[to add words] = pts[to add words] bor sbc_block_string []
+                    changed = true
+                ]
+            ] else [
+            if [op eq sbc_op_slot_load [] or op eq sbc_op_loose_load []] [
+                int kind = b
+                if [op eq sbc_op_slot_load []] [ kind = sbc_row_kind g_sbc_fns[id].first_row, b ]
+                if [kind gt 29] [ kind = 29 ]
+                reads = reads bor [1 shl kind]
+                flags = flags bor sbc_uses_slots []
+                int cell = heap add [kind mul words]
+                int loaded = sbc_site_object id, c
+                if [not sbc_bit pts, cell, loaded] [
+                    sbc_add_bit pts, cell, loaded
+                    changed = true
+                ]
+                if [sbc_or pts, to, pts, cell, words] [ changed = true ]
+                if [[pts[to add words] band sbc_borrow []] eq 0] [
+                    pts[to add words] = pts[to add words] bor sbc_borrow []
+                    changed = true
+                ]
+            ] else [
+            if [op eq sbc_op_slot_store [] or op eq sbc_op_loose_store []] [
+                int kind2 = b
+                if [op eq sbc_op_slot_store []] [ kind2 = sbc_row_kind g_sbc_fns[id].first_row, b ]
+                if [kind2 gt 29] [ kind2 = 29 ]
+                writes = writes bor [1 shl kind2]
+                flags = flags bor sbc_uses_slots []
+                if [sbc_or pts, [heap add [kind2 mul words]], pts, to, words] [ changed = true ]
+                if [sbc_or pts, adopted, pts, to, words] [ changed = true ]
+            ] else [
+            if [op eq sbc_op_set [] or op eq sbc_op_param [] or op eq sbc_op_net []] [
+                int obj = 0 sub 1
+                if [op eq sbc_op_param []] [ obj = sbc_first_param [] add b ]
+                if [op eq sbc_op_net []] [ obj = sbc_net [] ]
+                if [op eq sbc_op_set []] [
+                    if [b eq 1] [ obj = sbc_unknown [] ]
+                    if [b eq 2] [ obj = sbc_static [] ]
+                    if [b eq 3] [ obj = sbc_env [] ]
+                ]
+                if [a ge 0 and obj ge 0 and not sbc_bit pts, to, obj] [
+                    sbc_add_bit pts, to, obj
+                    changed = true
+                ]
+            ] else [
+            if [op eq sbc_op_copy []] [
+                if [sbc_or pts, to, pts, [b mul stride], stride] [ changed = true ]
+            ] else [
+            if [op eq sbc_op_phi []] [
+                int n = sbc_at g_sbc_args, c
+                int k = 0
+                while [k lt n] [
+                    if [sbc_or pts, to, pts, [[sbc_at g_sbc_args, [c add [k add 1]]] mul stride], stride] [ changed = true ]
+                    k = k add 1
+                ]
+            ] else [
+            if [op eq sbc_op_view []] [
+                if [sbc_or pts, to, pts, [b mul stride], words] [ changed = true ]
+                if [[pts[to add words] band sbc_view []] eq 0] [
+                    pts[to add words] = pts[to add words] bor sbc_view []
+                    changed = true
+                ]
+            ] else [
+            if [op eq sbc_op_new []] [
+                int made = sbc_site_object id, b
+                if [not sbc_bit pts, to, made] [
+                    sbc_add_bit pts, to, made
+                    changed = true
+                ]
+            ] else [
+            if [op eq sbc_op_take []] [
+                int taken = b
+                if [taken gt 29] [ taken = 29 ]
+                released = released bor [1 shl taken]
+                flags = flags bor [sbc_releases [] bor sbc_uses_slots []]
+            ] else [
+            if [op eq sbc_op_free []] [
+                if [sbc_or pts, freed, pts, to, words] [ changed = true ]
+            ] else [
+            if [op eq sbc_op_escape [] or op eq sbc_op_extern []] [
+                if [sbc_or pts, escaped, pts, to, words] [ changed = true ]
+            ] else [
+            if [op eq sbc_op_ret []] [
+                if [sbc_or pts, returned, pts, to, stride] [ changed = true ]
+            ] else [
+            if [op eq sbc_op_call []] [
+                int callee = sbc_callee b
+                if [callee ge 0] [
+                    int site = sbc_at g_sbc_args, c
+                    int count = sbc_at g_sbc_args, [c add 1]
+                    int consumes = g_sbc_fns[callee].consumes
+                    int retains = g_sbc_fns[callee].retains
+                    int ret_params = g_sbc_fns[callee].ret_params
+                    int how = g_sbc_fns[callee].ret_flags
+                    if [[g_sbc_fns[callee].flags band sbc_uses_net []] ne 0] [ flags = flags bor [sbc_uses_net [] bor sbc_releases []] ]
+                    int adopts = g_sbc_fns[callee].adopts
+                    int callee_writes = g_sbc_fns[callee].writes
+                    reads = reads bor g_sbc_fns[callee].reads
+                    writes = writes bor callee_writes
+                    released = released bor g_sbc_fns[callee].released
+                    if [[g_sbc_fns[callee].flags band sbc_uses_slots []] ne 0] [ flags = flags bor sbc_uses_slots [] ]
+                    if [a ge 0 and g_sbc_fns[callee].borrows ne 0] [
+                        flags = flags bor sbc_uses_slots []
+                        if [[pts[to add words] band sbc_borrow []] eq 0] [
+                            pts[to add words] = pts[to add words] bor sbc_borrow []
+                            changed = true
+                        ]
+                    ]
+                    # What a callee that moves things hands back may have
+                    # come out of a slot.
+                    if [a ge 0 and callee_writes ne 0 and slots] [
+                        int handed = sbc_site_object id, site
+                        if [not sbc_bit pts, moved, handed] [
+                            sbc_add_bit pts, moved, handed
+                            changed = true
+                        ]
+                    ]
+                    int j = 0
+                    while [j lt count] [
+                        int arg = sbc_at g_sbc_args, [c add [j add 2]]
+                        if [arg ge 0] [
+                            bool takes = j ge sbc_max_params []
+                            bool keeps = takes
+                            if [not takes] [
+                                takes = [consumes band [1 shl j]] ne 0
+                                keeps = [retains band [1 shl j]] ne 0
+                                if [a ge 0 and [ret_params band [1 shl j]] ne 0] [
+                                    if [sbc_or pts, to, pts, [arg mul stride], stride] [ changed = true ]
+                                ]
+                            ]
+                            if [takes] [
+                                flags = flags bor sbc_releases []
+                                if [sbc_or pts, freed, pts, [arg mul stride], words] [ changed = true ]
+                            ]
+                            if [keeps and sbc_or pts, escaped, pts, [arg mul stride], words] [ changed = true ]
+                            if [j lt sbc_max_params [] and [adopts band [1 shl j]] ne 0] [
+                                if [sbc_or pts, adopted, pts, [arg mul stride], words] [ changed = true ]
+                            ]
+                        ]
+                        j = j add 1
+                    ]
+                    if [a ge 0] [
+                        if [[how band sbc_ret_fresh []] ne 0] [
+                            int made2 = sbc_site_object id, site
+                            if [not sbc_bit pts, to, made2] [
+                                sbc_add_bit pts, to, made2
+                                changed = true
+                            ]
+                        ]
+                        if [[how band sbc_ret_unknown []] ne 0 and not sbc_bit pts, to, sbc_unknown []] [
+                            sbc_add_bit pts, to, sbc_unknown []
+                            changed = true
+                        ]
+                        if [[how band sbc_ret_static []] ne 0 and not sbc_bit pts, to, sbc_static []] [
+                            sbc_add_bit pts, to, sbc_static []
+                            changed = true
+                        ]
+                        if [[how band sbc_ret_view []] ne 0 and [pts[to add words] band sbc_view []] eq 0] [
+                            pts[to add words] = pts[to add words] bor sbc_view []
+                            changed = true
+                        ]
+                    ]
+                ]
+                else [
+                    # No record of the callee: assume the worst of it.
+                    if [a ge 0 and not sbc_bit pts, to, sbc_unknown []] [
+                        sbc_add_bit pts, to, sbc_unknown []
+                        changed = true
+                    ]
+                ]
+            ]
+            ]]]]]]]]]]]]
+            at = at add width
+        ]
+    ]
+
+    int consumes2 = 0
+    int retains2 = 0
+    int ret_params2 = 0
+    int adopts2 = 0
+    int borrows2 = 0
+    if [slots] [
+        int k = 0
+        while [k lt 30] [
+            int cell2 = heap add [k mul words]
+            if [sbc_meet pts, cell2, pts, freed, words] [ released = released bor [1 shl k] ]
+            if [sbc_meet pts, cell2, pts, returned, words] [ borrows2 = 1 ]
+            k = k add 1
+        ]
+        if [sbc_meet pts, moved, pts, freed, words] [ released = released bor writes ]
+        if [[pts[returned add words] band sbc_borrow []] ne 0] [ borrows2 = 1 ]
+    ]
+    int p = 0
+    while [p lt params and p lt sbc_max_params []] [
+        int obj2 = sbc_first_param [] add p
+        if [sbc_bit pts, freed, obj2] [ consumes2 = consumes2 bor [1 shl p] ]
+        if [sbc_bit pts, escaped, obj2] [ retains2 = retains2 bor [1 shl p] ]
+        if [sbc_bit pts, returned, obj2] [ ret_params2 = ret_params2 bor [1 shl p] ]
+        if [slots] [
+            if [sbc_bit pts, adopted, obj2] [ adopts2 = adopts2 bor [1 shl p] ]
+        ]
+        p = p add 1
+    ]
+    int site3 = 0
+    while [site3 lt g_sbc_fns[id].sites] [
+        int latest = sbc_site_object id, site3
+        if [sbc_bit pts, returned, latest] [
+            # A new object that is also kept somewhere is not the caller's alone.
+            if [sbc_bit pts, escaped, latest] [ ret_flags = ret_flags bor sbc_ret_unknown [] ]
+            else [ ret_flags = ret_flags bor sbc_ret_fresh [] ]
+        ]
+        site3 = site3 add 1
+    ]
+    if [sbc_bit pts, returned, sbc_unknown [] or sbc_bit pts, returned, sbc_env [] or sbc_bit pts, returned, sbc_net []] [
+        ret_flags = ret_flags bor sbc_ret_unknown []
+    ]
+    if [sbc_bit pts, returned, sbc_static []] [ ret_flags = ret_flags bor sbc_ret_static [] ]
+    if [[pts[returned add words] band sbc_view []] ne 0] [ ret_flags = ret_flags bor sbc_ret_view [] ]
+
+    bool slot_news = reads ne g_sbc_fns[id].reads or writes ne g_sbc_fns[id].writes or released ne g_sbc_fns[id].released or adopts2 ne g_sbc_fns[id].adopts or borrows2 ne g_sbc_fns[id].borrows
+    if [slot_news or consumes2 ne g_sbc_fns[id].consumes or retains2 ne g_sbc_fns[id].retains or ret_params2 ne g_sbc_fns[id].ret_params or ret_flags ne g_sbc_fns[id].ret_flags or flags ne g_sbc_fns[id].flags] [
+        g_sbc_fns[id].reads = reads
+        g_sbc_fns[id].writes = writes
+        g_sbc_fns[id].released = released
+        g_sbc_fns[id].adopts = adopts2
+        g_sbc_fns[id].borrows = borrows2
+        g_sbc_fns[id].consumes = consumes2
+        g_sbc_fns[id].retains = retains2
+        g_sbc_fns[id].ret_params = ret_params2
+        g_sbc_fns[id].ret_flags = ret_flags
+        g_sbc_fns[id].flags = flags
+        g_sbc_fns[id].changed_at = round
+    ]
+    g_sbc_fns[id].computed_at = round
+    sys.free pts
+    = 0
+]
+
+# Whether a callee's summary has changed since this one was computed.
+fn sbc_stale [int id] bool [
+    int since = g_sbc_fns[id].computed_at
+    if [since lt 0] [ = true ]
+    int at = g_sbc_fns[id].first
+    int last = g_sbc_fns[id].last
+    while [at lt last] [
+        if [sbc_at g_sbc_code, at eq sbc_op_call []] [
+            int callee = sbc_callee sbc_at g_sbc_code, [at add 2]
+            if [callee ge 0 and g_sbc_fns[callee].changed_at ge since] [ = true ]
+        ]
+        at = at add sbc_stride []
+    ]
+    = false
+]
+
+# ---- following the control flow of a function that releases ------------------
+
+# The function being followed. Sets live in one array: first the state that
+# flows between blocks (a set for each variable used in more than one block,
+# the objects that may be kept elsewhere, then the access paths), then the sets
+# of variables local to a block, then two scratch sets.
+#
+# After its objects each set has four words: flags, the access paths whose
+# owned slot may hold the value, the access paths the value may not have been
+# read through, and where the blocks it owns came from. All belong to the
+# variable and not to the object, which stands for many blocks and would turn
+# them all at once.
+# Released memory cannot be in the heap or a global: what is stored there
+# cannot be released, except from an owned slot, which holds the only stored
+# copy and must then be filled again. So the variables and the emptied slots
+# are all that can reach it.
+ptr int g_flow = null
+ptr int g_flow_at = null
+ptr int g_flow_global = null
+ptr int g_flow_root = null
+ptr SbcVec g_flow_global_vars = null
+int g_flow_globals = 0
+ptr SbcVec g_flow_locals = null
+int g_flow_words = 0
+int g_flow_stride = 0
+int g_flow_escaped = 0
+int g_flow_paths = 0
+int g_flow_rows = 0
+int g_flow_first_row = 0
+int g_flow_first_var = 0
+int g_flow_state = 0
+int g_flow_temp = 0
+int g_flow_fn = 0
+# The objects that are one block and no other: the latest made by an allocation.
+ptr int g_flow_single = null
+bool g_flow_report = false
+# Whether some return may hand back what an owned slot still holds.
+bool g_flow_borrows = false
+# The parameters found to need to arrive owning no block, and whether some
+# return may hand back a block that owns others.
+int g_flow_needs = 0
+bool g_flow_ret_kids = false
+# The parameters no return has found at risk.
+int g_flow_spares = 0
+# The variable each parameter arrives in, kept for the whole function.
+ptr int g_flow_params = null
+# The variables and paths the block's sys.realloc released, for the edge where
+# it failed and they are still good.
+ptr SbcVec g_flow_moved = null
+ptr SbcVec g_flow_moved_rows = null
+int g_flow_moved_site = 0
+ptr int g_sbc_label_block = null
+
+# Variable operands of an instruction: the result, and one more.
+fn sbc_operand_a [int op, int a] int [
+    if [op eq sbc_op_lost [] or op eq sbc_op_label [] or op eq sbc_op_jump [] or op eq sbc_op_cjump [] or op eq sbc_op_stop []] [ = 0 sub 1 ]
+    if [op eq sbc_op_overwrite [] or op eq sbc_op_leave []] [ = 0 sub 1 ]
+    = a
+]
+
+fn sbc_operand_b [int op, int b] int [
+    if [op eq sbc_op_copy [] or op eq sbc_op_view []] [ = b ]
+    = 0 sub 1
+]
+
+# The base of the i-th set that is live: the block state, then the locals the
+# block has assigned.
+fn sbc_live [int i] int [
+    if [i lt g_flow_globals] [ = i mul g_flow_stride ]
+    = g_flow_at[sbc_at g_flow_locals, [i sub g_flow_globals]]
+]
+
+fn sbc_live_var [int i] int [
+    if [i lt g_flow_globals] [ = sbc_at g_flow_global_vars, i ]
+    = sbc_at g_flow_locals, [i sub g_flow_globals]
+]
+
+fn sbc_live_count [] int [ = g_flow_globals add g_flow_locals.count ]
+
+fn sbc_flags [int base] int [ = g_flow[base add g_flow_words] ]
+
+# Three more words follow the flags, only in a program with owned slots: what
+# may hold a value, what it was not read through, and where its blocks' own
+# blocks came from.
+fn sbc_tracks_slots [] bool [ = g_sbc_kind_count ne 0 ]
+
+fn sbc_held [int base] int [
+    if [not sbc_tracks_slots []] [ = 0 ]
+    = g_flow[base add [g_flow_words add 1]]
+]
+
+fn sbc_set_flags [int base, int marks] int [
+    int at = base add g_flow_words
+    g_flow[at] = g_flow[at] bor marks
+    = 0
+]
+
+# Every path: the value was read through none for certain. A clear bit is a
+# proof that it was read through that one.
+fn sbc_no_path [] int [ = 1073741823 ]
+fn sbc_not_from [int base] int [
+    if [not sbc_tracks_slots []] [ = 0 ]
+    = g_flow[base add [g_flow_words add 2]]
+]
+
+fn sbc_not_from_add [int base, int bits] int [
+    if [not sbc_tracks_slots []] [ = 0 ]
+    int at = base add [g_flow_words add 2]
+    g_flow[at] = g_flow[at] bor bits
+    = 0
+]
+
+# A value that did not come through a slot: not under any parameter for
+# certain, nor read through any path.
+fn sbc_unrelated [int base] int [
+    sbc_set_flags base, sbc_lineage_all []
+    = sbc_not_from_add base, sbc_no_path []
+]
+
+fn sbc_hold [int base, int bits] int [
+    if [not sbc_tracks_slots []] [ = 0 ]
+    int at = base add [g_flow_words add 1]
+    g_flow[at] = g_flow[at] bor bits
+    = 0
+]
+
+fn sbc_unhold [int base, int bits] int [
+    if [not sbc_tracks_slots []] [ = 0 ]
+    int at = base add [g_flow_words add 1]
+    g_flow[at] = g_flow[at] bxor [g_flow[at] band bits]
+    = 0
+]
+
+# ---- access paths while a function is followed --------------------------------
+
+fn sbc_path [int row] int [ = g_flow_rows add [row mul g_flow_stride] ]
+
+fn sbc_path_name [int row] str [
+    int at = [g_flow_first_row add row] mul sbc_row_width []
+    = sbc_quoted sbc_at g_sbc_rows, [at add 2]
+]
+
+fn sbc_quoted [int id] str [
+    str quoted = str.concat [str.chr 39], g_sbc_strings[id]
+    = str.concat quoted, [str.chr 39]
+]
+
+fn sbc_kind [int row] int [ = sbc_row_kind g_flow_first_row, row ]
+fn sbc_base_of [int row] int [ = sbc_row_base_id g_flow_first_row, row ]
+
+# The set a path starts from: a local, or the slot it was read out of.
+fn sbc_base_set [int base_id] int [
+    if [base_id mod 2 eq 0] [ = g_flow_at[base_id div 2] ]
+    = sbc_path [base_id div 2]
+]
+
+# Whether a value may be a block that another name, not derived from this one,
+# also reaches: anything but a block the function made itself.
+fn sbc_external [int base] bool [
+    if [[sbc_flags base band sbc_borrow []] ne 0] [ = true ]
+    int i = 0
+    while [i lt g_flow_words] [
+        if [[g_flow[base add i] bxor [g_flow[base add i] band g_flow_single[i]]] ne 0] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+# The paths a search over the bases has already taken. Each is taken once: the
+# searches below only ask what can be reached, and taking every route to it
+# again would take time factorial in the number of paths.
+int g_sbc_searched = 0
+
+# Whether the block a path starts from was read from under the block another
+# starts from, through any number of slots, so that they are two blocks.
+fn sbc_below [int base, int above] bool [
+    g_sbc_searched = 0
+    = sbc_below_from base, above
+]
+
+fn sbc_below_from [int base, int above] bool [
+    if [base lt 0] [ = false ]
+    if [base mod 2 eq 1] [
+        int up = sbc_base_of [base div 2]
+        if [up eq above] [ = true ]
+        = sbc_below_from up, above
+    ]
+    int not_from = sbc_not_from sbc_base_set base
+    int row = 0
+    while [row lt g_flow_paths] [
+        int bit = 1 shl row
+        if [[not_from band bit] eq 0 and [g_sbc_searched band bit] eq 0] [
+            g_sbc_searched = g_sbc_searched bor bit
+            int up2 = sbc_base_of row
+            if [up2 eq above] [ = true ]
+            if [sbc_below_from up2, above] [ = true ]
+        ]
+        row = row add 1
+    ]
+    = false
+]
+
+# Whether storing what is at `x` in a field of `base` would make a block own
+# itself: it is that block, or one that owns it.
+fn sbc_closes_cycle [int base, int x] bool [
+    g_sbc_searched = 0
+    = sbc_closes_from base, x
+]
+
+fn sbc_closes_from [int base, int x] bool [
+    if [base lt 0] [ = false ]
+    if [sbc_meet g_flow, [sbc_base_set base], g_flow, x, g_flow_words] [ = true ]
+    if [base mod 2 eq 1] [ = sbc_closes_from [sbc_base_of [base div 2]], x ]
+    int held = sbc_held sbc_base_set base
+    int row = 0
+    while [row lt g_flow_paths] [
+        int bit = 1 shl row
+        if [[held band bit] ne 0 and [g_sbc_searched band bit] eq 0] [
+            g_sbc_searched = g_sbc_searched bor bit
+            if [sbc_closes_from [sbc_base_of row], x] [ = true ]
+        ]
+        row = row add 1
+    ]
+    = false
+]
+
+# ---- keeping owned slots from going round ------------------------------------
+#
+# Owned slots form trees. A block put in a field of one whose owners are all
+# known cannot close a ring if it is none of them. Under a block found some other
+# way, it must be known not to own that one already: it owns nothing, or only
+# what was moved out of slots at or below the destination. Each variable keeps
+# where the blocks it owns came from: bits by access path, or any place.
+fn sbc_any_kids [] int [ = 1073741824 ]
+fn sbc_kids [int base] int [
+    if [not sbc_tracks_slots []] [ = 0 ]
+    = g_flow[base add [g_flow_words add 3]]
+]
+
+fn sbc_add_kids [int base, int bits] int [
+    if [not sbc_tracks_slots []] [ = 0 ]
+    int at = base add [g_flow_words add 3]
+    g_flow[at] = g_flow[at] bor bits
+    = 0
+]
+
+# Whether a value of this variable may be a block with owned fields.
+fn sbc_holds_blocks [int var] bool [
+    int type = sbc_type_of var
+    if [type eq 0] [ = true ]
+    str text = g_sbc_strings[type]
+    if [not str.starts text, 'ptr '] [ = false ]
+    = sbc_owning str.slice text, 4, [str.len text]
+]
+
+# Whether every block that may own the one at `base_id` is known: it is a global,
+# or a local that is a block of this function's own, or is held by slots for
+# which the same is so.
+fn sbc_rooted [int base_id] bool [
+    g_sbc_searched = 0
+    = sbc_rooted_from base_id
+]
+
+fn sbc_rooted_from [int base_id] bool [
+    if [base_id lt 0] [ = base_id eq sbc_no_base [] ]
+    if [base_id mod 2 eq 1] [ = sbc_rooted_from sbc_base_of [base_id div 2] ]
+    int base = g_flow_at[base_id div 2]
+    if [[sbc_flags base band [sbc_borrow [] bor sbc_caller []]] ne 0] [ = false ]
+    if [sbc_bit g_flow, base, sbc_unknown []] [ = false ]
+    int held = sbc_held base
+    int row = 0
+    while [row lt g_flow_paths] [
+        int bit = 1 shl row
+        if [[held band bit] ne 0 and [g_sbc_searched band bit] eq 0] [
+            g_sbc_searched = g_sbc_searched bor bit
+            if [not sbc_rooted_from sbc_base_of row] [ = false ]
+        ]
+        row = row add 1
+    ]
+    = true
+]
+
+# Whether `var` may go under a block at `base_id`, or under an unplaced one when
+# that is -1, without owning it already. What this assumes of the parameters is
+# left for their callers to show.
+fn sbc_may_go_under [int var, int base_id] bool [
+    if [not sbc_holds_blocks var] [ = true ]
+    int base = g_flow_at[var]
+    if [sbc_empty g_flow, [sbc_blocks_of base], g_flow_words] [ = true ]
+    # The paths that start at the destination or below it.
+    int allowed = 0
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [base_id ge 0] [
+            int from = sbc_base_of row
+            if [from eq base_id] [ allowed = allowed bor [1 shl row] ]
+            else [
+                if [sbc_below from, base_id] [ allowed = allowed bor [1 shl row] ]
+            ]
+        ]
+        row = row add 1
+    ]
+    int kids = sbc_kids base
+    if [[kids bxor [kids band allowed]] ne 0] [
+        # Or the block itself was read from below the destination and is in no
+        # slot but those below it.
+        int held = sbc_held base
+        bool below = held ne 0 and [held bxor [held band allowed]] eq 0
+        if [[allowed bxor [allowed band sbc_not_from base]] eq 0] [ below = false ]
+        if [[sbc_flags base band sbc_borrow []] ne 0] [ below = false ]
+        if [not below] [ = false ]
+    ]
+    int j = 0
+    while [j lt g_sbc_fns[g_flow_fn].params and j lt sbc_max_params []] [
+        if [sbc_bit g_flow, base, [sbc_first_param [] add j]] [ g_flow_needs = g_flow_needs bor [1 shl j] ]
+        j = j add 1
+    ]
+    = true
+]
+
+# Any variable that already owns a block may own one that just gained some.
+fn sbc_taint_kids [int unused] int [
+    int live = sbc_live_count []
+    int i = 0
+    while [i lt live] [
+        int base = sbc_live i
+        if [sbc_kids base ne 0] [ sbc_add_kids base, sbc_any_kids [] ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# The block at `var` is stored in a field of the block at `base_id`.
+fn sbc_place_under [int var, int base_id, int at] int [
+    if [not sbc_holds_blocks var] [ = 0 ]
+    int base = g_flow_at[var]
+    if [sbc_empty g_flow, [sbc_blocks_of base], g_flow_words] [ = 0 ]
+    if [not sbc_rooted base_id and not sbc_may_go_under var, base_id] [
+        if [g_flow_report] [ sbc_complain at, 'cannot store ', [sbc_describe g_flow_fn, var], ' there: it may already own that block, which would then own itself' ]
+    ]
+    int source = sbc_held base
+    if [source eq 0] [ source = sbc_any_kids [] ]
+    int target = sbc_base_set base_id
+    # Only a block of the function's own that no slot holds has no owner.
+    bool top = base_id mod 2 eq 0 and sbc_held target eq 0 and sbc_rooted base_id
+    if [not top] [ sbc_taint_kids 0 ]
+    int blocks = sbc_blocks_of target
+    int live = sbc_live_count []
+    int i = 0
+    while [i lt live] [
+        int alias = sbc_live i
+        if [sbc_meet g_flow, alias, g_flow, blocks, g_flow_words] [ sbc_add_kids alias, source ]
+        i = i add 1
+    ]
+    = sbc_add_kids target, source
+]
+
+# Whether two paths may be the same slot: the same field, of bases that may be
+# the same block. A block and one it owns are two, since owned slots are not
+# allowed to go round in a ring.
+fn sbc_may_alias [int row, int other] bool [
+    if [row eq other or sbc_kind row ne sbc_kind other] [ = false ]
+    int a = sbc_base_of row
+    int b = sbc_base_of other
+    if [a lt 0 or b lt 0 or a eq b] [ = false ]
+    if [sbc_below a, b or sbc_below b, a] [ = false ]
+    int x = sbc_base_set a
+    int y = sbc_base_set b
+    if [sbc_meet g_flow, x, g_flow, y, g_flow_words] [ = true ]
+    = sbc_external x and sbc_external y
+]
+
+# The flags of a path.
+fn sbc_path_flags [int row] int [ = sbc_flags sbc_path row ]
+
+fn sbc_path_emptied [int row] bool [
+    if [[sbc_path_flags row band sbc_emptied []] ne 0] [ = true ]
+    int other = 0
+    while [other lt g_flow_paths] [
+        if [[sbc_path_flags other band sbc_emptied []] ne 0 and sbc_may_alias row, other] [ = true ]
+        other = other add 1
+    ]
+    = false
+]
+
+# The first emptied path whose kind has a bit in `kinds`, or -1.
+fn sbc_emptied_among [int kinds] int [
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [[sbc_path_flags row band sbc_emptied []] ne 0] [
+            if [[kinds band [sbc_kind_bit sbc_kind row]] ne 0] [ = row ]
+        ]
+        row = row add 1
+    ]
+    = 0 sub 1
+]
+
+# The first emptied path that starts at `base_id`, through any number of
+# slots, or -1.
+fn sbc_emptied_under [int base_id] int [
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [sbc_base_of row eq base_id] [
+            if [[sbc_path_flags row band sbc_emptied []] ne 0] [ = row ]
+            int below = sbc_emptied_under [[row mul 2] add 1]
+            if [below ge 0] [ = below ]
+        ]
+        row = row add 1
+    ]
+    = 0 sub 1
+]
+
+# Forgets what a path holds, and every path through it. With `borrowed`, what
+# it held is still in a slot somewhere; without, that slot is gone and the
+# variables that read it own what they have.
+fn sbc_forget_path [int row, bool borrowed] int [
+    int bit = 1 shl row
+    int live = sbc_live_count []
+    int i = 0
+    while [i lt live] [
+        int base = sbc_live i
+        if [[sbc_held base band bit] ne 0] [
+            sbc_unhold base, bit
+            if [borrowed] [ sbc_set_flags base, [sbc_borrow [] bor sbc_owned_once []] ]
+        ]
+        sbc_not_from_add base, bit
+        if [[sbc_kids base band bit] ne 0] [ sbc_add_kids base, sbc_any_kids [] ]
+        i = i add 1
+    ]
+    int path = sbc_path row
+    sbc_zero g_flow, path, g_flow_stride
+    sbc_set_flags path, sbc_unseen []
+    = sbc_forget_under [[row mul 2] add 1], borrowed
+]
+
+fn sbc_forget_under [int base_id, bool borrowed] int [
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [sbc_base_of row eq base_id] [ sbc_forget_path row, borrowed ]
+        row = row add 1
+    ]
+    = 0
+]
+
+# Paths through `base_id` are about to be forgotten, while the blocks their
+# slots are in may live on under other names. None may be left emptied.
+fn sbc_check_lost [int base_id, int at] int [
+    if [not g_flow_report] [ = 0 ]
+    = sbc_check_emptied [sbc_emptied_under base_id], at, 'before the field it is reached through is lost sight of'
+]
+
+# The same for the paths under each field of the block at `base_id`, whose own
+# fields are about to be replaced or released with it.
+fn sbc_check_deeper [int base_id, int at] int [
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [sbc_base_of row eq base_id] [ sbc_check_lost [[row mul 2] add 1], at ]
+        row = row add 1
+    ]
+    = 0
+]
+
+# The block at `base_id` was released: its own slots go with it, and whoever
+# read one owns what they got. Not so for the kinds in `touched`, which the
+# callee that released it may have dealt with.
+fn sbc_discharge [int base_id, int touched, int at] int [
+    sbc_check_deeper base_id, at
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [sbc_base_of row eq base_id and [touched band [sbc_kind_bit sbc_kind row]] eq 0] [ sbc_forget_path row, false ]
+        row = row add 1
+    ]
+    = 0
+]
+
+fn sbc_empty_paths [int bits] int [
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [[bits band [1 shl row]] ne 0] [ sbc_set_flags [sbc_path row], sbc_emptied [] ]
+        row = row add 1
+    ]
+    = 0
+]
+
+# ---- marking -----------------------------------------------------------------
+
+# Renames an object in every set that is live.
+fn sbc_rename [int from, int to] int [
+    int live = sbc_live_count []
+    int i = 0
+    while [i lt live] [
+        int base = sbc_live i
+        if [sbc_bit g_flow, base, from] [
+            sbc_drop_bit g_flow, base, from
+            sbc_add_bit g_flow, base, to
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt g_flow_paths] [
+        int path = sbc_path i
+        if [sbc_bit g_flow, path, from] [
+            sbc_drop_bit g_flow, path, from
+            sbc_add_bit g_flow, path, to
+        ]
+        i = i add 1
+    ]
+    if [sbc_bit g_flow, g_flow_escaped, from] [
+        sbc_drop_bit g_flow, g_flow_escaped, from
+        sbc_add_bit g_flow, g_flow_escaped, to
+    ]
+    = 0
+]
+
+# Marks every variable that may point to one of the objects in the set at
+# `mask` as dangling. Memory the program does not own is left out, so that one
+# bad release does not lead to further reports.
+fn sbc_dangle [int mask, int marks, bool remember, ptr SbcVec apart] int [
+    int words = g_flow_words
+    int live = sbc_live_count []
+    int i = 0
+    while [i lt live] [
+        int base = sbc_live i
+        bool exempt = false
+        if [apart and sbc_at apart, i ne 0] [ exempt = true ]
+        if [not exempt and sbc_meet g_flow, base, g_flow, mask, words] [
+            if [remember and [sbc_flags base band sbc_dangling []] eq 0] [ sbc_push g_flow_moved, base ]
+            sbc_set_flags base, marks
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn sbc_type_of [int var] int [ = sbc_at g_sbc_vartypes, [g_flow_first_var add var] ]
+
+# The parameter whose block is the only thing at `base`, or -1.
+fn sbc_only_param [int base] int [
+    int found = 0 sub 1
+    int i = 0
+    while [i lt g_sbc_fns[g_flow_fn].params] [
+        if [sbc_bit g_flow, base, [sbc_first_param [] add i]] [
+            if [found ge 0] [ = 0 sub 1 ]
+            found = i
+        ]
+        i = i add 1
+    ]
+    if [found lt 0] [ = found ]
+    int obj = sbc_first_param [] add found
+    i = 0
+    while [i lt g_flow_words] [
+        int rest = g_flow[base add i]
+        if [i eq obj div 30] [ rest = rest bxor [rest band [1 shl [obj mod 30]]] ]
+        if [rest ne 0] [ = 0 sub 1 ]
+        i = i add 1
+    ]
+    = found
+]
+
+# The variables that cannot be the block in `released`, by how it was reached:
+# a local it was read through holds its owner, and a parameter it was found
+# under is above it. The names that stand for blocks cannot tell these apart
+# once a loop has merged them. Returns one flag for each live variable.
+fn sbc_apart [int released] ptr SbcVec [
+    ptr SbcVec apart = sbc_vec_new []
+    int not_from = sbc_not_from released
+    int lineage = sbc_flags released band sbc_lineage_all []
+    int live = sbc_live_count []
+    int i = 0
+    while [i lt live] [
+        int base = sbc_live i
+        int var = sbc_live_var i
+        int clear = 0
+        int row = 0
+        while [row lt g_flow_paths] [
+            if [[not_from band [1 shl row]] eq 0] [
+                if [sbc_base_of row eq var mul 2] [ clear = 1 ]
+            ]
+            row = row add 1
+        ]
+        if [not_from ne sbc_no_path []] [
+            int param = sbc_only_param base
+            if [param ge 0 and param lt sbc_lineage_params []] [
+                if [[lineage band [sbc_lineage_bit param]] eq 0] [ clear = 1 ]
+            ]
+        ]
+        sbc_push apart, clear
+        i = i add 1
+    ]
+    = apart
+]
+
+# A slot holding a value of type `type` was released: what may be in a slot
+# that is not followed, and could be that block, is gone with it. Only `as`
+# turns a block of one type into another. Left alone: what `apart` flags, and
+# `spared`, the sets a callee is known not to release.
+fn sbc_dangle_borrows [int type, bool any, bool remember, ptr SbcVec apart, ptr SbcVec spared] int [
+    int live = sbc_live_count []
+    int i = 0
+    while [i lt live] [
+        int base = sbc_live i
+        int flags = sbc_flags base
+        bool exempt = false
+        if [apart and sbc_at apart, i ne 0] [ exempt = true ]
+        if [[flags band [sbc_borrow [] bor sbc_caller []]] ne 0 and not exempt] [
+            int own = sbc_type_of sbc_live_var i
+            if [any or own eq 0 or own eq type or [flags band sbc_recast []] ne 0] [
+                if [not sbc_among base, spared] [
+                    if [[flags band sbc_borrow []] eq 0] [ sbc_set_flags base, sbc_at_risk [] ]
+                    else [
+                        if [remember and [flags band sbc_dangling []] eq 0] [ sbc_push g_flow_moved, base ]
+                        sbc_set_flags base, sbc_dangling []
+                    ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Whether the set at `base` is one of those at the bases in `list`.
+fn sbc_among [int base, ptr SbcVec list] bool [
+    if [not list or sbc_empty g_flow, base, g_flow_words] [ = false ]
+    int i = 0
+    while [i lt list.count] [
+        int other = sbc_at list, i
+        bool same = true
+        int k = 0
+        while [k lt g_flow_words] [
+            if [g_flow[base add k] ne g_flow[other add k]] [ same = false ]
+            k = k add 1
+        ]
+        if [same] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+# What the slot at `base_id` may be found under.
+fn sbc_lineage [int base_id] int [
+    if [base_id lt 0] [ = sbc_lineage_all [] ]
+    if [base_id mod 2 eq 1] [ = sbc_lineage sbc_base_of [base_id div 2] ]
+    = sbc_flags g_flow_at[base_id div 2] band sbc_lineage_all []
+]
+
+# The base of a variable's set, emptied, ready to receive a value.
+fn sbc_target [int var] int [
+    int base = g_flow_at[var]
+    if [g_flow_global[var] eq 0] [ sbc_push g_flow_locals, var ]
+    sbc_zero g_flow, base, g_flow_stride
+    = base
+]
+
+# ---- checks ------------------------------------------------------------------
+
+fn sbc_complain [int at, str first, str second, str third] int [
+    if [not g_flow_report] [ = 0 ]
+    str msg = str.concat first, second
+    = sbc_report g_flow_fn, at, [str.concat msg, third]
+]
+
+fn sbc_check_use [int var, int at] int [
+    if [not g_flow_report] [ = 0 ]
+    int marks = sbc_flags g_flow_at[var]
+    if [[marks band sbc_dangling []] eq 0] [ = 0 ]
+    str why = ' may already have been released (use after free)'
+    if [[marks band sbc_stale_net []] ne 0] [ why = ' is a net.call result used after a later net.call' ]
+    = sbc_complain at, [sbc_describe g_flow_fn, var], why, ''
+]
+
+# Why releasing what `var` holds cannot be accepted, or ''.
+fn sbc_release_problem [int var] str [
+    int base = g_flow_at[var]
+    int words = g_flow_words
+    int flags = sbc_flags base
+    if [[flags band sbc_borrow []] ne 0 and not sbc_empty g_flow, base, words] [
+        = 'is borrowed from an owned field or global that cannot be followed from here; release it through that (a field of an element: set it to null in the next statement)'
+    ]
+    if [sbc_empty g_flow, base, words] [ = '' ]
+    if [[flags band sbc_view []] ne 0] [ = 'is a view into a bytes buffer; release the buffer instead' ]
+    if [[flags band sbc_dangling []] ne 0] [ = 'may already have been released (double free)' ]
+    if [sbc_bit g_flow, base, sbc_unknown []] [ = 'was read from memory, a global or foreign code, so something else may still reach it' ]
+    if [sbc_bit g_flow, base, sbc_static []] [ = 'may be a string literal' ]
+    if [sbc_bit g_flow, base, sbc_env []] [ = 'may belong to process.env' ]
+    if [sbc_bit g_flow, base, sbc_net []] [ = 'is borrowed from net.call' ]
+    if [sbc_meet g_flow, base, g_flow, g_flow_escaped, words] [ = 'was stored or passed on, so something else may still reach it' ]
+    = ''
+]
+
+fn sbc_check_release [int var, int at] int [
+    if [not g_flow_report] [ = 0 ]
+    str problem = sbc_release_problem var
+    if [str.eq problem, ''] [ = 0 ]
+    = sbc_complain at, [str.concat 'cannot release ', sbc_describe g_flow_fn, var], ': it ', problem
+]
+
+# An owned slot takes only what nothing else holds.
+fn sbc_check_give [int var, int at, str what] int [
+    if [not g_flow_report] [ = 0 ]
+    str problem = sbc_release_problem var
+    if [[sbc_flags g_flow_at[var] band sbc_recast []] ne 0] [ problem = 'was given another type with `as`' ]
+    if [str.eq problem, ''] [ = 0 ]
+    if [str.eq problem, 'may be a string literal'] [ problem = 'may be a string literal; copy it with str.slice' ]
+    str head = str.concat what, sbc_describe g_flow_fn, var
+    = sbc_complain at, head, ': it ', problem
+]
+
+# A pointer stored anywhere else would be a second copy of what a slot holds.
+fn sbc_check_keep [int var, int at] int [
+    if [not g_flow_report] [ = 0 ]
+    int base = g_flow_at[var]
+    if [sbc_empty g_flow, base, g_flow_words] [ = 0 ]
+    if [sbc_held base eq 0 and [sbc_flags base band sbc_borrow []] eq 0] [ = 0 ]
+    = sbc_complain at, 'cannot keep ', [sbc_describe g_flow_fn, var], ': an owned field or global holds it and must stay its only stored copy'
+]
+
+fn sbc_check_emptied [int row, int at, str when] int [
+    if [row lt 0] [ = 0 ]
+    = sbc_complain at, [sbc_path_name row], ' was released or moved out and not set again ', when
+]
+
+# ---- operations --------------------------------------------------------------
+
+fn sbc_release [int var, int from, int touched, bool remember, int at] int [
+    int base = g_flow_at[var]
+    if [sbc_empty g_flow, base, g_flow_words] [ = 0 ]
+    int held = sbc_held base
+    int flags = sbc_flags base
+    int mask = g_flow_temp add g_flow_stride
+    sbc_zero g_flow, mask, g_flow_words
+    sbc_or g_flow, mask, g_flow, base, g_flow_words
+    # The first four objects are not the program's to release.
+    g_flow[mask] = g_flow[mask] bxor [g_flow[mask] band 15]
+    ptr SbcVec apart = sbc_apart base
+    # The released block's own slots go with it.
+    if [from ge 0] [ sbc_discharge from, touched, at ]
+    if [remember] [
+        int row = 0
+        while [row lt g_flow_paths] [
+            if [[held band [1 shl row]] ne 0 and [sbc_path_flags row band sbc_emptied []] eq 0] [ sbc_push g_flow_moved_rows, row ]
+            row = row add 1
+        ]
+    ]
+    sbc_empty_paths held
+    sbc_dangle mask, sbc_dangling [], remember, apart
+    if [held ne 0] [
+        int live = sbc_live_count []
+        int i = 0
+        while [i lt live] [
+            int other = sbc_live i
+            if [[sbc_held other band held] ne 0] [
+                if [remember and [sbc_flags other band sbc_dangling []] eq 0] [ sbc_push g_flow_moved, other ]
+                sbc_set_flags other, sbc_dangling []
+            ]
+            i = i add 1
+        ]
+    ]
+    if [[flags band sbc_owned_once []] ne 0 or held ne 0] [
+        sbc_dangle_borrows [sbc_type_of var], [[flags band sbc_recast []] ne 0], remember, apart, null
+    ]
+    = sbc_free_vec apart
+]
+
+fn sbc_keep [int var, int at, bool check] int [
+    int base = g_flow_at[var]
+    if [check] [
+        sbc_check_use var, at
+        sbc_check_keep var, at
+        if [g_flow_report and sbc_bit g_flow, base, sbc_net [] ] [
+            sbc_complain at, 'cannot keep ', [sbc_describe g_flow_fn, var], ': a net.call result is only valid until the next call'
+        ]
+    ]
+    sbc_or g_flow, g_flow_escaped, g_flow, base, g_flow_words
+    = 0
+]
+
+# Every earlier net.call result is gone.
+fn sbc_next_net [int unused] int [
+    int mask = g_flow_temp add g_flow_stride
+    sbc_zero g_flow, mask, g_flow_words
+    sbc_add_bit g_flow, mask, sbc_net []
+    = sbc_dangle mask, [sbc_dangling [] bor sbc_stale_net []], false, null
+]
+
+fn sbc_make [int site] int [
+    int latest = sbc_site_object g_flow_fn, site
+    sbc_rename latest, [latest add 1]
+    = latest
+]
+
+# Reaching a field needs a base whose owned fields can be trusted.
+fn sbc_check_base [int row, int at] int [
+    if [not g_flow_report] [ = 0 ]
+    int base_id = sbc_base_of row
+    if [base_id lt 0] [ = 0 ]
+    int base = sbc_base_set base_id
+    if [[sbc_flags base band sbc_recast []] ne 0] [
+        sbc_complain at, 'cannot use ', [sbc_path_name row], ' through a pointer given another type with `as`'
+    ]
+    = 0
+]
+
+# The content of a slot, including what its aliases hold, into the set at `to`.
+fn sbc_read_path [int to, int row] int [
+    sbc_or g_flow, to, g_flow, [sbc_path row], g_flow_words
+    int other = 0
+    while [other lt g_flow_paths] [
+        # A path marked unseen may still have been filled on some way here; one
+        # never filled holds nothing.
+        if [sbc_may_alias row, other] [
+            sbc_or g_flow, to, g_flow, [sbc_path other], g_flow_words
+        ]
+        other = other add 1
+    ]
+    = 0
+]
+
+fn sbc_step_slot_load [int at, int dst, int row, int site] int [
+    sbc_check_base row, at
+    if [g_flow_report and sbc_path_emptied row] [ sbc_check_emptied row, at, 'before it is read' ]
+    int path = sbc_path row
+    if [[sbc_path_flags row band sbc_unseen []] ne 0] [
+        int made = sbc_make site
+        sbc_add_bit g_flow, path, made
+        int mark = path add g_flow_words
+        g_flow[mark] = g_flow[mark] bxor sbc_unseen []
+    ]
+    int lineage = sbc_lineage sbc_base_of row
+    int to = sbc_target dst
+    sbc_read_path to, row
+    sbc_hold to, [1 shl row]
+    sbc_not_from_add to, [sbc_no_path [] bxor [1 shl row]]
+    sbc_add_kids to, sbc_any_kids []
+    = sbc_set_flags to, [sbc_owned_once [] bor lineage]
+]
+
+# A slot reached through an element or some other way: whatever is there is
+# borrowed, and may be what any path of the same kind holds.
+fn sbc_step_loose_load [int at, int dst, int kind, int site] int [
+    int bit = sbc_kind_bit kind
+    if [g_flow_report] [ sbc_check_emptied [sbc_emptied_among bit], at, 'before a field like it is read' ]
+    int made = sbc_make site
+    int to = sbc_target dst
+    sbc_add_bit g_flow, to, made
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [sbc_kind row eq kind] [ sbc_or g_flow, to, g_flow, [sbc_path row], g_flow_words ]
+        row = row add 1
+    ]
+    sbc_unrelated to
+    sbc_add_kids to, sbc_any_kids []
+    = sbc_set_flags to, [sbc_borrow [] bor sbc_owned_once []]
+]
+
+fn sbc_step_slot_store [int at, int var, int row] int [
+    sbc_check_use var, at
+    sbc_check_base row, at
+    sbc_check_give var, at, 'cannot move into an owned field or global '
+    int base = g_flow_at[var]
+    if [g_flow_report and sbc_closes_cycle [sbc_base_of row], base] [
+        sbc_complain at, 'cannot store ', [sbc_describe g_flow_fn, var], ' there: the block would come to own itself'
+    ]
+    int bit = 1 shl row
+    int held = sbc_held base
+    if [sbc_base_of row ge 0] [ sbc_place_under var, [sbc_base_of row], at ]
+    # It moves: whatever slot held it no longer owns it.
+    sbc_empty_paths [held bxor [held band bit]]
+    # What the slot held before is not there any more.
+    int live = sbc_live_count []
+    int i = 0
+    while [i lt live] [
+        sbc_unhold [sbc_live i], bit
+        i = i add 1
+    ]
+    if [g_flow_report] [ sbc_check_emptied [sbc_emptied_under [[row mul 2] add 1]], at, 'before the field it is in is replaced' ]
+    sbc_forget_under [[row mul 2] add 1], true
+    int path = sbc_path row
+    sbc_zero g_flow, path, g_flow_stride
+    sbc_or g_flow, path, g_flow, base, g_flow_words
+    int other = 0
+    while [other lt g_flow_paths] [
+        if [sbc_may_alias row, other] [
+            sbc_or g_flow, [sbc_path other], g_flow, base, g_flow_words
+            sbc_check_lost [[other mul 2] add 1], at
+            sbc_forget_under [[other mul 2] add 1], true
+        ]
+        other = other add 1
+    ]
+    if [sbc_empty g_flow, base, g_flow_words] [ = 0 ]
+    int blocks = sbc_blocks_of base
+    live = sbc_live_count []
+    i = 0
+    while [i lt live] [
+        int alias = sbc_live i
+        if [sbc_meet g_flow, alias, g_flow, blocks, g_flow_words] [
+            sbc_hold alias, bit
+            sbc_set_flags alias, sbc_owned_once []
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# The objects at `base` that are blocks of the program's: the first four are
+# null, literals and the like, which sharing says nothing about. In a scratch
+# set, good until the next use of it.
+fn sbc_blocks_of [int base] int [
+    int mask = g_flow_temp add g_flow_stride
+    sbc_zero g_flow, mask, g_flow_words
+    sbc_or g_flow, mask, g_flow, base, g_flow_words
+    g_flow[mask] = g_flow[mask] bxor [g_flow[mask] band 15]
+    = mask
+]
+
+# The value went into a slot that is not followed: by an element, by a struct
+# being built, or by a callee.
+fn sbc_given_away [int var] int [
+    int base = g_flow_at[var]
+    if [sbc_empty g_flow, base, g_flow_words] [ = 0 ]
+    sbc_empty_paths sbc_held base
+    int blocks = sbc_blocks_of base
+    int live = sbc_live_count []
+    int i = 0
+    while [i lt live] [
+        int alias = sbc_live i
+        if [sbc_meet g_flow, alias, g_flow, blocks, g_flow_words] [
+            sbc_set_flags alias, [sbc_borrow [] bor sbc_owned_once []]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn sbc_step_loose_store [int at, int var, int kind, int address] int [
+    sbc_check_use var, at
+    int base = g_flow_at[var]
+    if [sbc_empty g_flow, base, g_flow_words] [ = 0 ]
+    sbc_check_give var, at, 'cannot move into an owned field or global '
+    if [sbc_holds_blocks var] [
+        bool itself = address ge 0 and sbc_meet g_flow, g_flow_at[address], g_flow, [sbc_blocks_of base], g_flow_words
+        if [itself or not sbc_may_go_under var, [0 sub 1]] [
+            if [g_flow_report] [ sbc_complain at, 'cannot store ', [sbc_describe g_flow_fn, var], ' there: it may already own that block, which would then own itself' ]
+        ]
+        sbc_taint_kids 0
+    ]
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [sbc_kind row eq kind] [
+            sbc_or g_flow, [sbc_path row], g_flow, base, g_flow_words
+            sbc_check_lost [[row mul 2] add 1], at
+            sbc_forget_under [[row mul 2] add 1], true
+        ]
+        row = row add 1
+    ]
+    = sbc_given_away var
+]
+
+# The field is released through an element no path follows, and set to null by
+# the next statement. Which element is not known, so this ends the use of every
+# borrow of the kind, as a call that releases it would.
+fn sbc_step_take [int at, int var, int kind] int [
+    sbc_check_use var, at
+    int bit = sbc_kind_bit kind
+    if [g_flow_report] [ sbc_check_emptied [sbc_emptied_among bit], at, 'before a field like it is released' ]
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [sbc_kind_bit [sbc_kind row] eq bit] [
+            int live = sbc_live_count []
+            int i = 0
+            while [i lt live] [
+                int other = sbc_live i
+                if [[sbc_held other band [1 shl row]] ne 0] [ sbc_set_flags other, sbc_dangling [] ]
+                i = i add 1
+            ]
+            sbc_check_lost [[row mul 2] add 1], at
+            sbc_forget_path row, true
+        ]
+        row = row add 1
+    ]
+    ptr SbcVec spared = sbc_vec_new []
+    sbc_dangle_borrows [sbc_at g_sbc_kind_types, kind], [kind ge 29], false, null, spared
+    = sbc_free_vec spared
+]
+
+# A local that paths start from is given a new value.
+fn sbc_reassign [int var, int at] int [
+    if [g_flow_root[var] eq 0] [ = 0 ]
+    int base_id = var mul 2
+    if [g_flow_report] [ sbc_check_emptied [sbc_emptied_under base_id], at, 'before the pointer it is reached through changes' ]
+    = sbc_forget_under base_id, true
+]
+
+# The returns of a function must leave every slot filled.
+fn sbc_step_leave [int at] int [
+    int i = 0
+    while [i lt g_sbc_fns[g_flow_fn].params and i lt sbc_lineage_params []] [
+        int var = g_flow_params[i]
+        if [var ge 0] [
+            if [[sbc_flags g_flow_at[var] band [sbc_dangling [] bor sbc_at_risk []]] ne 0] [ g_flow_spares = g_flow_spares bxor [g_flow_spares band [1 shl i]] ]
+        ]
+        i = i add 1
+    ]
+    if [not g_flow_report] [ = 0 ]
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [[sbc_path_flags row band sbc_emptied []] ne 0] [ sbc_check_emptied row, at, 'before the function returns' ]
+        row = row add 1
+    ]
+    = 0
+]
+
+# `var` goes to a parameter that `callee` may release if it is in a slot.
+fn sbc_check_passed [int var, int callee, int at] int [
+    int base = g_flow_at[var]
+    if [sbc_empty g_flow, base, g_flow_words] [ = 0 ]
+    int released = g_sbc_fns[callee].released
+    int type = sbc_type_of var
+    bool slot = false
+    int row = 0
+    while [row lt g_flow_paths] [
+        if [[sbc_held base band [1 shl row]] ne 0 and [released band [sbc_kind_bit sbc_kind row]] ne 0] [ slot = true ]
+        row = row add 1
+    ]
+    int flags = sbc_flags base
+    if [[flags band [sbc_borrow [] bor sbc_caller []]] ne 0] [
+        int kind = 0
+        while [kind lt g_sbc_kind_count] [
+            if [[released band [sbc_kind_bit kind]] ne 0] [
+                if [sbc_at g_sbc_kind_types, kind eq type or type eq 0] [
+                    # Which slot a borrow is in is not known here; a parameter
+                    # of ours becomes one our callers must watch.
+                    if [[flags band sbc_borrow []] ne 0] [ slot = true ]
+                    else [ sbc_set_flags base, sbc_at_risk [] ]
+                ]
+            ]
+            kind = kind add 1
+        ]
+    ]
+    if [not slot] [ = 0 ]
+    str what = str.concat [sbc_shown g_sbc_fns[callee].name], ': it is in an owned field or global that the call may release'
+    = sbc_complain at, [str.concat 'cannot pass ', sbc_describe g_flow_fn, var], ' to ', what
+]
+
+# Whether some kind in `writes` is a slot that owns blocks with owned fields.
+fn sbc_moves_blocks [int writes] bool [
+    int kind = 0
+    while [kind lt g_sbc_kind_count] [
+        if [[writes band [sbc_kind_bit kind]] ne 0] [
+            int type = sbc_at g_sbc_kind_types, kind
+            str text = g_sbc_strings[type]
+            if [str.starts text, 'ptr '] [
+                if [sbc_owning str.slice text, 4, [str.len text]] [ = true ]
+            ]
+        ]
+        kind = kind add 1
+    ]
+    = false
+]
+
+fn sbc_step_call [int at, int dst, int name, int args] int [
+    int id = g_flow_fn
+    int words = g_flow_words
+    int stride = g_flow_stride
+    int callee = sbc_callee name
+    int site = sbc_at g_sbc_args, args
+    int count = sbc_at g_sbc_args, [args add 1]
+    int origins = args add [count add 2]
+    int j = 0
+    while [j lt count] [
+        int arg = sbc_at g_sbc_args, [args add [j add 2]]
+        if [arg ge 0] [ sbc_check_use arg, at ]
+        j = j add 1
+    ]
+    if [callee lt 0] [
+        if [g_flow_report] [ sbc_complain at, 'cannot see what ', [sbc_shown g_sbc_strings[name]], ' does' ]
+        if [dst ge 0] [
+            int none = sbc_target dst
+            sbc_add_bit g_flow, none, sbc_unknown []
+            sbc_unrelated none
+        ]
+        = 0
+    ]
+    int consumes = g_sbc_fns[callee].consumes
+    int retains = g_sbc_fns[callee].retains
+    int ret_params = g_sbc_fns[callee].ret_params
+    int how = g_sbc_fns[callee].ret_flags
+    int adopts = g_sbc_fns[callee].adopts
+    # What the callee puts under a block it cannot place must own none.
+    int needs = g_sbc_fns[callee].needs_leaf
+    if [needs ne 0] [
+        j = 0
+        while [j lt count and j lt sbc_max_params []] [
+            int arg7 = sbc_at g_sbc_args, [args add [j add 2]]
+            if [arg7 ge 0 and [needs band [1 shl j]] ne 0] [
+                if [not sbc_may_go_under arg7, [0 sub 1] and g_flow_report] [
+                    str under = str.concat [sbc_shown g_sbc_fns[callee].name], ': it is put under another block, and may already own that one'
+                    sbc_complain at, [str.concat 'cannot pass ', sbc_describe id, arg7], ' to ', under
+                ]
+            ]
+            j = j add 1
+        ]
+    ]
+    # A callee that stores blocks may have added to what the arguments own.
+    if [sbc_moves_blocks g_sbc_fns[callee].writes] [
+        j = 0
+        while [j lt count] [
+            int arg8 = sbc_at g_sbc_args, [args add [j add 2]]
+            if [arg8 ge 0] [
+                if [sbc_holds_blocks arg8] [
+                    int blocks = sbc_blocks_of g_flow_at[arg8]
+                    int live = sbc_live_count []
+                    int i = 0
+                    while [i lt live] [
+                        int alias = sbc_live i
+                        if [sbc_meet g_flow, alias, g_flow, blocks, words] [ sbc_add_kids alias, sbc_any_kids [] ]
+                        i = i add 1
+                    ]
+                ]
+            ]
+            j = j add 1
+        ]
+        sbc_taint_kids 0
+    ]
+    # Released arguments must be releasable here, and passed only once.
+    j = 0
+    while [j lt count] [
+        int arg2 = sbc_at g_sbc_args, [args add [j add 2]]
+        bool takes = j ge sbc_max_params []
+        bool adopted = false
+        if [not takes] [
+            takes = [consumes band [1 shl j]] ne 0
+            adopted = [adopts band [1 shl j]] ne 0
+        ]
+        if [arg2 ge 0 and [takes or adopted]] [
+            if [takes] [ sbc_check_release arg2, at ]
+            else [ sbc_check_give arg2, at, 'cannot give to an owned field or global ' ]
+            if [g_flow_report] [
+                int k = 0
+                while [k lt count] [
+                    int other = sbc_at g_sbc_args, [args add [k add 2]]
+                    if [k ne j and other ge 0] [
+                        bool twice = sbc_meet g_flow, g_flow_at[arg2], g_flow, g_flow_at[other], words
+                        # A borrow of the same type may be the same block.
+                        if [[sbc_flags g_flow_at[arg2] band sbc_owned_once []] ne 0 and [sbc_flags g_flow_at[other] band sbc_borrow []] ne 0] [
+                            if [sbc_type_of arg2 eq sbc_type_of other] [ twice = true ]
+                        ]
+                        if [twice] [
+                            str what = str.concat [sbc_shown g_sbc_fns[callee].name], ' releases '
+                            sbc_complain at, what, [sbc_describe id, arg2], ', which is also passed as another argument'
+                        ]
+                    ]
+                    k = k add 1
+                ]
+            ]
+        ]
+        j = j add 1
+    ]
+    # Where the result comes from, before the releases below are recorded.
+    sbc_zero g_flow, g_flow_temp, stride
+    if [[how band sbc_ret_fresh []] ne 0] [ sbc_make site ]
+    if [dst ge 0] [
+        j = 0
+        while [j lt count and j lt sbc_max_params []] [
+            int arg3 = sbc_at g_sbc_args, [args add [j add 2]]
+            if [arg3 ge 0 and [ret_params band [1 shl j]] ne 0] [ sbc_or g_flow, g_flow_temp, g_flow, g_flow_at[arg3], stride ]
+            j = j add 1
+        ]
+        if [[how band sbc_ret_fresh []] ne 0] [ sbc_add_bit g_flow, g_flow_temp, sbc_site_object id, site ]
+        if [[how band sbc_ret_unknown []] ne 0] [ sbc_add_bit g_flow, g_flow_temp, sbc_unknown [] ]
+        if [[how band sbc_ret_static []] ne 0] [ sbc_add_bit g_flow, g_flow_temp, sbc_static [] ]
+        if [[how band sbc_ret_view []] ne 0] [ sbc_set_flags g_flow_temp, sbc_view [] ]
+    ]
+    j = 0
+    while [j lt count] [
+        int arg4 = sbc_at g_sbc_args, [args add [j add 2]]
+        if [arg4 ge 0] [
+            bool takes4 = j ge sbc_max_params []
+            bool keeps4 = takes4
+            bool adopted4 = false
+            if [not takes4] [
+                takes4 = [consumes band [1 shl j]] ne 0
+                keeps4 = [retains band [1 shl j]] ne 0
+                adopted4 = [adopts band [1 shl j]] ne 0
+            ]
+            if [keeps4] [ sbc_keep arg4, at, true ]
+            if [takes4] [
+                int touched4 = g_sbc_fns[callee].writes bor g_sbc_fns[callee].released
+                sbc_release arg4, [sbc_at g_sbc_args, [origins add j]], touched4, false, at
+            ]
+            else [
+                if [adopted4] [ sbc_given_away arg4 ]
+            ]
+        ]
+        j = j add 1
+    ]
+    # What the callee releases it must not have been handed from a slot, unless
+    # it is known to leave that parameter alone.
+    if [g_sbc_fns[callee].released ne 0] [
+        j = 0
+        while [j lt count] [
+            int arg6 = sbc_at g_sbc_args, [args add [j add 2]]
+            bool left = j lt sbc_lineage_params [] and [g_sbc_fns[callee].spares band [1 shl j]] ne 0
+            bool handed = j lt sbc_max_params [] and [[consumes bor adopts] band [1 shl j]] ne 0
+            if [arg6 ge 0 and not left and not handed] [ sbc_check_passed arg6, callee, at ]
+            j = j add 1
+        ]
+    ]
+    # What the callee can do to owned slots. Nothing may be empty that it can
+    # see, and what it stores or releases can no longer be followed.
+    int reads = g_sbc_fns[callee].reads
+    int writes = g_sbc_fns[callee].writes
+    int released = g_sbc_fns[callee].released
+    int touched = writes bor released
+    ptr SbcVec spared = null
+    if [released ne 0] [
+        spared = sbc_vec_new []
+        j = 0
+        while [j lt count and j lt sbc_lineage_params []] [
+            int arg5 = sbc_at g_sbc_args, [args add [j add 2]]
+            if [arg5 ge 0 and [g_sbc_fns[callee].spares band [1 shl j]] ne 0 and [consumes band [1 shl j]] eq 0] [
+                sbc_push spared, g_flow_at[arg5]
+            ]
+            j = j add 1
+        ]
+    ]
+    if [g_flow_report] [
+        sbc_check_emptied [sbc_emptied_among [reads bor touched]], at, 'before this call, which can reach it'
+    ]
+    if [touched ne 0] [
+        int row = 0
+        while [row lt g_flow_paths] [
+            int bit = sbc_kind_bit sbc_kind row
+            if [[touched band bit] ne 0] [
+                if [[released band bit] ne 0] [
+                    int live = sbc_live_count []
+                    int i = 0
+                    while [i lt live] [
+                        int other2 = sbc_live i
+                        if [[sbc_held other2 band [1 shl row]] ne 0 and not sbc_among other2, spared] [ sbc_set_flags other2, sbc_dangling [] ]
+                        i = i add 1
+                    ]
+                ]
+                sbc_check_lost [[row mul 2] add 1], at
+                sbc_forget_path row, true
+            ]
+            row = row add 1
+        ]
+    ]
+    if [released ne 0] [
+        int kind = 0
+        while [kind lt g_sbc_kind_count] [
+            if [[released band [sbc_kind_bit kind]] ne 0] [
+                sbc_dangle_borrows [sbc_at g_sbc_kind_types, kind], [kind ge 29], false, null, spared
+            ]
+            kind = kind add 1
+        ]
+        sbc_free_vec spared
+    ]
+    # The second scratch set is free again here; the first holds the result.
+    if [[g_sbc_fns[callee].flags band sbc_uses_net []] ne 0] [ sbc_next_net 0 ]
+    if [dst ge 0] [
+        int base = sbc_target dst
+        sbc_or g_flow, base, g_flow, g_flow_temp, stride
+        if [g_sbc_fns[callee].borrows ne 0] [ sbc_set_flags base, [sbc_borrow [] bor sbc_owned_once []] ]
+        if [writes ne 0] [ sbc_set_flags base, sbc_owned_once [] ]
+        if [g_sbc_fns[callee].ret_kids ne 0 or g_sbc_fns[callee].borrows ne 0] [ sbc_add_kids base, sbc_any_kids [] ]
+        if [how ne 0 or g_sbc_fns[callee].borrows ne 0] [ sbc_unrelated base ]
+    ]
+    = 0
+]
+
+fn sbc_step [int at] int [
+    int op = sbc_at g_sbc_code, at
+    int a = sbc_at g_sbc_code, [at add 1]
+    int b = sbc_at g_sbc_code, [at add 2]
+    int c = sbc_at g_sbc_code, [at add 3]
+    int words = g_flow_words
+    int stride = g_flow_stride
+    int id = g_flow_fn
+    if [op eq sbc_op_take []] [ = sbc_step_take at, a, b ]
+    if [op eq sbc_op_set [] and b eq 4] [ = sbc_set_flags g_flow_at[a], sbc_block_string [] ]
+    if [op eq sbc_op_set [] and b eq 5] [ = sbc_set_flags g_flow_at[a], sbc_recast [] ]
+    if [op eq sbc_op_set []] [
+        sbc_reassign a, at
+        int to = sbc_target a
+        sbc_unrelated to
+        if [b eq 1] [ sbc_add_bit g_flow, to, sbc_unknown [] ]
+        if [b eq 2] [ sbc_add_bit g_flow, to, sbc_static [] ]
+        if [b eq 3] [ sbc_add_bit g_flow, to, sbc_env [] ]
+        = 0
+    ]
+    if [op eq sbc_op_param []] [
+        int to2 = sbc_target a
+        sbc_add_bit g_flow, to2, [sbc_first_param [] add b]
+        int lineage = sbc_lineage_all []
+        if [b lt sbc_lineage_params []] [ lineage = lineage bxor [sbc_lineage_bit b] ]
+        sbc_set_flags to2, lineage
+        sbc_not_from_add to2, sbc_no_path []
+        # A parameter that is neither released nor stored in a slot is still
+        # the caller's, and may be what one of the caller's slots holds.
+        if [g_sbc_kind_count ne 0 and b lt sbc_max_params []] [
+            int taken = g_sbc_fns[id].consumes bor g_sbc_fns[id].adopts
+            if [[taken band [1 shl b]] eq 0] [ sbc_set_flags to2, sbc_caller [] ]
+        ]
+        = 0
+    ]
+    if [op eq sbc_op_copy [] or op eq sbc_op_view []] [
+        sbc_reassign a, at
+        # The source may be the destination.
+        sbc_zero g_flow, g_flow_temp, stride
+        sbc_or g_flow, g_flow_temp, g_flow, g_flow_at[b], stride
+        if [op eq sbc_op_view []] [ sbc_set_flags g_flow_temp, sbc_view [] ]
+        int to3 = sbc_target a
+        sbc_or g_flow, to3, g_flow, g_flow_temp, stride
+        = 0
+    ]
+    if [op eq sbc_op_phi []] [
+        sbc_zero g_flow, g_flow_temp, stride
+        int n = sbc_at g_sbc_args, c
+        int k = 0
+        while [k lt n] [
+            sbc_or g_flow, g_flow_temp, g_flow, g_flow_at[sbc_at g_sbc_args, [c add [k add 1]]], stride
+            k = k add 1
+        ]
+        int to4 = sbc_target a
+        sbc_or g_flow, to4, g_flow, g_flow_temp, stride
+        = 0
+    ]
+    if [op eq sbc_op_new []] [
+        int latest = sbc_make b
+        if [c ge 0] [ g_flow_moved_site = b ]
+        int to5 = sbc_target a
+        sbc_add_bit g_flow, to5, latest
+        sbc_unrelated to5
+        = 0
+    ]
+    if [op eq sbc_op_net []] [
+        sbc_next_net 0
+        if [a ge 0] [
+            int to6 = sbc_target a
+            sbc_add_bit g_flow, to6, sbc_net []
+            sbc_unrelated to6
+        ]
+        = 0
+    ]
+    if [op eq sbc_op_free []] [
+        sbc_check_release a, at
+        bool moves = b eq 3
+        if [moves] [
+            g_flow_moved.count = 0
+            g_flow_moved_rows.count = 0
+        ]
+        = sbc_release a, c, 0, moves, at
+    ]
+    if [op eq sbc_op_use []] [ = sbc_check_use a, at ]
+    if [op eq sbc_op_escape []] [
+        if [b eq 1 and g_flow_report and [sbc_flags g_flow_at[a] band sbc_block_string []] ne 0] [
+            sbc_complain at, 'cannot let foreign code keep ', [sbc_describe id, a], ': it may be a string that a temp block frees'
+        ]
+        = sbc_keep a, at, true
+    ]
+    if [op eq sbc_op_extern []] [
+        sbc_check_use a, at
+        = sbc_keep a, at, false
+    ]
+    if [op eq sbc_op_call []] [ = sbc_step_call at, a, b, c ]
+    if [op eq sbc_op_slot_load []] [ = sbc_step_slot_load at, a, b, c ]
+    if [op eq sbc_op_slot_store []] [ = sbc_step_slot_store at, a, b ]
+    if [op eq sbc_op_loose_load []] [ = sbc_step_loose_load at, a, b, c ]
+    if [op eq sbc_op_loose_store []] [ = sbc_step_loose_store at, a, b, [c sub 1] ]
+    if [op eq sbc_op_overwrite []] [
+        sbc_check_deeper a, at
+        = sbc_forget_under a, false
+    ]
+    if [op eq sbc_op_leave []] [ = sbc_step_leave at ]
+    if [op eq sbc_op_ret []] [
+        sbc_check_use a, at
+        int base = g_flow_at[a]
+        if [not sbc_empty g_flow, base, words] [
+            if [sbc_held base ne 0 or [sbc_flags base band sbc_borrow []] ne 0] [ g_flow_borrows = true ]
+            if [g_sbc_kind_count ne 0] [
+                if [sbc_holds_blocks a] [
+                    if [sbc_kids base ne 0 or [sbc_flags base band sbc_borrow []] ne 0] [ g_flow_ret_kids = true ]
+                    if [sbc_bit g_flow, base, sbc_unknown []] [ g_flow_ret_kids = true ]
+                ]
+            ]
+        ]
+        if [g_flow_report and sbc_bit g_flow, base, sbc_net []] [
+            sbc_complain at, 'cannot return ', [sbc_describe id, a], ': a net.call result is only valid until the next call'
+        ]
+    ]
+    = 0
+]
+
+# Largest state a function may need, in integers; past it, it goes unchecked,
+# which strict mode reports.
+fn sbc_flow_limit [] int [ = 33554432 ]
+
+# Finds where the states settle and, with `report`, goes over them once more to
+# say what is wrong.
+fn sbc_follow [int id, bool report] int [
+    int first = g_sbc_fns[id].first
+    int last = g_sbc_fns[id].last
+    int vars = g_sbc_fns[id].vars
+    int width = sbc_stride []
+    int instructions = [last sub first] div width
+    if [instructions eq 0] [ = 0 ]
+
+    # Blocks: where each starts, and the block each instruction is in.
+    ptr SbcVec starts = sbc_vec_new []
+    bool open = false
+    int at = first
+    while [at lt last] [
+        int op = sbc_at g_sbc_code, at
+        if [op eq sbc_op_label [] or not open] [
+            sbc_push starts, at
+            open = true
+        ]
+        if [op eq sbc_op_label []] [ g_sbc_label_block[sbc_at g_sbc_code, [at add 1]] = starts.count sub 1 ]
+        if [op eq sbc_op_jump [] or op eq sbc_op_cjump [] or op eq sbc_op_stop [] or op eq sbc_op_ret []] [ open = false ]
+        # The check at a return comes after the value is looked at.
+        if [op eq sbc_op_leave []] [ open = true ]
+        at = at add width
+    ]
+    int blocks = starts.count
+    sbc_push starts, last
+
+    g_flow_first_row = g_sbc_fns[id].first_row
+    g_flow_paths = g_sbc_fns[id].rows
+    g_flow_first_var = g_sbc_fns[id].first_var
+
+    # Which variables are used in more than one block. A local that paths start
+    # from is one of them, since the paths ask what it holds.
+    ptr int home = sys.alloc vars
+    g_flow_global = sys.alloc vars
+    g_flow_root = sys.alloc vars
+    g_flow_at = sys.alloc vars
+    int v = 0
+    while [v lt vars] [
+        home[v] = 0 sub 1
+        g_flow_global[v] = 0
+        g_flow_root[v] = 0
+        v = v add 1
+    ]
+    int row = 0
+    while [row lt g_flow_paths] [
+        int from = sbc_base_of row
+        if [from ge 0 and from mod 2 eq 0] [
+            g_flow_root[from div 2] = 1
+            g_flow_global[from div 2] = 1
+        ]
+        row = row add 1
+    ]
+    int params = g_sbc_fns[id].params
+    g_flow_params = sys.alloc [params add 1]
+    int param = 0
+    while [param lt params] [
+        g_flow_params[param] = 0 sub 1
+        param = param add 1
+    ]
+    if [g_sbc_kind_count ne 0] [
+        int at4 = first
+        while [at4 lt last] [
+            if [sbc_at g_sbc_code, at4 eq sbc_op_param []] [
+                int arrives = sbc_at g_sbc_code, [at4 add 1]
+                g_flow_params[sbc_at g_sbc_code, [at4 add 2]] = arrives
+                g_flow_global[arrives] = 1
+            ]
+            at4 = at4 add width
+        ]
+    ]
+    int block = 0
+    while [block lt blocks] [
+        int at2 = sbc_at starts, block
+        int end2 = sbc_at starts, [block add 1]
+        while [at2 lt end2] [
+            int op2 = sbc_at g_sbc_code, at2
+            # Reads come first: an instruction may read what it assigns.
+            int a2 = sbc_operand_a op2, sbc_at g_sbc_code, [at2 add 1]
+            int b2 = sbc_operand_b op2, sbc_at g_sbc_code, [at2 add 2]
+            bool assigns = sbc_assigns op2, sbc_at g_sbc_code, [at2 add 2]
+            sbc_seen home, b2, block, false
+            if [op2 eq sbc_op_phi [] or op2 eq sbc_op_call []] [
+                int from2 = sbc_at g_sbc_code, [at2 add 3]
+                int skip = 1
+                int n = 0
+                if [op2 eq sbc_op_phi []] [ n = sbc_at g_sbc_args, from2 ]
+                else [
+                    n = sbc_at g_sbc_args, [from2 add 1]
+                    skip = 2
+                ]
+                int k = 0
+                while [k lt n] [
+                    sbc_seen home, [sbc_at g_sbc_args, [from2 add [skip add k]]], block, false
+                    k = k add 1
+                ]
+            ]
+            sbc_seen home, a2, block, assigns
+            at2 = at2 add width
+        ]
+        block = block add 1
+    ]
+
+    int words = sbc_words sbc_objects id
+    int stride = words add 1
+    if [sbc_tracks_slots []] [ stride = words add 4 ]
+    g_flow_globals = 0
+    g_flow_global_vars = sbc_vec_new []
+    int locals = 0
+    v = 0
+    while [v lt vars] [
+        if [g_flow_global[v]] [
+            g_flow_at[v] = g_flow_globals mul stride
+            g_flow_globals = g_flow_globals add 1
+            sbc_push g_flow_global_vars, v
+        ]
+        v = v add 1
+    ]
+    g_flow_escaped = g_flow_globals mul stride
+    g_flow_rows = g_flow_escaped add words
+    g_flow_state = g_flow_rows add [g_flow_paths mul stride]
+    v = 0
+    while [v lt vars] [
+        if [not g_flow_global[v]] [
+            g_flow_at[v] = g_flow_state add [locals mul stride]
+            locals = locals add 1
+        ]
+        v = v add 1
+    ]
+    g_flow_temp = g_flow_state add [locals mul stride]
+    int total = g_flow_temp add [2 mul stride]
+    g_flow_fn = id
+    g_flow_words = words
+    g_flow_stride = stride
+    g_flow_borrows = false
+    g_flow_spares = 4194303
+    g_flow_needs = 0
+    g_flow_ret_kids = false
+
+    int state = g_flow_state
+    if [blocks gt sbc_flow_limit [] div [state add 1]] [
+        if [report] [ sbc_report id, first, 'this function is too large to check' ]
+        g_flow_borrows = true
+        g_flow_spares = 0
+        g_flow_needs = 1073741823
+        g_flow_ret_kids = true
+    ]
+    else [
+        g_flow = sys.alloc total
+        ptr int entry = sys.alloc [blocks mul state add 1]
+        ptr int reached = sys.alloc blocks
+        ptr int queued = sys.alloc blocks
+        g_flow_single = sys.alloc words
+        if [not g_flow or not entry or not reached or not queued or not g_flow_single] [ fatal 'could not allocate borrow check data' ]
+        sbc_zero g_flow, 0, total
+        sbc_zero entry, 0, [blocks mul state]
+        sbc_zero reached, 0, blocks
+        sbc_zero queued, 0, blocks
+        sbc_zero g_flow_single, 0, words
+        # Blocks the function allocates itself. A slot read is a site too, but
+        # what it yields may be reached under another name.
+        int at3 = first
+        while [at3 lt last] [
+            if [sbc_at g_sbc_code, at3 eq sbc_op_new []] [
+                sbc_add_bit g_flow_single, 0, [sbc_site_object id, sbc_at g_sbc_code, [at3 add 2]]
+            ]
+            at3 = at3 add width
+        ]
+        row = 0
+        while [row lt g_flow_paths] [
+            entry[g_flow_rows add [[row mul stride] add words]] = sbc_unseen []
+            row = row add 1
+        ]
+        g_flow_locals = sbc_vec_new []
+        g_flow_moved = sbc_vec_new []
+        g_flow_moved_rows = sbc_vec_new []
+        reached[0] = 1
+        queued[0] = 1
+        g_flow_report = false
+
+        # To a fixed point, then once more with the final states to report.
+        bool pending = true
+        while [pending] [
+            pending = false
+            block = 0
+            while [block lt blocks] [
+                if [queued[block]] [
+                    queued[block] = 0
+                    sbc_follow_block starts, block, entry, reached, queued, state
+                ]
+                block = block add 1
+            ]
+            block = 0
+            while [block lt blocks] [
+                if [queued[block]] [ pending = true ]
+                block = block add 1
+            ]
+        ]
+        if [report] [
+            g_flow_report = true
+            block = 0
+            while [block lt blocks] [
+                if [reached[block]] [ sbc_follow_block starts, block, entry, reached, queued, state ]
+                block = block add 1
+            ]
+        ]
+        sbc_free_vec g_flow_locals
+        sbc_free_vec g_flow_moved
+        sbc_free_vec g_flow_moved_rows
+        sys.free g_flow
+        sys.free entry
+        sys.free reached
+        sys.free queued
+        sys.free g_flow_single
+    ]
+    sys.free g_flow_params
+    sys.free home
+    sys.free g_flow_global
+    sys.free g_flow_root
+    sys.free g_flow_at
+    sbc_free_vec g_flow_global_vars
+    sbc_free_vec starts
+    = 0
+]
+
+# Whether an instruction gives its first operand a new value.
+fn sbc_assigns [int op, int b] bool [
+    if [op eq sbc_op_set []] [ = b ne 4 and b ne 5 ]
+    if [op eq sbc_op_slot_load [] or op eq sbc_op_loose_load []] [ = true ]
+    = op eq sbc_op_param [] or op eq sbc_op_copy [] or op eq sbc_op_phi [] or op eq sbc_op_view [] or op eq sbc_op_new [] or op eq sbc_op_net [] or op eq sbc_op_call []
+]
+
+# A variable needs to flow between blocks when a block reads it without having
+# assigned it, or when more than one block uses it.
+fn sbc_seen [ptr int home, int var, int block, bool assigns] int [
+    if [var lt 0] [ = 0 ]
+    if [home[var] lt 0] [
+        home[var] = block
+        if [not assigns] [ g_flow_global[var] = 1 ]
+    ]
+    else [
+        if [home[var] ne block] [ g_flow_global[var] = 1 ]
+    ]
+    = 0
+]
+
+# Adds the state now in g_flow to the entry of a successor.
+fn sbc_flow_to [int target, ptr int entry, ptr int reached, ptr int queued, int state] int [
+    bool changed = sbc_or entry, [target mul state], g_flow, 0, state
+    if [changed or not reached[target]] [
+        reached[target] = 1
+        queued[target] = 1
+    ]
+    = 0
+]
+
+fn sbc_follow_block [ptr SbcVec starts, int block, ptr int entry, ptr int reached, ptr int queued, int state] int [
+    sbc_zero g_flow, 0, state
+    sbc_or g_flow, 0, entry, [block mul state], state
+    g_flow_locals.count = 0
+    g_flow_moved_site = 0 sub 1
+    int width = sbc_stride []
+    int at = sbc_at starts, block
+    int end = sbc_at starts, [block add 1]
+    while [at lt end] [
+        sbc_step at
+        at = at add width
+    ]
+    if [g_flow_report] [ = 0 ]
+    int final = end sub width
+    int op = sbc_at g_sbc_code, final
+    int a = sbc_at g_sbc_code, [final add 1]
+    int b = sbc_at g_sbc_code, [final add 2]
+    int refine = sbc_at g_sbc_code, [final add 3]
+    if [op eq sbc_op_stop [] or op eq sbc_op_ret []] [ = 0 ]
+    if [op eq sbc_op_jump []] [ = sbc_flow_to g_sbc_label_block[a], entry, reached, queued, state ]
+    if [op ne sbc_op_cjump []] [
+        if [block add 1 lt starts.count sub 1] [ sbc_flow_to [block add 1], entry, reached, queued, state ]
+        = 0
+    ]
+    int edge = 0
+    while [edge lt 2] [
+        int target = g_sbc_label_block[a]
+        if [edge eq 1] [ target = g_sbc_label_block[b] ]
+        # Where sys.realloc returned null, the old block is still allocated and
+        # there is no new one.
+        if [refine ge 0 and refine mod 2 eq edge and refine div 2 eq g_flow_moved_site] [
+            ptr int saved = sys.alloc state
+            int i = 0
+            while [i lt state] [
+                saved[i] = g_flow[i]
+                i = i add 1
+            ]
+            i = 0
+            while [i lt g_flow_moved.count] [
+                int mark = [sbc_at g_flow_moved, i] add g_flow_words
+                if [mark lt state] [ g_flow[mark] = g_flow[mark] bxor [g_flow[mark] band sbc_dangling []] ]
+                i = i add 1
+            ]
+            i = 0
+            while [i lt g_flow_moved_rows.count] [
+                int empty = [sbc_path sbc_at g_flow_moved_rows, i] add g_flow_words
+                g_flow[empty] = g_flow[empty] bxor [g_flow[empty] band sbc_emptied []]
+                i = i add 1
+            ]
+            int latest = sbc_site_object g_flow_fn, g_flow_moved_site
+            i = 0
+            while [i lt g_flow_globals] [
+                int base = i mul g_flow_stride
+                if [sbc_bit g_flow, base, latest] [ sbc_drop_bit g_flow, base, latest ]
+                i = i add 1
+            ]
+            sbc_flow_to target, entry, reached, queued, state
+            i = 0
+            while [i lt state] [
+                g_flow[i] = saved[i]
+                i = i add 1
+            ]
+            sys.free saved
+        ]
+        else [ sbc_flow_to target, entry, reached, queued, state ]
+        edge = edge add 1
+    ]
+    = 0
+]
+
+# ---- the whole program -----------------------------------------------------
+
+fn sbc_finish [int unused] int [
+    if [not g_sbc or g_error] [ = 0 ]
+    int round = 0
+    bool again = true
+    while [again] [
+        again = false
+        int id = 0
+        while [id lt g_sbc_fn_count] [
+            if [sbc_stale id] [
+                sbc_summarize id, round
+                if [g_sbc_fns[id].changed_at eq round] [ again = true ]
+            ]
+            id = id add 1
+        ]
+        round = round add 1
+    ]
+
+    g_sbc_label_block = sys.alloc g_sbc_string_count
+    # Which functions hand back a borrow, taken first to be any that might, and
+    # then narrowed by following them. Each step rests on safe answers.
+    int id3 = 0
+    while [id3 lt g_sbc_fn_count] [
+        if [g_sbc_fns[id3].borrows ne 0] [
+            sbc_follow id3, false
+            if [not g_flow_borrows] [ g_sbc_fns[id3].borrows = 0 ]
+        ]
+        id3 = id3 add 1
+    ]
+    # What must arrive owning nothing only grows, and what may return an owner
+    # only shrinks, from the safe answer.
+    bool settling = g_sbc_kind_count ne 0
+    id3 = 0
+    while [id3 lt g_sbc_fn_count] [
+        if [[g_sbc_fns[id3].flags band sbc_uses_slots []] eq 0] [ g_sbc_fns[id3].ret_kids = 0 ]
+        id3 = id3 add 1
+    ]
+    while [settling] [
+        settling = false
+        id3 = 0
+        while [id3 lt g_sbc_fn_count] [
+            if [[g_sbc_fns[id3].flags band sbc_uses_slots []] ne 0] [
+                sbc_follow id3, false
+                int needs = g_sbc_fns[id3].needs_leaf bor g_flow_needs
+                int owner = g_sbc_fns[id3].ret_kids
+                if [not g_flow_ret_kids] [ owner = 0 ]
+                if [needs ne g_sbc_fns[id3].needs_leaf or owner ne g_sbc_fns[id3].ret_kids] [
+                    g_sbc_fns[id3].needs_leaf = needs
+                    g_sbc_fns[id3].ret_kids = owner
+                    settling = true
+                ]
+            ]
+            id3 = id3 add 1
+        ]
+    ]
+    # What each leaves alone is taken first to be every parameter, and dropped
+    # where following it says otherwise: true of a call if true of the calls in it.
+    bool shrinking = g_sbc_kind_count ne 0
+    while [shrinking] [
+        shrinking = false
+        id3 = 0
+        while [id3 lt g_sbc_fn_count] [
+            if [g_sbc_fns[id3].released ne 0 and g_sbc_fns[id3].spares ne 0 and g_sbc_fns[id3].params ne 0] [
+                sbc_follow id3, false
+                int spares = g_sbc_fns[id3].spares band g_flow_spares
+                if [spares ne g_sbc_fns[id3].spares] [
+                    g_sbc_fns[id3].spares = spares
+                    shrinking = true
+                ]
+            ]
+            id3 = id3 add 1
+        ]
+    ]
+    int id2 = 0
+    int followed = 0
+    while [id2 lt g_sbc_fn_count] [
+        # A foreign function without a contract can do anything with a pointer,
+        # whether or not its caller releases anything.
+        int at = g_sbc_fns[id2].first
+        while [at lt g_sbc_fns[id2].last] [
+            if [sbc_at g_sbc_code, at eq sbc_op_lost []] [ sbc_report id2, at, g_sbc_strings[sbc_at g_sbc_code, [at add 1]] ]
+            if [sbc_at g_sbc_code, at eq sbc_op_extern []] [
+                str msg = str.concat 'cannot tell what ', [sbc_shown g_sbc_strings[sbc_at g_sbc_code, [at add 2]]]
+                msg = str.concat msg, ' does with this pointer; declare it # sbc:borrow, # sbc:keep or # sbc:free'
+                sbc_report id2, at, msg
+            ]
+            at = at add sbc_stride []
+        ]
+        # Only a release, or a rule about owned slots, can make one wrong.
+        if [g_sbc_full or [g_sbc_fns[id2].flags band [sbc_releases [] bor [sbc_uses_net [] bor sbc_uses_slots []]]] ne 0] [
+            sbc_follow id2, true
+            followed = followed add 1
+        ]
+        id2 = id2 add 1
+    ]
+    if [process.env 'ZINC_SBC_STATS'] [
+        str stats = str.concat 'sbc: followed ', int.str followed
+        stats = str.concat stats, ' of '
+        stats = str.concat stats, int.str g_sbc_fn_count
+        stats = str.concat stats, ' functions, '
+        stats = str.concat stats, int.str round
+        stats = str.concat stats, ' summary rounds'
+        io.print stats
+    ]
+    sys.free g_sbc_label_block
+    = 0
+]

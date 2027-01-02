@@ -1,0 +1,8 @@
+use './modules/facade_rename_outer.zn' as api only [total, default_value, Position]
+
+fn main [] int [
+    api.Position p = api.Position [api.total [7]]
+    if [p.x ne 12] [ = 1 ]
+    if [api.default_value ne 5] [ = 2 ]
+    = 0
+]

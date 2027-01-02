@@ -1,0 +1,6 @@
+fn main [] int [
+    bytes owned = bytes.alloc 4
+    ptr char data = bytes.ptr owned
+    sys.free data
+    = 0
+]

@@ -1,0 +1,14 @@
+# expect: 'last' may already have been released
+fn main [] int [
+    ptr int last = null
+    int i = 0
+    while [i lt 3] [
+        ptr int p = sys.alloc 1
+        p[0] = i
+        if [last ne null] [ io.print int.str last[0] ]
+        last = p
+        sys.free p
+        i = i add 1
+    ]
+    = 0
+]

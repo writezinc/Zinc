@@ -1,0 +1,6 @@
+fn main [] int [
+    int index = 0
+    ptr int data = sys.alloc 4
+    sys.free data
+    = data[index]
+]

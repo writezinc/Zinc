@@ -1,0 +1,713 @@
+# Zinc vs Doom: plays Doom-format WAD files, written from scratch in Zinc.
+# This file is the window, the keyboard, the clock and the menus; game.zn is the game.
+use './num.zn' as num
+use './wad.zn' as wad
+use './gfx.zn' as gfx
+use './level.zn' as level
+use './things.zn' as th
+use './player.zn' as player
+use './world.zn' as world
+use './render.zn' as render
+use './game.zn' as game
+use './hud.zn' as hud
+use './sfx.zn' as sfx
+use './songs.zn' as songs
+use 'zinc-x11' as x11
+use 'zinc-time' as time
+
+int width = 640
+int height = 480
+int scale = 2
+int want_episode = 1
+int want_map = 0
+str shot = ''
+str script = ''
+int soak = 0
+int silent = 0
+
+# 0 title, 1 playing, 2 tally, 3 the end
+int screen = 0
+int menu = 0
+int page = 0
+int row = 0
+int picked = 1
+int episodes = 1
+int show_map = 0
+int clock = 0
+int secret_exit = 0
+
+fn to_int [str s] int [
+    int n = 0
+    int i = 0
+    while [i lt str.len s] [
+        int c = str.at s, i sub 48
+        if [c ge 0 and c le 9] [ n = n mul 10 add c ]
+        i = i add 1
+    ]
+    = n
+]
+
+fn help [] int [
+    io.print 'Zinc vs Doom. Plays Doom-format WAD files.'
+    io.print ''
+    io.print '  doom OPTIONS'
+    io.print '  --iwad FILE       the game to play (default: freedoom1.wad, doom1.wad and others,'
+    io.print '                    here and in /usr/share/games/doom)'
+    io.print '  --file FILE       add a WAD on top; may be repeated'
+    io.print '  --warp E M        start at ExMy, or --warp 0 N for MAPxx'
+    io.print '  --skill 1-5       difficulty (default 3)'
+    io.print '  --size W H        picture size (default 640 480)'
+    io.print '  --scale N         window size as a multiple of the picture (default 2)'
+    io.print '  --no-monsters     explore in peace'
+    io.print '  --no-music        sound effects only'
+    io.print '  --no-sound        silence'
+    io.print '  --play SCRIPT     run without a window: letters are actions, numbers are tics'
+    io.print '  --shot FILE       with --play, save the last frame as a PPM picture'
+    io.print '  --soak N          run N tics of random input on every map and report'
+    = 0
+]
+
+fn find_game [] str [
+    arr str 7 names = ['freedoom1.wad', 'doom1.wad', 'doom.wad', 'doomu.wad', 'freedoom2.wad', 'doom2.wad', 'freedm.wad']
+    arr str 3 dirs = ['', '/usr/share/games/doom/', '/usr/share/doom/']
+    str own = process.env 'DOOM_WAD'
+    if [own] [ if [str.len own gt 0] [ = own ] ]
+    int d = 0
+    while [d lt 3] [
+        int i = 0
+        while [i lt 7] [
+            str path = str.concat dirs[d], names[i]
+            if [fs.exists path] [ = path ]
+            i = i add 1
+        ]
+        d = d add 1
+    ]
+    = ''
+]
+
+fn begin [int e, int m] int [
+    if [game.start_level e, m eq 0] [
+        io.print str.concat 'doom: no playable map ', game.map_name e, m
+        = 0
+    ]
+    hud.reset []
+    songs.again []
+    show_map = 0
+    screen = 1
+    menu = 0
+    = 1
+]
+
+fn new_game [int e, int m, int skill] int [
+    th.skill = skill
+    game.reset_player []
+    = begin e, m
+]
+
+# ---- Scripted play: no window, exact tics, the same result every time ----------------------------
+fn clear_input [] int [
+    player.in_forward = 0.0
+    player.in_side = 0.0
+    player.in_fire = 0
+    player.in_use = 0
+    = 0
+]
+
+fn act [int c] int [
+    # Capitals run.
+    float speed = 0.78125
+    if [c ge 65 and c le 90] [
+        speed = 1.5625
+        c = c add 32
+    ]
+    if [c eq 102] [ player.in_forward = speed ]
+    if [c eq 98] [ player.in_forward = 0.0 sub speed ]
+    if [c eq 97] [ player.in_side = 0.0 sub speed ]
+    if [c eq 100] [ player.in_side = speed ]
+    if [c eq 108] [ th.all[th.player].angle = th.all[th.player].angle add num.pi div 90.0 ]
+    if [c eq 114] [ th.all[th.player].angle = th.all[th.player].angle sub num.pi div 90.0 ]
+    if [c eq 120] [ player.in_fire = 1 ]
+    if [c eq 117] [ player.in_use = 1 ]
+    = 0
+]
+
+# Add a labelled number to a line of text.
+fn field [str line, str label, int n] str [
+    str a = str.concat line, label
+    = str.concat a, int.str n
+]
+
+fn tally_line [str line] str [
+    line = field line, ' kills ', th.kills
+    line = field line, '/', th.kill_total
+    line = field line, ' items ', th.items
+    line = field line, '/', th.item_total
+    line = field line, ' secrets ', th.secrets
+    = field line, '/', th.secret_total
+]
+
+fn report [] int [
+    int p = th.player
+    str line = game.map_name game.episode, game.map
+    line = field line, ' tic ', game.tics
+    line = field line, ' at ', [num.floor_int th.all[p].x]
+    line = field line, ' ', [num.floor_int th.all[p].y]
+    line = field line, ' ', [num.floor_int th.all[p].z]
+    line = field line, ' health ', th.all[p].health
+    line = field line, ' armor ', th.armor
+    line = field line, ' bullets ', th.ammo[0]
+    line = field line, ' shells ', th.ammo[1]
+    line = tally_line line
+    line = field line, ' exit ', world.leaving
+    io.print line
+    = 0
+]
+
+fn cheat [int which] int [
+    if [which eq 1] [
+        th.god = 1 sub th.god
+        if [th.god] [ th.all[th.player].health = 100 ]
+        th.say 'God mode'
+    ]
+    if [which eq 2] [
+        int i = 0
+        while [i lt 9] [
+            th.owned[i] = 1
+            i = i add 1
+        ]
+        i = 0
+        while [i lt 4] [
+            th.ammo[i] = th.most[i]
+            i = i add 1
+        ]
+        i = 0
+        while [i lt 3] [
+            th.keys[i] = 3
+            i = i add 1
+        ]
+        th.armor = 200
+        th.armor_kind = 2
+        th.say 'All weapons, keys and ammo'
+    ]
+    if [which eq 3] [
+        th.ghost = 1 sub th.ghost
+        th.say 'Walk through walls'
+    ]
+    = 0
+]
+
+fn draw_play [float part] int [
+    # The 3D view also marks which walls have been seen, so the map needs it too.
+    game.draw part
+    if [show_map] [
+        gfx.set_palette 0
+        hud.draw_map []
+    ]
+    hud.draw_bar []
+    hud.draw_message []
+    = 0
+]
+
+# Write the picture as a PPM file. Returns 0 if that worked.
+fn save_shot [str path] int [
+    int count = render.w mul render.h
+    str head = field 'P6 ', '', render.w
+    head = str.concat [field head, ' ', render.h], ' 255'
+    bytes top = bytes.from_str [str.concat head, str.chr 10]
+    bytes body = bytes.alloc [count mul 3]
+    int i = 0
+    while [i lt count] [
+        int c = render.px[i]
+        bytes.set body, [i mul 3], [[c shr 16] band 255]
+        bytes.set body, [i mul 3 add 1], [[c shr 8] band 255]
+        bytes.set body, [i mul 3 add 2], [c band 255]
+        i = i add 1
+    ]
+    if [fs.write_bytes path, [bytes.concat top, body]] [ = 0 ]
+    io.print str.concat 'doom: cannot write ', path
+    = 1
+]
+
+fn run_script [] int [
+    int i = 0
+    int n = str.len script
+    while [i lt n and not world.leaving] [
+        int c = str.at script, i
+        i = i add 1
+        if [c eq 32] [ continue ]
+        int count = 0
+        while [i lt n and str.at script, i ge 48 and str.at script, i le 57] [
+            count = count mul 10 add [str.at script, i sub 48]
+            i = i add 1
+        ]
+        if [c eq 103] [
+            cheat count
+            continue
+        ]
+        if [c eq 119] [
+            player.in_weapon = count
+            continue
+        ]
+        if [c eq 109] [
+            show_map = 1 sub show_map
+            continue
+        ]
+        if [count eq 0] [ count = 1 ]
+        while [count gt 0 and not world.leaving] [
+            clear_input []
+            act c
+            game.tick []
+            hud.tick []
+            sfx.song_for 1
+            sfx.update_tic []
+            count = count sub 1
+        ]
+    ]
+    report []
+    if [str.len shot gt 0] [
+        draw_play 1.0
+        = save_shot shot
+    ]
+    = 0
+]
+
+# Random play on every map, looking for crashes and things that end up outside the level.
+fn run_soak [] int [
+    int bad = 0
+    int maps = 0
+    int e = 1
+    int last = 4
+    if [not game.episodic] [
+        e = 0
+        last = 0
+    ]
+    while [e le last] [
+        int most = 9
+        if [e eq 0] [ most = 32 ]
+        int m = 1
+        while [m le most] [
+            th.skill = 4
+            game.reset_player []
+            if [game.start_level e, m] [
+                maps = maps add 1
+                hud.reset []
+                th.god = 0
+                cheat 2
+                cheat 1
+                num.seed [e mul 100 add m]
+                int t = 0
+                int c = 102
+                int t0 = time.now_ms []
+                while [t lt soak and not world.leaving] [
+                    if [t mod 20 eq 0] [
+                        arr int 8 keys = [70, 70, 70, 108, 114, 120, 65, 68]
+                        c = keys[num.rnd [] band 7]
+                        if [num.rnd [] lt 20] [ player.in_weapon = num.rnd [] mod 7 add 1 ]
+                    ]
+                    clear_input []
+                    act c
+                    if [c eq 108 or c eq 114] [ act 70 ]
+                    if [num.rnd [] lt 100] [ player.in_fire = 1 ]
+                    if [t mod 10 eq 0] [ player.in_use = 1 ]
+                    game.tick []
+                    th.noise_count = 0
+                    if [t mod 7 eq 0] [ draw_play 0.5 ]
+                    t = t add 1
+                ]
+                int spent = time.now_ms [] sub t0
+                str name = game.map_name e, m
+                int stuck = outside []
+                if [stuck gt 0 or th.overflowed] [ bad = bad add 1 ]
+                str line = field name, ' tics ', t
+                line = field line, ' ms ', spent
+                line = tally_line line
+                io.print field line, ' outside ', stuck
+            ]
+            m = m add 1
+        ]
+        e = e add 1
+    ]
+    io.print '[maps] maps, [bad] with problems'
+    if [bad gt 0 or maps eq 0] [ = 1 ]
+    = 0
+]
+
+fn outside [] int [
+    int n = 0
+    int i = 1
+    while [i lt th.used] [
+        if [th.all[i].kind ge 0] [
+            float x = th.all[i].x
+            float y = th.all[i].y
+            if [x lt level.grid_x sub 64.0 or y lt level.grid_y sub 64.0 or x gt level.grid_x add level.grid_w mul 128.0 add 64.0 or y gt level.grid_y add level.grid_h mul 128.0 add 64.0] [ n = n add 1 ]
+        ]
+        i = i add 1
+    ]
+    = n
+]
+
+# ---- Window ----------------------------------------------------------------------------------------
+int typed1 = 0
+int typed2 = 0
+
+# Letters typed during play, remembered eight at a time for the classic cheat codes.
+fn watch_cheats [] int [
+    int k = 97
+    while [k le 122] [
+        if [x11.key_hit k] [
+            typed2 = [typed2 shl 5] bor [[typed1 shr 15] band 31]
+            typed1 = [[typed1 shl 5] band 1048575] bor [k sub 96]
+            # iddqd, idkfa and idclip, five bits a letter.
+            int last4 = typed1
+            int fifth = typed2 band 31
+            if [fifth eq 9 and last4 eq 135716] [ cheat 1 ]
+            if [fifth eq 9 and last4 eq 142529] [ cheat 2 ]
+            if [fifth eq 4 and last4 eq 110896] [ cheat 3 ]
+        ]
+        k = k add 1
+    ]
+    = 0
+]
+
+fn enter_hit [] int [
+    if [x11.key_hit x11.key_enter or x11.key_hit 32 or x11.mouse_hit 1] [ = 1 ]
+    = 0
+]
+
+# Returns 0 to quit.
+fn run_menu [] int [
+    int rows = 2
+    if [page eq 1] [ rows = episodes ]
+    if [page eq 2] [ rows = 5 ]
+    if [x11.key_hit x11.key_arrow_down or x11.key_hit 115] [ row = [row add 1] mod rows ]
+    if [x11.key_hit x11.key_arrow_up or x11.key_hit 119] [ row = [row add rows sub 1] mod rows ]
+    if [x11.key_hit x11.key_arrow_down or x11.key_hit x11.key_arrow_up] [ th.sound th.player, 'DSPSTOP' ]
+    if [x11.key_hit x11.key_escape] [
+        if [page eq 0] [ menu = 0 ]
+        page = 0
+        row = 0
+        = 1
+    ]
+    if [not enter_hit []] [ = 1 ]
+    th.sound th.player, 'DSPISTOL'
+    if [page eq 0] [
+        if [row eq 1] [ = 0 ]
+        page = 2
+        row = 2
+        picked = 1
+        if [game.episodic and episodes gt 1] [
+            page = 1
+            row = 0
+        ]
+        = 1
+    ]
+    if [page eq 1] [
+        picked = row add 1
+        page = 2
+        row = 2
+        = 1
+    ]
+    page = 0
+    int skill = row add 1
+    row = 0
+    if [new_game picked, 1, skill] [ x11.grab [] ]
+    = 1
+]
+
+int use_hit = 0
+int fire_hit = 0
+
+fn read_input [] int [
+    float speed = 0.78125
+    # Run by default; Shift walks.
+    if [not x11.key_down x11.key_shift] [ speed = 1.5625 ]
+    clear_input []
+    if [x11.key_down 119 or x11.key_down x11.key_arrow_up] [ player.in_forward = speed ]
+    if [x11.key_down 115 or x11.key_down x11.key_arrow_down] [ player.in_forward = player.in_forward sub speed ]
+    if [x11.key_down 100] [ player.in_side = speed ]
+    if [x11.key_down 97] [ player.in_side = player.in_side sub speed ]
+    # 483 is left Ctrl.
+    if [x11.key_down 483 or fire_hit or [x11.grabbed [] and x11.mouse_down 1]] [ player.in_fire = 1 ]
+    if [x11.key_down 32 or x11.key_down 101 or use_hit] [ player.in_use = 1 ]
+    use_hit = 0
+    fire_hit = 0
+    = 0
+]
+
+fn play_frame [float dt] int [
+    int p = th.player
+    if [x11.key_hit x11.key_escape] [
+        menu = 1
+        page = 0
+        row = 0
+        x11.release []
+        = 0
+    ]
+    if [x11.key_hit x11.key_tab] [ show_map = 1 sub show_map ]
+    if [show_map] [
+        if [x11.key_down 61] [ hud.zoom = num.min 2.0, [hud.zoom mul 1.03] ]
+        if [x11.key_down 45] [ hud.zoom = num.max 0.03, [hud.zoom div 1.03] ]
+    ]
+    if [x11.mouse_hit 1 and not x11.grabbed []] [ x11.grab [] ]
+    else [ if [x11.mouse_hit 1] [ fire_hit = 1 ] ]
+    if [x11.key_hit 32 or x11.key_hit 101] [ use_hit = 1 ]
+    watch_cheats []
+    if [th.all[p].health gt 0] [
+        float turn = 0.0
+        if [x11.key_down x11.key_arrow_left] [ turn = turn add 2.6 mul dt ]
+        if [x11.key_down x11.key_arrow_right] [ turn = turn sub 2.6 mul dt ]
+        th.all[p].angle = th.all[p].angle add turn sub x11.mouse_dx [] mul 0.0028
+        int k = 49
+        while [k le 55] [
+            if [x11.key_hit k] [ player.in_weapon = k sub 48 ]
+            k = k add 1
+        ]
+        if [x11.mouse_hit 4] [ player.switch_gun 0 sub 1 ]
+        if [x11.mouse_hit 5] [ player.switch_gun 1 ]
+    ] else [
+        if [use_hit or fire_hit] [
+            use_hit = 0
+            fire_hit = 0
+            new_game game.episode, game.map, th.skill
+        ]
+    ]
+    = 0
+]
+
+fn after_level [] int [
+    int next = game.next_level secret_exit
+    if [next eq 0 or begin game.episode, next eq 0] [ screen = 3 ]
+    = 0
+]
+
+fn play_tic [] int [
+    read_input []
+    game.tick []
+    hud.tick []
+    if [world.leaving] [
+        secret_exit = 0
+        if [world.leaving eq 2] [ secret_exit = 1 ]
+        screen = 2
+    ]
+    = 0
+]
+
+fn run_window [] int [
+    if [x11.open width, height, scale, 'Zinc vs Doom' eq 0] [ = 1 ]
+    render.setup x11.pixels [], width, height, [[height mul 32 add 199] div 200]
+    hud.setup []
+    int last = time.now_ms []
+    int owed = 0
+    int fps_from = last
+    int frames = 0
+    if [not silent] [ sfx.open [] ]
+    if [want_map gt 0] [ if [not new_game want_episode, want_map, th.skill] [ = 1 ] ]
+    while [x11.poll []] [
+        int now = time.now_ms []
+        int passed = now sub last
+        last = now
+        if [passed gt 200] [ passed = 200 ]
+        if [menu] [
+            if [not run_menu []] [ break ]
+            owed = 0
+        ] else [
+            if [screen eq 1] [
+                play_frame [passed div 1000.0]
+                # 35 tics a second: owed counts thousandths of a tic.
+                owed = owed add passed mul 35
+                while [owed ge 1000 and screen eq 1 and not menu] [
+                    play_tic []
+                    owed = owed sub 1000
+                ]
+            ] else [
+                if [x11.key_hit x11.key_escape] [
+                    menu = 1
+                    page = 0
+                    row = 0
+                ] else [
+                    if [enter_hit []] [
+                        if [screen eq 2] [ after_level [] ]
+                        else [
+                            menu = 1
+                            page = 0
+                            row = 0
+                            screen = 0
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        clock = now div 28
+        if [screen eq 1] [ draw_play [owed div 1000.0] ]
+        else [
+            gfx.set_palette 0
+            if [screen eq 2] [ hud.draw_tally [] ]
+            else [
+                if [screen eq 3] [
+                    hud.backdrop 'CREDIT'
+                    hud.text_centred 'the episode is complete.', 90.0
+                    hud.text_centred 'thank you for playing zinc vs doom', 104.0
+                ] else [
+                    hud.backdrop 'TITLEPIC'
+                    if [not menu and [clock div 20] band 1] [ hud.text_centred 'press enter', 188.0 ]
+                ]
+            ]
+        ]
+        if [menu] [ hud.draw_menu page, row, clock, episodes ]
+        x11.present []
+        sfx.song_for screen
+        sfx.update []
+        frames = frames add 1
+        if [now sub fps_from ge 1000] [
+            str title = str.concat 'Zinc vs Doom   ', int.str frames
+            x11.set_title str.concat title, ' fps'
+            frames = 0
+            fps_from = now
+        ]
+        int spent = time.now_ms [] sub now
+        if [spent lt 15] [ time.sleep_ms [15 sub spent] ]
+    ]
+    x11.close []
+    = 0
+]
+
+pub fn main [int argc, ptr str argv] int [
+    str iwad = ''
+    th.skill = 3
+    arr str 8 extras = ['', '', '', '', '', '', '', '']
+    int extra_count = 0
+    int i = 1
+    while [i lt argc] [
+        str a = argv[i]
+        str b = ''
+        str c = ''
+        if [i add 1 lt argc] [ b = argv[i add 1] ]
+        if [i add 2 lt argc] [ c = argv[i add 2] ]
+        int takes = 0
+        int known = 0
+        if [str.eq a, '--help' or str.eq a, '-h'] [
+            help []
+            = 0
+        ]
+        if [str.eq a, '--iwad'] [
+            iwad = b
+            takes = 1
+            known = 1
+        ]
+        if [str.eq a, '--file' and extra_count lt 8] [
+            extras[extra_count] = b
+            extra_count = extra_count add 1
+            takes = 1
+            known = 1
+        ]
+        if [str.eq a, '--warp'] [
+            want_episode = to_int b
+            want_map = to_int c
+            takes = 2
+            known = 1
+        ]
+        if [str.eq a, '--skill'] [
+            th.skill = num.max_int 1, [num.min_int 5, [to_int b]]
+            takes = 1
+            known = 1
+        ]
+        if [str.eq a, '--size'] [
+            width = to_int b
+            height = to_int c
+            takes = 2
+            known = 1
+        ]
+        if [str.eq a, '--scale'] [
+            scale = to_int b
+            takes = 1
+            known = 1
+        ]
+        if [str.eq a, '--play'] [
+            script = b
+            takes = 1
+            known = 1
+        ]
+        if [str.eq a, '--shot'] [
+            shot = b
+            takes = 1
+            known = 1
+        ]
+        if [str.eq a, '--soak'] [
+            soak = to_int b
+            takes = 1
+            known = 1
+        ]
+        if [str.eq a, '--no-monsters'] [
+            game.monsters_off = 1
+            known = 1
+        ]
+        if [str.eq a, '--no-music'] [
+            sfx.music = false
+            i = i add 1
+            continue
+        ]
+        if [str.eq a, '--no-sound'] [
+            silent = 1
+            known = 1
+        ]
+        if [not known] [
+            io.print str.concat 'doom: unknown option ', a
+            = 2
+        ]
+        if [i add takes ge argc] [
+            io.print str.concat 'doom: missing value after ', a
+            = 2
+        ]
+        i = i add takes add 1
+    ]
+    if [width lt 160 or height lt 120 or width gt 2560 or height gt 1600 or scale lt 1 or scale gt 8] [
+        io.print 'doom: use a size from 160 120 to 2560 1600 and a scale from 1 to 8'
+        = 2
+    ]
+    if [str.len iwad eq 0] [ iwad = find_game [] ]
+    if [str.len iwad eq 0] [
+        io.print 'doom: no WAD found. Install Freedoom (apt install freedoom) or pass --iwad FILE.'
+        = 1
+    ]
+    if [wad.open iwad eq 0] [
+        io.print str.concat 'doom: cannot read ', iwad
+        = 1
+    ]
+    i = 0
+    while [i lt extra_count] [
+        if [wad.open extras[i] eq 0] [
+            io.print str.concat 'doom: cannot read ', extras[i]
+            = 1
+        ]
+        i = i add 1
+    ]
+    game.episodic = 1
+    if [wad.find 'E1M1' lt 0] [ game.episodic = 0 ]
+    if [not game.episodic] [ want_episode = 0 ]
+    while [episodes lt 4 and wad.find [game.map_name [episodes add 1], 1] ge 0] [ episodes = episodes add 1 ]
+    if [game.setup [] eq 0] [
+        io.print 'doom: that WAD has no palette, textures or patches; is it a full game?'
+        = 1
+    ]
+
+    int scripted = 0
+    if [str.len script gt 0 or soak gt 0 or str.len shot gt 0] [ scripted = 1 ]
+    ptr int frame = null
+    if [scripted] [
+        # Without a window the picture still needs somewhere to go.
+        frame = sys.alloc [width mul height]
+    ]
+    int bar = [height mul 32 add 199] div 200
+    time.now_ms []
+    if [scripted] [
+        render.setup frame, width, height, bar
+        hud.setup []
+        if [soak gt 0] [ = run_soak [] ]
+        if [want_map eq 0] [ want_map = 1 ]
+        str cmd = process.env 'DOOM_SOUND'
+        if [cmd and not silent] [ sfx.open [] ]
+        if [not new_game want_episode, want_map, th.skill] [ = 1 ]
+        = run_script []
+    ]
+    = run_window []
+]

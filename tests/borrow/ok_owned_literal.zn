@@ -1,0 +1,29 @@
+# A struct literal moves blocks into owned fields; the locals they came from
+# can release them through those fields.
+struct Pair [
+    # sbc:own
+    str left
+    # sbc:own
+    str right
+    int n
+]
+struct Outer [
+    Pair inner
+    int n
+]
+fn main [] int [
+    ptr Pair p = sys.alloc 1
+    str a = str.slice 'left', 0, 4
+    str b = str.slice 'right', 0, 5
+    p[0] = Pair [a, b, 1]
+    io.print p.left
+    sys.free a
+    sys.free b
+    sys.free p
+    ptr Outer q = sys.alloc 1
+    q[0] = Outer [Pair [[str.slice 'in', 0, 2], null, 2], 3]
+    io.print q.inner.left
+    sys.free q.inner.left
+    sys.free q
+    = 0
+]

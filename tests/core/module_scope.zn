@@ -1,0 +1,13 @@
+# `as w` here and in names_second.zn name different files, and a plain import
+# wins over an aliased one.
+use io
+use './modules/names_a.zn' as w
+use './modules/names_second.zn'
+use 'std/binary' as binary
+fn skip [] int [ = 7 ]
+fn main [] int [
+    io.print w.update []
+    io.print second []
+    io.print skip []
+    = 0
+]

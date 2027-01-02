@@ -1,0 +1,190 @@
+# Owned function records used by the SCG planning prototype. The caller may
+# release or reuse every supplied string after a successful append.
+pub struct ScgFunction [
+    pub str name
+    pub str result_type
+    pub str params
+    pub int param_count
+    pub str code
+    pub bool candidate
+    pub str reason
+    # 0 = unassigned, 1 = LLVM, 2 = native object, 3 = direct native ELF.
+    pub int owner
+    pub ptr ScgFunction next
+]
+
+# Declaration payloads are owned copies. String and aggregate IDs are stable
+# IR handles; aggregate values contain indexed child handles or scalars.
+pub struct ScgDeclaration [
+    pub str kind
+    pub str name
+    pub str typ
+    pub str value
+    pub int count
+    pub ptr ScgDeclaration next
+]
+
+pub struct ScgPlan [
+    pub ptr ScgFunction first
+    pub ptr ScgFunction last
+    pub int count
+    pub ptr ScgDeclaration first_decl
+    pub ptr ScgDeclaration last_decl
+    pub int decl_count
+    pub bool sealed
+]
+
+ptr ScgPlan g_scg_trace_plan = null
+bool g_scg_defer = false
+str g_scg_object_name = null
+str g_scg_object_path = null
+str g_scg_split_dir = null
+int g_scg_batch_limit = 0
+bool g_scg_direct_done = false
+
+fn scg_trace_close [] int [
+    scg_plan_close g_scg_trace_plan
+    g_scg_trace_plan = null
+    = 0
+]
+
+fn scg_trace_report [] int [
+    if [not g_scg_trace_plan] [ = 0 ]
+    ptr ScgFunction item = g_scg_trace_plan.first
+    while [item] [
+        str candidate = 'not-classified-native'
+        if [item.candidate] [ candidate = 'native-candidate' ]
+        str name = item.name
+        io.print 'SCG preflight [name]: [candidate]'
+        if [not item.candidate] [
+            str reason = item.reason
+            io.print 'SCG fallback [name]: [reason]'
+        ]
+        item = item.next
+    ]
+    = scg_trace_close []
+]
+
+pub fn scg_plan_new [] ptr ScgPlan [
+    ptr ScgPlan plan = sys.alloc 1
+    if [plan] [ plan[0] = ScgPlan [null, null, 0, null, null, 0, false] ]
+    = plan
+]
+
+pub fn scg_plan_close [ptr ScgPlan plan] int [
+    if [not plan] [ = 0 ]
+    ptr ScgFunction item = plan.first
+    while [item] [
+        ptr ScgFunction next = item.next
+        sys.free item.name
+        sys.free item.result_type
+        sys.free item.params
+        sys.free item.code
+        sys.free item.reason
+        sys.free item
+        item = next
+    ]
+    ptr ScgDeclaration decl = plan.first_decl
+    while [decl] [
+        ptr ScgDeclaration next_decl = decl.next
+        sys.free decl.kind
+        sys.free decl.name
+        sys.free decl.typ
+        sys.free decl.value
+        sys.free decl
+        decl = next_decl
+    ]
+    sys.free plan
+    = 0
+]
+
+pub fn scg_plan_add_data [ptr ScgPlan plan, str kind, str name, str typ, str value, int count] bool [
+    if [not plan] [ = false ]
+    if [plan.sealed or not kind or not name or not typ or not value or count lt 0 or plan.decl_count eq 2147483647] [ = false ]
+    ptr ScgDeclaration item = sys.alloc 1
+    if [not item] [ = false ]
+    str kind_copy = str.slice kind, 0, str.len kind
+    str name_copy = str.slice name, 0, str.len name
+    str typ_copy = str.slice typ, 0, str.len typ
+    str value_copy = str.slice value, 0, str.len value
+    if [not kind_copy or not name_copy or not typ_copy or not value_copy] [
+        if [kind_copy] [ sys.free kind_copy ]
+        if [name_copy] [ sys.free name_copy ]
+        if [typ_copy] [ sys.free typ_copy ]
+        if [value_copy] [ sys.free value_copy ]
+        sys.free item
+        = false
+    ]
+    item[0] = ScgDeclaration [kind_copy, name_copy, typ_copy, value_copy, count, null]
+    if [plan.last_decl] [ plan.last_decl.next = item ]
+    else [ plan.first_decl = item ]
+    plan.last_decl = item
+    plan.decl_count = plan.decl_count add 1
+    = true
+]
+
+pub fn scg_plan_append [ptr ScgPlan plan, str name, str result_type, str params, int param_count, str code, bool candidate, str reason] bool [
+    if [not plan] [ = false ]
+    if [plan.sealed or not name or not result_type or not params or not code or not reason or param_count lt 0 or plan.count eq 2147483647] [ = false ]
+    ptr ScgFunction item = sys.alloc 1
+    if [not item] [ = false ]
+    str name_copy = str.slice name, 0, str.len name
+    str result_copy = str.slice result_type, 0, str.len result_type
+    str params_copy = str.slice params, 0, str.len params
+    str code_copy = str.slice code, 0, str.len code
+    str reason_copy = str.slice reason, 0, str.len reason
+    if [not name_copy or not result_copy or not params_copy or not code_copy or not reason_copy] [
+        if [name_copy] [ sys.free name_copy ]
+        if [result_copy] [ sys.free result_copy ]
+        if [params_copy] [ sys.free params_copy ]
+        if [code_copy] [ sys.free code_copy ]
+        if [reason_copy] [ sys.free reason_copy ]
+        sys.free item
+        = false
+    ]
+    item[0] = ScgFunction [name_copy, result_copy, params_copy, param_count, code_copy, candidate, reason_copy, 0, null]
+    if [plan.last] [ plan.last.next = item ]
+    else [ plan.first = item ]
+    plan.last = item
+    plan.count = plan.count add 1
+    = true
+]
+
+# Initial deferred mode assigns each function once to LLVM. Candidate status
+# does not imply native object/link support. Sealing also freezes declarations.
+pub fn scg_plan_seal_llvm [ptr ScgPlan plan] bool [
+    if [not plan] [ = false ]
+    if [plan.sealed] [ = false ]
+    ptr ScgFunction item = plan.first
+    while [item] [
+        if [item.owner ne 0] [ = false ]
+        item = item.next
+    ]
+    item = plan.first
+    while [item] [
+        item.owner = 1
+        item = item.next
+    ]
+    plan.sealed = true
+    = true
+]
+
+# The mixed prototype selects only functions covered by the conservative
+# preflight. The program entry always remains LLVM-owned.
+pub fn scg_plan_seal_mixed [ptr ScgPlan plan] bool [
+    if [not plan] [ = false ]
+    if [plan.sealed] [ = false ]
+    ptr ScgFunction item = plan.first
+    while [item] [
+        if [item.owner ne 0] [ = false ]
+        item = item.next
+    ]
+    item = plan.first
+    while [item] [
+        item.owner = 1
+        if [item.candidate] [ item.owner = 2 ]
+        item = item.next
+    ]
+    plan.sealed = true
+    = true
+]

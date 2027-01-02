@@ -1,0 +1,15 @@
+use './modules/selective.zn' only [Point as Coord]
+
+fn coordinate_value [Coord point] int [
+    = point.x
+]
+
+fn make_coordinate [int x] Coord [
+    = Coord [x]
+]
+
+fn main [] int [
+    Coord point = make_coordinate [42]
+    if [coordinate_value point ne 42] [ = 1 ]
+    = 0
+]

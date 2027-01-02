@@ -1,0 +1,7 @@
+use '../compiler/src/backend/native/x86_64/elf.zn'
+
+fn main [int argc, ptr str argv] int [
+    if [argc lt 2] [ = 2 ]
+    if [native_elf_write_return_code argv[1], 42 eq 0] [ = 1 ]
+    = 0
+]

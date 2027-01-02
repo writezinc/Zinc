@@ -1,0 +1,12 @@
+# expect: release it through that
+struct Item [
+    # sbc:own
+    str name
+]
+fn main [int argc, ptr str argv] int [
+    ptr Item items = sys.alloc 4
+    items[0].name = str.concat 'n', 'x'
+    sys.free items[argc sub 1].name
+    items[argc].name = null
+    = 0
+]

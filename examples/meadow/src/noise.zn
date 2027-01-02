@@ -1,0 +1,120 @@
+# Integer hashes, gradient noise and cellular noise. Everything is a pure
+# function of its arguments, so forked workers agree without sharing state.
+use 'zinc-math' as m
+
+pub fn hash [int x, int y, int z] int [
+    int h = x mul 374761393 add y mul 668265263 add z mul 1274126177
+    h = [h bxor [[h shr 13] band 524287]] mul 1274126177
+    h = [h bxor [[h shr 15] band 131071]] mul 1911520717
+    = h bxor [[h shr 16] band 65535]
+]
+
+# Uniform in [0, 1).
+pub fn unit [int h] float [ = [[h band 16777215] as float] mul 0.000000059604644775390625 ]
+pub fn chance [int x, int y, int z] float [ = unit [hash x, y, z] ]
+
+# A tiny stream for sequences of draws from one seed.
+pub fn next [int s] int [
+    s = s mul 1664525 add 1013904223
+    = s bxor [[s shr 15] band 131071]
+]
+
+fn slope [int h, float x, float y, float z] float [
+    # Twelve edge directions, four repeated.
+    int k = h band 15
+    float u = y
+    if [k lt 8] [ u = x ]
+    float v = z
+    if [k lt 4] [ v = y ]
+    if [k eq 12 or k eq 14] [ v = x ]
+    if [[k band 1] ne 0] [ u = 0.0 sub u ]
+    if [[k band 2] ne 0] [ v = 0.0 sub v ]
+    = u add v
+]
+
+fn fade [float t] float [ = t mul t mul t mul [t mul [t mul 6.0 sub 15.0] add 10.0] ]
+
+# Gradient noise, roughly in [-1, 1].
+pub fn field [float x, float y, float z, int seed] float [
+    float gx = m.floor x
+    float gy = m.floor y
+    float gz = m.floor z
+    int i = gx as int
+    int j = gy as int
+    int k = [gz as int] add seed mul 57
+    x = x sub gx
+    y = y sub gy
+    z = z sub gz
+    float u = fade x
+    float v = fade y
+    float w = fade z
+    float x1 = x sub 1.0
+    float y1 = y sub 1.0
+    float z1 = z sub 1.0
+    int i1 = i add 1
+    int j1 = j add 1
+    int k1 = k add 1
+    float a = slope [hash i, j, k], x, y, z
+    a = a add u mul [[slope [hash i1, j, k], x1, y, z] sub a]
+    float b = slope [hash i, j1, k], x, y1, z
+    b = b add u mul [[slope [hash i1, j1, k], x1, y1, z] sub b]
+    a = a add v mul [b sub a]
+    float c = slope [hash i, j, k1], x, y, z1
+    c = c add u mul [[slope [hash i1, j, k1], x1, y, z1] sub c]
+    float d = slope [hash i, j1, k1], x, y1, z1
+    d = d add u mul [[slope [hash i1, j1, k1], x1, y1, z1] sub d]
+    c = c add v mul [d sub c]
+    = a add w mul [c sub a]
+]
+
+pub fn flat [float x, float z, int seed] float [ = field x, 0.37, z, seed ]
+
+pub fn fbm [float x, float y, float z, int octaves, int seed] float [
+    float sum = 0.0
+    float gain = 0.5
+    int i = 0
+    while [i lt octaves] [
+        sum = sum add gain mul field x, y, z, [seed add i]
+        x = x mul 2.03 add 17.1
+        y = y mul 2.03 add 5.3
+        z = z mul 2.03 sub 9.7
+        gain = gain mul 0.5
+        i = i add 1
+    ]
+    = sum
+]
+
+# Distance to the closest feature point, clamped to 1.
+pub fn cells [float x, float y, float z, int seed] float [
+    float gx = m.floor x
+    float gy = m.floor y
+    float gz = m.floor z
+    int i = gx as int
+    int j = gy as int
+    int k = gz as int
+    x = x sub gx
+    y = y sub gy
+    z = z sub gz
+    float best = 1.0
+    int c = 0 sub 1
+    while [c le 1] [
+        float dz0 = [c as float] sub z
+        int b = 0 sub 1
+        while [b le 1] [
+            float dy0 = [b as float] sub y
+            int a = 0 sub 1
+            while [a le 1] [
+                int h = hash [i add a], [j add b], [k add c add seed mul 91]
+                float dx = [a as float] sub x add [[h band 1023] as float] mul 0.0009765625
+                float dy = dy0 add [[[h shr 10] band 1023] as float] mul 0.0009765625
+                float dz = dz0 add [[[h shr 20] band 1023] as float] mul 0.0009765625
+                float d = dx mul dx add dy mul dy add dz mul dz
+                if [d lt best] [ best = d ]
+                a = a add 1
+            ]
+            b = b add 1
+        ]
+        c = c add 1
+    ]
+    = m.sqrt best
+]

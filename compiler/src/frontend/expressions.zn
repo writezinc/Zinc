@@ -1,0 +1,736 @@
+# A chain of one operator, from the first `and` or `or` on. Each right side
+# only runs while the ones before it leave the answer open.
+#
+# `before` and `block` say where the left side began: branches out of it may
+# lead straight to the end of the chain.
+fn parse_logic [str op, str left, str left_type, int before, str block, int minp, int op_line, int op_start, int op_end] str [
+    str settled = '0'
+    if [str.eq op, 'or'] [ settled = '1' ]
+    str done = ir_new_label 'logic.done'
+    str values = ''
+    str predecessors = ''
+    bool branched = false
+    while [not g_fatal_error] [
+        str a = '0'
+        if [can_boolify left_type] [ a = boolify left, left_type ]
+        ir_ensure_live 0
+        str from = g_current_label
+        int start = g_ir_count
+        str more = ir_new_label 'logic.right'
+        if [str.eq op, 'and'] [ ir_cbranch a, more, done ]
+        else [ ir_cbranch a, done, more ]
+        ir_label more
+        bool alone = g_ir_count eq start add 2
+        str right = parse_expr minp
+        str right_type = g_expr_type
+        if [not can_boolify left_type or not can_boolify right_type] [
+            operator_type_error op, left_type, right_type, op_line, op_start, op_end
+            break
+        ]
+        str b = boolify right, right_type
+        if [alone and ir_only_looks [start add 2]] [
+            ir_drop_records start, 2
+            g_current_label = from
+            left = ir_logic op, a, b
+        ] else [
+            branched = true
+            left = b
+        ]
+        left_type = 'bool'
+        if [not str.eq g_kind, 'id' or not str.eq g_text, op] [ break ]
+        op_line = g_tok_line
+        op_start = g_tok_start
+        op_end = g_tok_end
+        next_tok 0
+    ]
+    g_expr_type = 'bool'
+    g_expr_addr = ''
+    if [g_fatal_error] [ = '0' ]
+    if [not branched] [ = left ]
+    int exits = 0
+    int i = before
+    while [i lt g_ir_count] [
+        if [str.eq g_ir_ops[i], 'label'] [ block = g_ir_as[i] ]
+        if [str.eq g_ir_ops[i], 'cbranch'] [
+            if [str.eq g_ir_bs[i], done or str.eq g_ir_cs[i], done] [
+                str key = int.str exits
+                values = map_put values, key, settled
+                predecessors = map_put predecessors, key, block
+                exits = exits add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    str last = int.str exits
+    values = map_put values, last, left
+    predecessors = map_put predecessors, last, g_current_label
+    ir_branch done
+    ir_label done
+    str out = ir_phi 'bool', values, predecessors, [exits add 1]
+    g_expr_type = 'bool'
+    = out
+]
+
+# An index written as a number is checked here; any other is checked while the
+# program runs, in a debug build.
+fn check_array_index [str index, str count] int [
+    if [str.eq count, ''] [ = 0 ]
+    int size = ir_parse_int_constant count
+    int first = str.at index, 0
+    if [first eq 45 or [first ge 48 and first le 57]] [
+        int at = ir_parse_int_constant index
+        if [at lt 0 or at ge size] [
+            str msg = str.concat 'index ', index
+            msg = str.concat msg, ' is out of range for an array of '
+            fail_prev [str.concat msg, count]
+        ]
+        = 0
+    ]
+    if [not g_debug] [ = 0 ]
+    str where = str.concat g_prev_file, ':'
+    where = str.concat where, int.str g_prev_line
+    where = str.concat where, ': array index out of range for an array of '
+    where = str.concat where, count
+    str message = ir_string_const [str.concat where, '; the index was']
+    str args = ir_args_add '', 0, 'int', index
+    args = ir_args_add args, 1, 'int', count
+    args = ir_args_add args, 2, 'str', message
+    str ignored = ir_call 'int', 'zinc.bounds', args, 3
+    = 0
+]
+
+fn parse_expr [int minp] str [
+    int before = g_ir_count
+    str block = g_current_label
+    str left = parse_primary 0
+    str lt = g_expr_type
+    str la = g_expr_addr
+    while [str.eq g_kind, 'id' and precedence g_text ge minp and precedence g_text gt 0] [
+        str op = g_text
+        int op_line = g_tok_line
+        int op_start = g_tok_start
+        int op_end = g_tok_end
+        int p = precedence op
+        next_tok 0
+        if [str.eq op, 'as'] [
+            str target_type = parse_type 0
+            left = explicit_cast left, lt, target_type, op_line, op_start, op_end
+            lt = target_type
+            la = ''
+            continue
+        ]
+        int nextp = p add 1
+        if [str.eq op, 'and' or str.eq op, 'or'] [
+            left = parse_logic op, left, lt, before, block, nextp, op_line, op_start, op_end
+            lt = 'bool'
+            la = ''
+            continue
+        ]
+        str right = parse_expr nextp
+        str rt = g_expr_type
+        left = emit_binary op, left, lt, right, rt, op_line, op_start, op_end
+        lt = g_expr_type
+        la = ''
+    ]
+    if [str.eq g_kind, 'minus'] [ fatal 'use sub to subtract, as in a sub b' ]
+    g_expr_type = lt
+    g_expr_addr = la
+    = left
+]
+
+# The parameter that value was just read from, if nothing has assigned to it.
+fn unchanged_parameter [str value] str [
+    int i = g_ir_count sub 1
+    while [i ge 0 and not str.eq g_ir_as[i], value] [ i = i sub 1 ]
+    if [i lt 0 or not str.eq g_ir_ops[i], 'load'] [ = '' ]
+    str slot = g_ir_cs[i]
+    str parameter = ''
+    int j = 0
+    while [j lt g_ir_count] [
+        if [str.eq g_ir_ops[j], 'store' and str.eq g_ir_cs[j], slot] [
+            str stored = g_ir_bs[j]
+            if [not str.starts stored, '$p:'] [ = '' ]
+            parameter = str.slice stored, 3, str.len stored
+        ]
+        j = j add 1
+    ]
+    = parameter
+]
+
+# `fib n sub 1` reads as `[fib n] sub 1`. When a function calls itself with its
+# own parameters unchanged and then works on the result, it cannot stop.
+fn check_self_call [str args, int count] int [
+    int binding = precedence g_text
+    if [binding ne 4 and binding ne 5] [ = 0 ]
+    str parameter = ''
+    int i = 0
+    while [i lt count] [
+        parameter = unchanged_parameter [ir_arg_value args, i]
+        if [str.eq parameter, ''] [ = 0 ]
+        i = i add 1
+    ]
+    if [str.eq parameter, ''] [ = 0 ]
+    str msg = 'this calls itself with the same arguments, then applies `'
+    msg = str.concat msg, g_text
+    msg = str.concat msg, '` to the result. Call arguments bind tighter than operators: put a computed argument in brackets, as in ['
+    msg = str.concat msg, parameter
+    msg = str.concat msg, ' '
+    msg = str.concat msg, g_text
+    msg = str.concat msg, ' ...]'
+    = warn_prev msg
+]
+
+fn emit_call [str name] str [
+    str expected = call_argc_text name
+    str ret = builtin_ret name
+    if [str.eq expected, '' or str.eq ret, ''] [
+        str unknown = str.concat 'unknown function: ', name
+        fail_prev unknown
+        ret = 'int'
+    ]
+
+    str args = ''
+    int index = 0
+
+    if [str.eq expected, '0'] [
+        if [str.eq g_kind, 'lb'] [
+            next_tok 0
+            if [str.eq g_kind, 'rb'] [ next_tok 0 ]
+            else [
+                fail 'zero-argument call marker must be empty'
+                while [not str.eq g_kind, 'rb' and not str.eq g_kind, 'eof'] [ next_tok 0 ]
+                if [str.eq g_kind, 'rb'] [ next_tok 0 ]
+            ]
+        ]
+        else [ fail_prev 'zero-argument call requires []' ]
+    ]
+    else [
+        while [starts_expr 0] [
+            str a = parse_expr 6
+            str at = g_expr_type
+            str aa = g_expr_addr
+            str pt = builtin_param name, index
+            # A C long takes an int as it is, and is widened at the call.
+            if [str.eq pt, 'long' and not str.eq at, 'long' and not str.eq [map_get g_extern_abis, name], ''] [ pt = 'int' ]
+            if [not str.eq pt, ''] [
+                a = checked_cast a, at, pt
+                at = pt
+            ]
+            a = materialize_array_value a, at, aa
+            if [g_ir_has_bytes_view and is_pointer_like at] [
+                if [not str.eq [map_get g_extern_abis, name], '' and ir_bytes_view_state a eq 2] [
+                    fail_prev 'cannot pass bytes.ptr data to an extern function after its buffer was freed'
+                ]
+            ]
+            if [str.eq name, 'bytes.free' and index eq 0] [
+                int free_state = ir_bytes_release_state a
+                if [free_state eq 1] [ fail_prev 'allocation is freed twice without reassignment' ]
+                else [
+                    if [free_state eq 2] [ warn_prev 'allocation may already be freed on another path' ]
+                    ir_check_free a
+                ]
+            ]
+            if [str.eq at, 'bytes' and [ir_is_bytes_reader name or str.eq name, 'bytes.set']] [
+                int access_state = ir_bytes_release_state a
+                if [access_state eq 1] [ fail_prev 'cannot access allocation after free' ]
+                else [
+                    if [access_state eq 2] [ warn_prev 'allocation may be freed before this access' ]
+                    ir_check_memory_access a
+                ]
+            ]
+            args = ir_args_add args, index, at, a
+            index = index add 1
+            if [str.eq g_kind, 'comma'] [ next_tok 0 ]
+            else [ break ]
+        ]
+    ]
+
+    if [not str.eq expected, '' and not str.eq expected, int.str index] [
+        str msg = 'argument count mismatch: expected '
+        msg = str.concat msg, expected
+        msg = str.concat msg, ', got '
+        msg = str.concat msg, int.str index
+        fail_prev msg
+    ]
+
+    if [str.eq name, g_ir_function_name and str.eq g_kind, 'id'] [ check_self_call args, index ]
+
+    str out = ir_call ret, [builtin_operation name], args, index
+    g_expr_type = ret
+    g_expr_addr = ''
+
+    if [is_aggregate_type ret] [
+        str addr = ir_stack_alloc ret
+        store_typed_value addr, ret, out
+        g_expr_addr = addr
+    ]
+    = out
+]
+
+fn parse_postfix_value [str initial_value, str initial_type, str initial_addr] str [
+    str value = initial_value
+    str current_type = initial_type
+    str current_addr = initial_addr
+
+    while [str.eq g_kind, 'lb' or str.eq g_kind, 'dot'] [
+        if [str.eq g_kind, 'lb'] [
+            next_tok 0
+            str idx = parse_expr 0
+            str it = g_expr_type
+            if [not str.eq it, 'int' and not str.eq it, 'char'] [
+                str imsg = str.concat 'array or pointer index must be int, got ', it
+                fail_prev imsg
+                idx = '0'
+            ]
+            else [ idx = intify idx, it ]
+            expect_kind 'rb'
+
+            str elem = ''
+            str elem_addr = ''
+            if [str.starts current_type, 'ptr '] [
+                elem = str.slice current_type, 4, str.len current_type
+                elem_addr = ir_pointer_addr elem, value, idx
+            ]
+            else [
+                if [str.starts current_type, 'arr '] [
+                    elem = array_elem_type current_type
+                    if [str.eq current_addr, ''] [
+                        fail_prev 'array indexing requires an addressable array value'
+                        = value
+                    ]
+                    check_array_index idx, [array_count_text current_type]
+                    elem_addr = ir_array_addr current_type, current_addr, idx
+                ]
+                else [
+                    fail_prev 'indexing requires an array or pointer'
+                    = value
+                ]
+            ]
+            value = ir_load elem, elem_addr
+            current_type = elem
+            current_addr = elem_addr
+        ]
+        else [
+            next_tok 0
+            if [not str.eq g_kind, 'id'] [
+                fatal 'expected struct field'
+                = value
+            ]
+            str field = g_text
+            next_tok 0
+            if [str.eq field, 'call' and is_fn_type current_type] [
+                value = emit_indirect_call value, current_type
+                current_type = g_expr_type
+                current_addr = g_expr_addr
+                continue
+            ]
+
+            str struct_type = current_type
+            str struct_addr = current_addr
+            if [str.starts current_type, 'ptr '] [
+                str pointee = str.slice current_type, 4, str.len current_type
+                if [not is_struct_type pointee] [
+                    fail_prev 'member access requires a struct or pointer-to-struct value'
+                    = value
+                ]
+                struct_type = pointee
+                struct_addr = value
+            ]
+            else [
+                if [not is_struct_type struct_type] [
+                    fail_prev 'member access requires a struct or pointer-to-struct value'
+                    = value
+                ]
+                if [str.eq struct_addr, ''] [
+                    fail_prev 'member access requires an addressable struct value'
+                    = value
+                ]
+            ]
+
+            if [payload_enum struct_type] [
+                fatal_prev 'use match to read an enum payload'
+                = value
+            ]
+            str field_index = struct_field_index struct_type, field
+            str field_type = struct_field_type struct_type, field
+            if [str.eq field_index, '' or str.eq field_type, ''] [
+                str fmsg = str.concat 'unknown struct field: ', field
+                fail_prev fmsg
+                = value
+            ]
+            if [not module_struct_field_is_public struct_type, field] [
+                str private_msg = str.concat 'private struct field: ', field
+                fatal_prev private_msg
+                = value
+            ]
+            str field_addr = ir_field_addr struct_type, struct_addr, field_index
+            str field_value = ir_load field_type, field_addr
+            value = field_value
+            current_type = field_type
+            current_addr = field_addr
+        ]
+    ]
+
+    g_expr_type = current_type
+    g_expr_addr = current_addr
+    = value
+]
+
+fn parse_module_global_fields [str initial_value, str initial_type, str initial_addr, str fields] str [
+    str value = initial_value
+    str current_type = initial_type
+    str current_addr = initial_addr
+    int n = str.len fields
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at fields, i eq 46] [
+            str field = str.slice fields, start, i
+            start = i add 1
+            str struct_type = current_type
+            str struct_addr = current_addr
+            if [str.starts current_type, 'ptr '] [
+                str pointee = str.slice current_type, 4, str.len current_type
+                if [not is_struct_type pointee] [
+                    fail_prev 'member access requires a struct or pointer-to-struct value'
+                    = value
+                ]
+                struct_type = pointee
+                struct_addr = value
+            ]
+            else [
+                if [not is_struct_type struct_type] [
+                    fail_prev 'member access requires a struct or pointer-to-struct value'
+                    = value
+                ]
+                if [str.eq struct_addr, ''] [
+                    fail_prev 'member access requires an addressable struct value'
+                    = value
+                ]
+            ]
+            str field_index = struct_field_index struct_type, field
+            str field_type = struct_field_type struct_type, field
+            if [str.eq field_index, '' or str.eq field_type, ''] [
+                str msg = str.concat 'unknown struct field: ', field
+                fail_prev msg
+                = value
+            ]
+            if [not module_struct_field_is_public struct_type, field] [
+                str private_msg = str.concat 'private struct field: ', field
+                fatal_prev private_msg
+                = value
+            ]
+            str field_addr = ir_field_addr struct_type, struct_addr, field_index
+            value = ir_load field_type, field_addr
+            current_type = field_type
+            current_addr = field_addr
+        ]
+        i = i add 1
+    ]
+    g_expr_type = current_type
+    g_expr_addr = current_addr
+    = value
+]
+
+fn is_builtin_namespace [str name] int [
+    = str.eq name, 'fs' or str.eq name, 'path' or str.eq name, 'process' or str.eq name, 'bytes' or str.eq name, 'str' or str.eq name, 'int'
+]
+
+# &name, &array[i] or &value.field: where it is kept, as a pointer.
+fn parse_address [] str [
+    next_tok 0
+    str function = take_function_name []
+    if [str.len function] [ = function_address function ]
+    str ignored = parse_primary 0
+    str addr = g_expr_addr
+    str typ = g_expr_type
+    if [str.eq addr, ''] [
+        fail_prev '& needs a variable, an array element or a struct field'
+        addr = 'null'
+    ]
+    if [str.starts typ, 'arr '] [ fail_prev 'take the address of an element, as in &a[0]' ]
+    g_expr_type = str.concat 'ptr ', typ
+    g_expr_addr = ''
+    = addr
+]
+
+fn parse_primary [int unused] str [
+    if [str.eq g_kind, 'int'] [
+        str v = g_text
+        str literal_type = whole_literal_type v, false
+        next_tok 0
+        g_expr_type = literal_type
+        g_expr_addr = ''
+        = v
+    ]
+    if [str.eq g_kind, 'float'] [
+        str v2 = g_text
+        next_tok 0
+        g_expr_type = 'float'
+        g_expr_addr = ''
+        = v2
+    ]
+    if [str.eq g_kind, 'str'] [
+        str v3 = parse_string_text false
+        g_expr_type = 'str'
+        g_expr_addr = ''
+        = v3
+    ]
+    if [str.eq g_kind, 'lb'] [
+        next_tok 0
+        if [str.eq g_kind, 'rb'] [
+            fatal 'empty brackets are only valid as a zero-argument call marker'
+            next_tok 0
+            g_expr_type = 'int'
+            g_expr_addr = ''
+            = '0'
+        ]
+        str grouped = parse_expr 0
+        str grouped_type = g_expr_type
+        str grouped_addr = g_expr_addr
+        expect_kind 'rb'
+        g_expr_type = grouped_type
+        g_expr_addr = grouped_addr
+        = grouped
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'true'] [
+        next_tok 0
+        g_expr_type = 'bool'
+        g_expr_addr = ''
+        = '1'
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'false'] [
+        next_tok 0
+        g_expr_type = 'bool'
+        g_expr_addr = ''
+        = '0'
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'null'] [
+        next_tok 0
+        g_expr_type = 'ptr any'
+        g_expr_addr = ''
+        = 'null'
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'match'] [
+        str matched = emit_match_expr 0
+        str matched_type = g_expr_type
+        str matched_addr = g_expr_addr
+        = parse_postfix_value matched, matched_type, matched_addr
+    ]
+    if [str.eq g_kind, 'minus'] [ = parse_negative 0 ]
+    if [str.eq g_kind, 'amp'] [ = parse_address [] ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'not'] [
+        next_tok 0
+        str x = parse_primary 0
+        str xt = g_expr_type
+        str b = boolify x, xt
+        str rnot = ir_not_bool b
+        g_expr_type = 'bool'
+        g_expr_addr = ''
+        = rnot
+    ]
+    if [str.eq g_kind, 'id'] [
+        str root = g_text
+        next_tok 0
+
+        # Like other enums, payload enums belong to the entry file.
+        if [str.eq g_kind, 'dot' and str.eq g_tok_file, g_module_entry_path and payload_enum root] [ = payload_value root ]
+        if [str.eq g_kind, 'dot' and enum_type root] [
+            g_expr_type = 'int'
+            g_expr_addr = ''
+            = enum_constant root
+        ]
+        # Imported builtin namespaces remain callable even when a local happens
+        # to use the same short name (for example `str path` and `path.join`).
+        if [str.eq g_kind, 'dot' and is_builtin_namespace root] [
+            str qualified = root
+            while [str.eq g_kind, 'dot'] [
+                next_tok 0
+                if [not str.eq g_kind, 'id'] [
+                    fatal 'expected name after dot'
+                    = '0'
+                ]
+                qualified = str.concat qualified, '.'
+                qualified = str.concat qualified, g_text
+                next_tok 0
+            ]
+            str qualified_expected = call_argc_text qualified
+            str qualified_ret = builtin_ret qualified
+            if [not str.eq qualified_expected, '' and not str.eq qualified_ret, ''] [
+                = emit_call qualified
+            ]
+        ]
+        str root_type = local_type root
+
+        if [not str.eq root_type, ''] [
+            str addr = local_addr root
+            str value = addr
+            if [not str.starts root_type, 'arr '] [
+                value = ir_load root_type, addr
+            ]
+            = parse_postfix_value value, root_type, addr
+        ]
+
+        if [str.len g_generic_counts and str.eq g_tok_file, g_module_entry_path] [
+            str choices = map_get g_generic_counts, root
+            if [str.len choices] [ = inferred_call root, ir_parse_int_constant choices ]
+        ]
+        if [str.eq g_kind, 'lb'] [
+            str root_struct = visible_struct root
+            if [is_struct_type root_struct] [
+                if [payload_enum root_struct] [
+                    fatal 'construct an enum using a named variant'
+                    = '0'
+                ]
+                str root_literal = emit_struct_literal root_struct
+                str root_literal_type = g_expr_type
+                str root_literal_addr = g_expr_addr
+                = parse_postfix_value root_literal, root_literal_type, root_literal_addr
+            ]
+        ]
+
+        str name = root
+        while [str.eq g_kind, 'dot'] [
+            next_tok 0
+            if [not str.eq g_kind, 'id'] [
+                fatal 'expected name after dot'
+                = '0'
+            ]
+            name = str.concat name, '.'
+            name = str.concat name, g_text
+            next_tok 0
+        ]
+
+        int global_dot = 0
+        int global_dots = 0
+        int global_name_len = str.len name
+        int global_name_i = 0
+        while [global_name_i lt global_name_len] [
+            if [str.at name, global_name_i eq 46] [
+                if [global_dots eq 0] [ global_dot = global_name_i ]
+                global_dots = global_dots add 1
+            ]
+            global_name_i = global_name_i add 1
+        ]
+        if [global_dots ge 1] [
+            str global_alias = str.slice name, 0, global_dot
+            int global_member_start = global_dot add 1
+            int global_member_end = global_member_start
+            while [global_member_end lt global_name_len and str.at name, global_member_end ne 46] [
+                global_member_end = global_member_end add 1
+            ]
+            str global_member = str.slice name, global_member_start, global_member_end
+            str global_symbol = resolve_module_global global_alias, global_member
+            str global_type = map_get g_globals, global_symbol
+            if [not str.eq global_type, ''] [
+                str global_addr = str.concat '$g:', global_symbol
+                str global_value = ir_load global_type, global_addr
+                if [global_member_end lt global_name_len] [
+                    int fields_start = global_member_end add 1
+                    str fields = str.slice name, fields_start, global_name_len
+                    global_value = parse_module_global_fields global_value, global_type, global_addr, fields
+                    global_type = g_expr_type
+                    global_addr = g_expr_addr
+                ]
+                = parse_postfix_value global_value, global_type, global_addr
+            ]
+        ]
+
+        str struct_type_name = ''
+        int struct_dot = 0
+        int struct_name_len = str.len name
+        int struct_name_i = 0
+        while [struct_name_i lt struct_name_len] [
+            if [str.at name, struct_name_i eq 46] [ struct_dot = struct_name_i ]
+            struct_name_i = struct_name_i add 1
+        ]
+        if [struct_dot gt 0 and struct_dot lt struct_name_len] [
+            str type_alias = str.slice name, 0, struct_dot
+            int type_start = struct_dot add 1
+            str type_member = str.slice name, type_start, struct_name_len
+            struct_type_name = resolve_module_struct type_alias, type_member
+        ]
+        if [is_struct_type struct_type_name and str.eq g_kind, 'lb'] [
+            str literal = emit_struct_literal struct_type_name
+            str literal_type = g_expr_type
+            str literal_addr = g_expr_addr
+            = parse_postfix_value literal, literal_type, literal_addr
+        ]
+
+        # Builtins are dotted. A plain name is the file's own function, then an imported
+        # one. The entry file's functions have plain names, so looking up the bare name
+        # would let them replace a module's own.
+        str call_name = name
+        if [not struct_dot] [ call_name = module_function_symbol g_tok_file, name ]
+        str expected = call_argc_text call_name
+        if [not struct_dot and str.eq expected, ''] [
+            call_name = fn_index_get 6, name
+            if [str.eq call_name, '@ambiguous@'] [
+                str ambiguous = str.concat 'ambiguous imported function: ', name
+                ambiguous = str.concat ambiguous, ambiguous_hint name
+                fatal_prev ambiguous
+                g_expr_type = 'int'
+                g_expr_addr = ''
+                = '0'
+            ]
+            if [not str.eq call_name, ''] [ expected = call_argc_text call_name ]
+        ]
+        str ret = builtin_ret call_name
+        if [not str.eq expected, '' and not str.eq ret, ''] [
+            str called = emit_call call_name
+            str called_type = g_expr_type
+            str called_addr = g_expr_addr
+            = parse_postfix_value called, called_type, called_addr
+        ]
+
+        # Module aliases qualify function calls while the current symbol table
+        # remains flat. Keep resolution explicit: only a declared alias may
+        # strip the leading namespace component.
+        int separator = 0
+        int name_len = str.len name
+        while [separator lt name_len and str.at name, separator ne 46] [
+            separator = separator add 1
+        ]
+        if [separator gt 0 and separator lt name_len] [
+            str alias = module_scope str.slice name, 0, separator
+            str module_path = map_get g_module_aliases, alias
+            if [not str.eq module_path, ''] [
+                int member_start = separator add 1
+                str member = str.slice name, member_start, name_len
+                str source_member = module_alias_source_name alias, member
+                str module_fn_key = str.concat module_path, '#'
+                module_fn_key = str.concat module_fn_key, source_member
+                str module_fn = fn_index_get 4, module_fn_key
+                str explicit_exports = map_get g_module_explicit_exports, module_path
+                if [not str.eq explicit_exports, ''] [
+                    module_fn = fn_index_get 5, module_fn_key
+                ]
+                if [not module_alias_allows alias, member] [ module_fn = '' ]
+                str member_ret = fn_index_get 1, module_fn
+                str member_argc = fn_index_get 2, module_fn
+                if [not str.eq module_fn, '' and not str.eq member_ret, '' and not str.eq member_argc, ''] [
+                    str member_call = emit_call module_fn
+                    str member_type = g_expr_type
+                    str member_addr = g_expr_addr
+                    = parse_postfix_value member_call, member_type, member_addr
+                ]
+                str unresolved = str.concat 'unknown function in module: ', name
+                fail_prev unresolved
+                if [str.eq g_kind, 'lb'] [ skip_block 0 ]
+                g_expr_type = 'int'
+                g_expr_addr = ''
+                = '0'
+            ]
+        ]
+
+        str unknown = str.concat 'unknown variable or function: ', name
+        fail_prev unknown
+        g_expr_type = 'int'
+        g_expr_addr = ''
+        = '0'
+    ]
+    fatal 'expected expression'
+    g_expr_type = 'int'
+    g_expr_addr = ''
+    = '0'
+]

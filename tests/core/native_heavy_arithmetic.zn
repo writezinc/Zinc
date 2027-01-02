@@ -1,0 +1,24 @@
+fn main [] int [
+    int value = 1
+    value = value mul 3 add 7
+    value = value sub 5 mul 11
+    value = value add 13 sub 9
+    value = value mul 17 add 19
+    value = value sub 23 mul 29
+    value = value add 31 sub 37
+    value = value mul 41 add 43
+    value = value sub 47 mul 53
+    value = value add 59 sub 61
+    value = value mul 67 add 71
+    value = value sub 73 mul 79
+    value = value add 83 sub 89
+    value = value mul 97 add 101
+    value = value sub 103 mul 107
+    value = value add 109 sub 113
+    value = value mul 127 add 131
+    value = value sub 137 mul 139
+    value = value add 149 sub 151
+    value = value mul 157 add 163
+    value = value sub 167 mul 173
+    = value mod 256
+]

@@ -1,0 +1,7 @@
+[package]
+name = "client-right"
+version = "1.0.0"
+entry = "src/main.zn"
+
+[dependencies]
+shared = { path = "../shared-right" }

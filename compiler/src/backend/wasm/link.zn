@@ -1,0 +1,530 @@
+# Final link: runtime functions, program functions and imports -> one function index space.
+#
+# Function imports come first in a module, so importing anything for the program moves
+# every runtime function. Code is therefore emitted with virtual function indices and
+# rewritten here in one pass over the instructions. The same pass finds which functions
+# are reachable from _start, and everything else is left out.
+#
+# Virtual indices: the runtime's own imports and functions keep their numbers, program
+# functions follow, and imports of the program start at 1000000.
+
+int g_wl_import_count = 0
+str g_wl_import_map = ''
+str g_wl_import_names = ''
+ptr int g_wl_import_type = null
+int g_wl_import_capacity = 0
+
+# Runtime functions: type index and code range, by position in the function section.
+ptr int g_wl_rt_type = null
+ptr int g_wl_rt_start = null
+ptr int g_wl_rt_end = null
+
+# By dense position: runtime, program, then program imports. 0 = unused.
+int g_wl_total = 0
+ptr int g_wl_used = null
+ptr int g_wl_final = null
+ptr int g_wl_queue = null
+int g_wl_queued = 0
+int g_wl_uses_table = 0
+
+fn wl_import_base [int unused] int [ = 1000000 ]
+
+fn wl_runtime_total [int unused] int [ = g_wasm_rt_func_imports add g_wasm_rt_funcs ]
+
+# Virtual index of function name in import module env with a signature like 'if>l'.
+fn wl_import [str name, str signature] int [
+    str key = str.concat name, str.concat ':', signature
+    str found = map_get g_wl_import_map, key
+    if [not str.eq found, ''] [ = wl_import_base 0 add wasm_int found ]
+    if [g_wl_import_count ge g_wl_import_capacity] [
+        int next = g_wl_import_capacity mul 2
+        if [next lt 16] [ next = 16 ]
+        if [g_wl_import_type] [ g_wl_import_type = sys.realloc g_wl_import_type, next ]
+        else [ g_wl_import_type = sys.alloc next ]
+        if [not g_wl_import_type] [ = fatal 'could not allocate wasm imports' ]
+        g_wl_import_capacity = next
+    ]
+    int k = g_wl_import_count
+    g_wl_import_type[k] = wasm_type_index signature
+    g_wl_import_count = k add 1
+    g_wl_import_map = map_put g_wl_import_map, key, int.str k
+    g_wl_import_names = str.concat g_wl_import_names, name
+    g_wl_import_names = str.concat g_wl_import_names, str.chr 10
+    = wl_import_base 0 add k
+]
+
+fn wl_read_runtime_types [int unused] int [
+    g_wl_rt_type = ws_ints g_wasm_rt_funcs, 0
+    g_wr_pos = g_wasm_sec_start[3]
+    int count = wr_u32 g_wasm_rt
+    int i = 0
+    while [i lt count] [
+        g_wl_rt_type[i] = wr_u32 g_wasm_rt
+        i = i add 1
+    ]
+    = 0
+]
+
+fn wl_type_text [int count] str [
+    str text = ''
+    int i = 0
+    while [i lt count] [
+        int code = bytes.at g_wasm_rt, g_wr_pos
+        g_wr_pos = g_wr_pos add 1
+        str letter = '?'
+        if [code eq 127] [ letter = 'i' ]
+        if [code eq 126] [ letter = 'l' ]
+        if [code eq 124] [ letter = 'f' ]
+        text = str.concat text, letter
+        i = i add 1
+    ]
+    = text
+]
+
+# Signature of a function defined by the runtime, like 'if>l'.
+fn wl_runtime_signature [int index] str [
+    int at = index sub g_wasm_rt_func_imports
+    int wanted = g_wl_rt_type[at]
+    g_wr_pos = g_wasm_sec_start[1]
+    wr_u32 g_wasm_rt
+    int i = 0
+    while [1] [
+        g_wr_pos = g_wr_pos add 1
+        int params = wr_u32 g_wasm_rt
+        str left = wl_type_text params
+        int results = wr_u32 g_wasm_rt
+        str right = wl_type_text results
+        if [i eq wanted] [ = str.concat left, str.concat '>', right ]
+        i = i add 1
+    ]
+    = ''
+]
+
+# ---- Walking code -----------------------------------------------------------------------------
+
+fn wl_dense [int virtual] int [
+    if [virtual lt wl_import_base 0] [ = virtual ]
+    = virtual sub wl_import_base 0 add wl_runtime_total 0 add g_wasm_fn_count
+]
+
+fn wl_mark [int virtual] int [
+    int at = wl_dense virtual
+    if [at lt 0 or at ge g_wl_total] [ = wasm_reject 'internal error: call target out of range' ]
+    if [g_wl_used[at]] [ = 0 ]
+    g_wl_used[at] = 1
+    g_wl_queue[g_wl_queued] = at
+    g_wl_queued = g_wl_queued add 1
+    = 1
+]
+
+fn wl_skip_leb [bytes code] int [
+    while [bytes.at code, g_wr_pos ge 128] [ g_wr_pos = g_wr_pos add 1 ]
+    g_wr_pos = g_wr_pos add 1
+    = 0
+]
+
+fn wl_skip_lebs [bytes code, int count] int [
+    int i = 0
+    while [i lt count] [
+        wl_skip_leb code
+        i = i add 1
+    ]
+    = 0
+]
+
+# Skip the immediates of one instruction other than call and ref.func.
+fn wl_skip_operands [bytes code, int op] int [
+    # Numeric instructions, and the control instructions without operands.
+    if [op ge 69 and op le 196] [ = 0 ]
+    if [op le 1 or op eq 5 or op eq 11 or op eq 15 or op eq 26 or op eq 27 or op eq 209] [ = 0 ]
+    if [op ge 40 and op le 62] [ = wl_skip_lebs code, 2 ]
+    if [op ge 32 and op le 38] [ = wl_skip_leb code ]
+    # Block types, branches, constants, memory.size and memory.grow, ref.null.
+    if [op ge 2 and op le 4 or op eq 12 or op eq 13 or op eq 65 or op eq 66 or op eq 63 or op eq 64 or op eq 208] [ = wl_skip_leb code ]
+    if [op eq 14] [
+        int targets = wr_u32 code
+        = wl_skip_lebs code, [targets add 1]
+    ]
+    if [op eq 17] [
+        g_wl_uses_table = 1
+        = wl_skip_lebs code, 2
+    ]
+    if [op eq 28] [
+        int types = wr_u32 code
+        = wl_skip_lebs code, types
+    ]
+    if [op eq 67] [
+        g_wr_pos = g_wr_pos add 4
+        = 0
+    ]
+    if [op eq 68] [
+        g_wr_pos = g_wr_pos add 8
+        = 0
+    ]
+    if [op eq 252] [
+        int sub_op = wr_u32 code
+        if [sub_op le 7] [ = 0 ]
+        if [sub_op eq 9 or sub_op eq 11] [ = wl_skip_leb code ]
+        if [sub_op eq 8 or sub_op eq 10] [ = wl_skip_lebs code, 2 ]
+    ]
+    str msg = str.concat 'unsupported instruction in linked code: ', int.str op
+    = wasm_reject msg
+]
+
+# Visit the function body code[start, stop). With out below zero its callees are marked;
+# otherwise the body is appended to out with final function indices.
+fn wl_walk [bytes code, int start, int stop, int out] int [
+    g_wr_pos = start
+    int groups = wr_u32 code
+    int g = 0
+    while [g lt groups] [
+        wl_skip_leb code
+        g_wr_pos = g_wr_pos add 1
+        g = g add 1
+    ]
+    int copied = start
+    while [g_wr_pos lt stop and g_fatal_error eq 0] [
+        int op = bytes.at code, g_wr_pos
+        g_wr_pos = g_wr_pos add 1
+        if [op eq 16 or op eq 210] [
+            int operand = g_wr_pos
+            int target = wr_u32 code
+            if [out lt 0] [ wl_mark target ]
+            else [
+                wb_append_range out, code, copied, operand
+                wb_u32 out, g_wl_final[wl_dense target]
+                copied = g_wr_pos
+            ]
+        ]
+        else [ wl_skip_operands code, op ]
+    ]
+    if [out ge 0] [ wb_append_range out, code, copied, stop ]
+    = 0
+]
+
+# Body of a runtime or program function, by dense position.
+fn wl_walk_function [int at, int out] int [
+    if [at lt g_wasm_rt_func_imports] [ = 0 ]
+    int runtime = at sub g_wasm_rt_func_imports
+    if [runtime lt g_wasm_rt_funcs] [ = wl_walk g_wasm_rt, g_wl_rt_start[runtime], g_wl_rt_end[runtime], out ]
+    int k = at sub wl_runtime_total 0
+    if [k ge g_wasm_fn_count] [ = 0 ]
+    int body = g_wasm_fn_body[k]
+    = wl_walk g_wb_data[body], 0, g_wb_len[body], out
+]
+
+# ---- Element section --------------------------------------------------------------------------
+
+# The runtime calls a few functions through its table (stdio). Mark or rewrite them.
+fn wl_elements [int out] int [
+    if [g_wasm_sec_end[9] eq 0] [ = 0 ]
+    g_wr_pos = g_wasm_sec_start[9]
+    int start = g_wr_pos
+    int segments = wr_u32 g_wasm_rt
+    int s = 0
+    while [s lt segments] [
+        # Only the plain form: table 0, an i32.const offset, a list of functions.
+        int flags = bytes.at g_wasm_rt, g_wr_pos
+        int constant = bytes.at g_wasm_rt, [g_wr_pos add 1]
+        if [flags ne 0 or constant ne 65] [ = wasm_reject 'unsupported element segment in the runtime module' ]
+        g_wr_pos = g_wr_pos add 2
+        wl_skip_leb g_wasm_rt
+        g_wr_pos = g_wr_pos add 1
+        int count = wr_u32 g_wasm_rt
+        if [out ge 0] [ wb_append_range out, g_wasm_rt, start, g_wr_pos ]
+        int i = 0
+        while [i lt count] [
+            int target = wr_u32 g_wasm_rt
+            if [out lt 0] [ wl_mark target ] else [ wb_u32 out, g_wl_final[wl_dense target] ]
+            i = i add 1
+        ]
+        start = g_wr_pos
+        s = s add 1
+    ]
+    = 0
+]
+
+# ---- Linking ----------------------------------------------------------------------------------
+
+fn wl_read_runtime_code [int unused] int [
+    g_wl_rt_start = ws_ints g_wasm_rt_funcs, 0
+    g_wl_rt_end = ws_ints g_wasm_rt_funcs, 0
+    g_wr_pos = g_wasm_sec_start[10]
+    wr_u32 g_wasm_rt
+    int i = 0
+    while [i lt g_wasm_rt_funcs] [
+        int size = wr_u32 g_wasm_rt
+        g_wl_rt_start[i] = g_wr_pos
+        g_wl_rt_end[i] = g_wr_pos add size
+        g_wr_pos = g_wr_pos add size
+        i = i add 1
+    ]
+    = 0
+]
+
+# Mark everything reachable from the exported functions and number it.
+fn wl_resolve [int start_function] int [
+    wl_read_runtime_code 0
+    g_wl_total = wl_runtime_total 0 add g_wasm_fn_count add g_wl_import_count
+    g_wl_used = ws_ints g_wl_total, 0
+    g_wl_final = ws_ints g_wl_total, 0
+    g_wl_queue = ws_ints g_wl_total, 0
+    g_wl_queued = 0
+    g_wl_uses_table = 0
+    wl_mark start_function
+    wl_mark wasm_need_runtime 'zinc.malloc'
+    int e = 0
+    while [e lt g_wasm_export_count] [
+        wl_mark wasm_fn_index [ir_list_line g_wasm_export_names, e]
+        e = e add 1
+    ]
+    int next = 0
+    int table_done = 0
+    while [next lt g_wl_queued and g_fatal_error eq 0] [
+        wl_walk_function g_wl_queue[next], [0 sub 1]
+        next = next add 1
+        if [g_wl_uses_table and table_done eq 0] [
+            table_done = 1
+            wl_elements [0 sub 1]
+        ]
+    ]
+    # Final order: runtime imports, program imports, runtime functions, program functions.
+    int number = 0
+    int first_import = wl_runtime_total 0 add g_wasm_fn_count
+    number = wl_number 0, g_wasm_rt_func_imports, number
+    number = wl_number first_import, g_wl_total, number
+    = wl_number g_wasm_rt_func_imports, first_import, number
+]
+
+fn wl_number [int from, int to, int first] int [
+    int number = first
+    int i = from
+    while [i lt to] [
+        if [g_wl_used[i]] [
+            g_wl_final[i] = number
+            number = number add 1
+        ]
+        i = i add 1
+    ]
+    = number
+]
+
+fn wl_write_imports [int out] int [
+    int first_import = wl_runtime_total 0 add g_wasm_fn_count
+    int body = wb_new 256
+    int count = 0
+    int i = 0
+    if [g_wasm_rt_func_imports gt 0] [
+        g_wr_pos = g_wasm_sec_start[2]
+        wr_u32 g_wasm_rt
+    ]
+    while [i lt g_wasm_rt_func_imports] [
+        int start = g_wr_pos
+        int name = 0
+        while [name lt 2] [
+            int size = wr_u32 g_wasm_rt
+            g_wr_pos = g_wr_pos add size
+            name = name add 1
+        ]
+        g_wr_pos = g_wr_pos add 1
+        wl_skip_leb g_wasm_rt
+        if [g_wl_used[i]] [
+            wb_append_range body, g_wasm_rt, start, g_wr_pos
+            count = count add 1
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt g_wl_import_count] [
+        if [g_wl_used[first_import add i]] [
+            wb_name body, 'env'
+            wb_name body, ir_list_line g_wl_import_names, i
+            wb_byte body, 0
+            wb_u32 body, g_wl_import_type[i]
+            count = count add 1
+        ]
+        i = i add 1
+    ]
+    if [count eq 0] [ = 0 ]
+    int section = wb_new [wb_len body add 8]
+    wb_u32 section, count
+    wb_append section, body
+    = wb_section out, 2, section
+]
+
+fn wl_write_functions [int out] int [
+    int first_import = wl_runtime_total 0 add g_wasm_fn_count
+    int body = wb_new 256
+    int count = 0
+    int i = g_wasm_rt_func_imports
+    while [i lt first_import] [
+        if [g_wl_used[i]] [ count = count add 1 ]
+        i = i add 1
+    ]
+    wb_u32 body, count
+    i = g_wasm_rt_func_imports
+    while [i lt first_import] [
+        if [g_wl_used[i]] [
+            int k = i sub g_wasm_rt_func_imports
+            if [k lt g_wasm_rt_funcs] [ wb_u32 body, g_wl_rt_type[k] ]
+            else [
+                k = k sub g_wasm_rt_funcs
+                wb_u32 body, g_wasm_fn_type[k]
+            ]
+        ]
+        i = i add 1
+    ]
+    = wb_section out, 3, body
+]
+
+fn wl_write_code [int out] int [
+    int first_import = wl_runtime_total 0 add g_wasm_fn_count
+    int count = 0
+    int i = g_wasm_rt_func_imports
+    while [i lt first_import] [
+        if [g_wl_used[i]] [ count = count add 1 ]
+        i = i add 1
+    ]
+    int section = wb_new 65536
+    wb_u32 section, count
+    int body = wb_new 4096
+    i = g_wasm_rt_func_imports
+    while [i lt first_import and g_fatal_error eq 0] [
+        if [g_wl_used[i]] [
+            g_wb_len[body] = 0
+            wl_walk_function i, body
+            wb_u32 section, wb_len body
+            wb_append section, body
+        ]
+        i = i add 1
+    ]
+    = wb_section out, 10, section
+]
+
+fn wl_write_elements [int out] int [
+    if [g_wl_uses_table eq 0 or g_wasm_sec_end[9] eq 0] [ = 0 ]
+    int body = wb_new 64
+    wl_elements body
+    = wb_section out, 9, body
+]
+
+# ---- Data section -----------------------------------------------------------------------------
+
+# Address of an exported data symbol of the runtime, or -1.
+fn wl_data_address [str name] int [
+    str found = map_get g_wasm_data_exports, name
+    if [str.eq found, ''] [ = 0 sub 1 ]
+    int wanted = wasm_int found
+    g_wr_pos = g_wasm_sec_start[6]
+    wr_u32 g_wasm_rt
+    int i = 0
+    while [i lt wanted] [
+        # Type, mutability, i32.const address, end.
+        g_wr_pos = g_wr_pos add 3
+        wl_skip_leb g_wasm_rt
+        g_wr_pos = g_wr_pos add 1
+        i = i add 1
+    ]
+    g_wr_pos = g_wr_pos add 3
+    = wr_u32 g_wasm_rt
+]
+
+fn wl_c_function_used [str name] int [
+    str found = map_get g_wasm_c_exports, name
+    # Without the name nothing is known, so assume that it is used.
+    if [str.eq found, ''] [ = 1 ]
+    = g_wl_used[wasm_int found]
+]
+
+# Lookup tables of the C math library take about 13 KB. True for the address of one that
+# no linked function reads. tools/wasm/build-runtime.sh checks this list of readers.
+fn wl_unused_table [int address] int [
+    if [address eq wl_data_address '__exp_data'] [ = not wl_c_function_used 'exp' and not wl_c_function_used 'exp2' and not wl_c_function_used 'pow' ]
+    if [address eq wl_data_address '__pow_log_data'] [ = not wl_c_function_used 'pow' ]
+    if [address eq wl_data_address '__log_data'] [ = not wl_c_function_used 'log' ]
+    if [address eq wl_data_address '__log2_data'] [ = not wl_c_function_used 'log2' ]
+    = 0
+]
+
+# Write the body of the data section and return the number of segments. The program's
+# string literals are segment 0, which _start copies to the heap.
+fn wl_write_data [int out] int [
+    int kept = wb_new 1024
+    int count = 1
+    int at = g_wasm_sec_start[11]
+    int i = 0
+    if [g_wasm_rt_data gt 0] [
+        g_wr_pos = at
+        wr_u32 g_wasm_rt
+        at = g_wr_pos
+    ]
+    while [i lt g_wasm_rt_data] [
+        # Only the plain form: memory 0 at an i32.const address.
+        int flags = bytes.at g_wasm_rt, at
+        int constant = bytes.at g_wasm_rt, [at add 1]
+        if [flags ne 0 or constant ne 65] [
+            wasm_reject 'unsupported data segment in the runtime module'
+            = 0
+        ]
+        g_wr_pos = at add 2
+        int address = wr_u32 g_wasm_rt
+        g_wr_pos = g_wr_pos add 1
+        int size = wr_u32 g_wasm_rt
+        int stop = g_wr_pos add size
+        if [wl_unused_table address eq 0] [
+            wb_append_range kept, g_wasm_rt, at, stop
+            count = count add 1
+        ]
+        at = stop
+        i = i add 1
+    ]
+    wb_u32 out, count
+    wb_byte out, 1
+    wb_u32 out, wb_len g_wasm_strings
+    wb_append out, g_wasm_strings
+    wb_append out, kept
+    = count
+]
+
+# C stdio refers to its read function through the table, and that function calls read, so
+# nearly every module imports fd_read. An empty custom section zinc.no-input tells hosts that nothing calls it.
+fn wl_write_input_note [int out] int [
+    if [g_wl_used[wasm_need_runtime 'zinc_read_line']] [ = 0 ]
+    if [wl_c_function_used 'getchar' or wl_c_function_used 'fgetc' or wl_c_function_used 'fgets'] [ = 0 ]
+    if [wl_c_function_used 'fread' or g_wasm_calls_read] [ = 0 ]
+    int body = wb_new 16
+    wb_name body, 'zinc.no-input'
+    = wb_section out, 0, body
+]
+
+# A positive number from the environment, or fallback when it is unset or out of range.
+fn wl_setting [str name, int fallback, int most] int [
+    str text = process.env name
+    if [not text] [ = fallback ]
+    int value = wasm_int text
+    if [str.len text gt 7 or value lt 1 or value gt most] [
+        str msg = str.concat name, ' must be between 1 and '
+        = wasm_reject str.concat msg, int.str most
+    ]
+    = value
+]
+
+# The runtime's memory, with ZINC_WASM_MEMORY_MB as its maximum when that is set.
+fn wl_write_memory [int out] int [
+    g_wr_pos = g_wasm_sec_start[5]
+    int memories = wr_u32 g_wasm_rt
+    int flags = wr_u32 g_wasm_rt
+    int least = wr_u32 g_wasm_rt
+    int most = 1024
+    if [flags eq 1] [ most = wr_u32 g_wasm_rt ]
+    if [memories ne 1 or flags gt 1] [ = wasm_reject 'unsupported memory in the runtime module' ]
+    int megabytes = wl_setting 'ZINC_WASM_MEMORY_MB', [most div 16], 2048
+    most = megabytes mul 16
+    if [most lt least] [ = wasm_reject 'ZINC_WASM_MEMORY_MB is smaller than the runtime needs' ]
+    int body = wb_new 16
+    wb_u32 body, 1
+    wb_byte body, 1
+    wb_u32 body, least
+    wb_u32 body, most
+    = wb_section out, 5, body
+]

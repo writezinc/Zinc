@@ -1,0 +1,5 @@
+use './modules/alias_name_collision.zn' as math only [add as sum, sum]
+
+fn main [] int [
+    = math.sum [1]
+]

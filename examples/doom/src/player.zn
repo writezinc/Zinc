@@ -1,0 +1,628 @@
+# The player: moving, looking, weapons, and picking things up.
+use './num.zn' as num
+use './level.zn' as level
+use './things.zn' as th
+use './move.zn' as move
+use './combat.zn' as combat
+use './world.zn' as world
+
+# What the player is asking for this tic. The program fills these in from any device.
+pub float in_forward = 0.0
+pub float in_side = 0.0
+pub int in_fire = 0
+pub int in_use = 0
+pub int in_weapon = 0 
+int use_held = 0
+
+pub float eye = 41.0
+float eye_drop = 0.0
+pub float view_z = 0.0
+pub float old_view_z = 0.0
+pub float bob = 0.0
+int clock = 0
+
+# ---- Weapons ---------------------------------------------------------------------------------
+# Tics are letters, a = 1. Bit n of `fire` set: step n shoots.
+struct Gun [
+    str spr
+    str ready
+    str shoot
+    str tics
+    int fire
+    str flash_spr
+    str flash
+    int ammo
+    int uses
+]
+ptr Gun guns = null
+
+pub int gun = 1
+int next_gun = 1
+# 0 raising, 1 ready, 2 shooting, 3 lowering
+int mode = 0
+pub float gun_y = 128.0
+pub float gun_x = 0.0
+int at = 0
+int left = 0
+int again = 0
+pub int flash_left = 0
+int flash_at = 0
+int shots = 0
+
+fn add_gun [int n, str spr, str ready, str shoot, str tics, int fire, str flash_spr, str flash, int ammo, int uses] int [
+    guns[n].spr = spr
+    guns[n].ready = ready
+    guns[n].shoot = shoot
+    guns[n].tics = tics
+    guns[n].fire = fire
+    guns[n].flash_spr = flash_spr
+    guns[n].flash = flash
+    guns[n].ammo = ammo
+    guns[n].uses = uses
+    = 0
+]
+
+pub fn define [] int [
+    guns = sys.alloc 9
+    int none = 0 sub 1
+    add_gun 0, 'PUNG', 'A', 'BCDCB', 'ddede', 2, '', '', none, 0
+    add_gun 1, 'PISG', 'A', 'ABCB', 'dfde', 2, 'PISF', 'A', 0, 1
+    add_gun 2, 'SHTG', 'A', 'AABCDCBAA', 'cgeedeecg', 2, 'SHTF', 'AB', 1, 1
+    add_gun 3, 'CHGG', 'A', 'AB', 'dd', 3, 'CHGF', 'AB', 0, 1
+    add_gun 4, 'MISG', 'A', 'BB', 'hl', 2, 'MISF', 'ABCD', 3, 1
+    add_gun 5, 'PLSG', 'A', 'A', 'c', 1, 'PLSF', 'AB', 2, 1
+    add_gun 6, 'BFGG', 'A', 'ABBB', 'tjjt', 4, 'BFGF', 'AB', 2, 40
+    add_gun 7, 'SAWG', 'CD', 'AB', 'dd', 3, '', '', none, 0
+    add_gun 8, 'SHT2', 'A', 'AABCDEFGHA', 'cggggggffe', 2, 'SHT2', 'IJ', 1, 2
+    = 0
+]
+
+pub fn gun_sprite [] str [ = guns[gun].spr ]
+pub fn flash_sprite [] str [ = guns[gun].flash_spr ]
+
+pub fn gun_frame [] int [
+    if [mode eq 2] [ = str.at guns[gun].shoot, at sub 65 ]
+    str r = guns[gun].ready
+    if [str.len r gt 1] [ = str.at r, [[clock shr 2] mod str.len r] sub 65 ]
+    = str.at r, 0 sub 65
+]
+
+pub fn flash_frame [] int [
+    if [flash_left le 0 or str.len guns[gun].flash eq 0] [ = 0 sub 1 ]
+    = str.at guns[gun].flash, [flash_at mod str.len guns[gun].flash] sub 65
+]
+
+pub fn ammo_kind [] int [ = guns[gun].ammo ]
+
+fn loaded [int g] int [
+    int a = guns[g].ammo
+    if [a lt 0] [ = 1 ]
+    if [th.ammo[a] ge guns[g].uses] [ = 1 ]
+    = 0
+]
+
+# The best weapon that still has something to shoot.
+fn best_gun [] int [
+    if [th.owned[5] and loaded 5] [ = 5 ]
+    if [th.owned[8] and loaded 8] [ = 8 ]
+    if [th.owned[3] and loaded 3] [ = 3 ]
+    if [th.owned[2] and loaded 2] [ = 2 ]
+    if [loaded 1] [ = 1 ]
+    if [th.owned[7]] [ = 7 ]
+    if [th.owned[4] and loaded 4] [ = 4 ]
+    if [th.owned[6] and loaded 6] [ = 6 ]
+    = 0
+]
+
+pub fn raise [int g] int [
+    gun = g
+    next_gun = g
+    mode = 0
+    gun_y = 128.0
+    flash_left = 0
+    if [g eq 7] [ th.sound th.player, 'DSSAWUP' ]
+    = 0
+]
+
+# Number keys: 1 swaps fist and chainsaw, 3 swaps the two shotguns.
+fn choose [int slot] int [
+    int g = slot sub 1
+    if [slot eq 1 and th.owned[7] and [gun ne 7 or th.strong eq 0]] [ g = 7 ]
+    if [slot eq 1 and gun eq 7] [ g = 0 ]
+    if [slot eq 3 and th.owned[8] and gun ne 8] [ g = 8 ]
+    if [g lt 0 or g gt 8] [ = 0 ]
+    if [th.owned[g] and loaded g] [ next_gun = g ]
+    = 0
+]
+
+fn begin_shot [] int [
+    if [not loaded gun] [
+        next_gun = best_gun []
+        = 0
+    ]
+    mode = 2
+    at = 0
+    left = tics_at 0
+    combat.alert []
+    if [gun eq 6] [ th.sound th.player, 'DSBFG' ]
+    run_step []
+    = 1
+]
+
+fn tics_at [int i] int [ = str.at guns[gun].tics, i sub 96 ]
+
+fn run_step [] int [
+    if [[[guns[gun].fire shr at] band 1] eq 0] [
+        if [gun eq 8 and at eq 4] [ th.sound th.player, 'DSDBOPN' ]
+        if [gun eq 8 and at eq 6] [ th.sound th.player, 'DSDBLOAD' ]
+        if [gun eq 8 and at eq 8] [ th.sound th.player, 'DSDBCLS' ]
+        = 0
+    ]
+    int p = th.player
+    int a = guns[gun].ammo
+    if [a ge 0] [
+        if [th.ammo[a] lt guns[gun].uses] [ = 0 ]
+        th.ammo[a] = th.ammo[a] sub guns[gun].uses
+    ]
+    flash_left = 7
+    flash_at = at
+    if [gun eq 3] [ flash_left = 4 ]
+    shots = shots add 1
+    if [gun eq 0 or gun eq 7] [
+        flash_left = 0
+        = swing []
+    ]
+    if [gun eq 4] [ combat.fire p, th.m_rocket ]
+    if [gun eq 5] [ combat.fire p, th.m_plasma ]
+    if [gun eq 6] [ combat.fire p, th.m_bfg ]
+    if [gun ge 4 and gun le 6] [ = 0 ]
+
+    float slope = combat.aim_near p, 1024.0
+    float angle = combat.aim_angle
+    int pellets = 1
+    str cue = 'DSPISTOL'
+    if [gun eq 2] [
+        pellets = 7
+        cue = 'DSSHOTGN'
+    ]
+    if [gun eq 8] [
+        pellets = 20
+        cue = 'DSDSHTGN'
+    ]
+    th.sound p, cue
+    int i = 0
+    while [i lt pellets] [
+        int damage = [num.rnd [] mod 3 add 1] mul 5
+        float turned = 0.0
+        float tilted = 0.0
+        # The first shot of a pistol or chaingun flies true.
+        if [pellets gt 1 or again gt 0] [ turned = num.spread [] mul 0.000383 ]
+        if [gun eq 8] [
+            turned = turned mul 2.0
+            tilted = num.spread [] div 2048.0
+        ]
+        combat.bullet p, [angle add turned], [slope add tilted], 2048.0, damage
+        i = i add 1
+    ]
+    = 0
+]
+
+fn swing [] int [
+    int p = th.player
+    int damage = [num.rnd [] mod 10 add 1] mul 2
+    if [gun eq 0 and th.strong] [ damage = damage mul 10 ]
+    float reach = 64.0
+    if [gun eq 7] [ reach = 65.0 ]
+    float angle = th.all[p].angle add num.spread [] mul 0.000383
+    float slope = move.aim p, angle, reach
+    int hit = combat.bullet p, angle, slope, reach, damage
+    if [gun eq 7] [
+        if [hit] [ th.sound p, 'DSSAWHIT' ]
+        else [ th.sound p, 'DSSAWFUL' ]
+    ] else [ if [hit] [ th.sound p, 'DSPUNCH' ] ]
+    if [hit] [ th.all[p].angle = combat.angle_to p, hit ]
+    = 0
+]
+
+fn run_gun [] int [
+    if [flash_left gt 0] [
+        flash_left = flash_left sub 1
+        if [gun ne 3 and flash_left eq 3] [ flash_at = flash_at add 1 ]
+    ]
+    float sway = clock mul num.tau div 64.0
+    gun_x = 0.0
+    if [th.all[th.player].health le 0] [
+        gun_y = num.min 128.0, [gun_y add 6.0]
+        = 0
+    ]
+    if [mode eq 3] [
+        gun_y = gun_y add 6.0
+        if [gun_y ge 128.0] [ raise next_gun ]
+        = 0
+    ]
+    if [mode eq 0] [
+        gun_y = gun_y sub 6.0
+        if [gun_y le 32.0] [
+            gun_y = 32.0
+            mode = 1
+        ]
+        = 0
+    ]
+    if [mode eq 1] [
+        gun_x = bob mul num.cos sway
+        gun_y = 32.0 add bob mul num.abs [num.sin sway]
+        if [next_gun ne gun] [
+            mode = 3
+            = 0
+        ]
+        if [gun eq 7 and clock band 7 eq 0] [ th.sound th.player, 'DSSAWIDL' ]
+        if [in_fire] [
+            gun_y = 32.0
+            gun_x = 0.0
+            begin_shot []
+        ] else [ again = 0 ]
+        = 0
+    ]
+    left = left sub 1
+    if [left gt 0] [ = 0 ]
+    at = at add 1
+    if [at lt str.len guns[gun].shoot] [
+        left = tics_at at
+        run_step []
+        = 0
+    ]
+    mode = 1
+    if [not loaded gun] [ next_gun = best_gun [] ]
+    if [in_fire and next_gun eq gun] [
+        again = again add 1
+        begin_shot []
+    ] else [ again = 0 ]
+    = 0
+]
+
+# ---- Picking things up -------------------------------------------------------------------------
+arr int 4 clip = [10, 4, 20, 1]
+
+fn give_ammo [int kind, int clips, int dropped] int [
+    if [th.ammo[kind] ge th.most[kind]] [ = 0 ]
+    int n = clip[kind] mul clips
+    if [dropped] [ n = num.max_int 1, [n div 2] ]
+    if [th.skill eq 1 or th.skill eq 5] [ n = n mul 2 ]
+    int before = th.ammo[kind]
+    th.ammo[kind] = num.min_int th.most[kind], [before add n]
+    # Running dry leaves the fist out; put a real weapon back.
+    if [before eq 0 and gun eq 0] [ next_gun = best_gun [] ]
+    = 1
+]
+
+fn give_gun [int g, int dropped, str text] int [
+    int a = guns[g].ammo
+    int took = 0
+    if [a ge 0] [ took = give_ammo a, 2, dropped ]
+    if [not th.owned[g]] [
+        th.owned[g] = 1
+        next_gun = g
+        took = 1
+    ]
+    if [took] [
+        th.say text
+        th.sound th.player, 'DSWPNUP'
+    ]
+    = took
+]
+
+fn give_health [int n, int most] int [
+    int p = th.player
+    if [th.all[p].health ge most] [ = 0 ]
+    th.all[p].health = num.min_int most, [th.all[p].health add n]
+    = 1
+]
+
+fn give_key [int color, int kind, str text] int [
+    if [th.keys[color] band kind] [ = 0 ]
+    th.keys[color] = th.keys[color] bor kind
+    th.say text
+    = 1
+]
+
+fn took [int got, str text] int [
+    if [got] [ th.say text ]
+    = got
+]
+
+fn power [str text] int [
+    th.say text
+    th.sound th.player, 'DSGETPOW'
+    = 1
+]
+
+fn collect [int t] int [
+    int id = th.kinds[th.all[t].kind].id
+    int d = th.all[t].dropped
+    int got = 0
+    int quiet = 0
+    if [id eq 2014] [
+        th.all[th.player].health = num.min_int 200, [th.all[th.player].health add 1]
+        got = took 1, 'Picked up a health bonus.'
+    ]
+    if [id eq 2015] [
+        th.armor = num.min_int 200, [th.armor add 1]
+        if [th.armor_kind eq 0] [ th.armor_kind = 1 ]
+        got = took 1, 'Picked up an armor bonus.'
+    ]
+    if [id eq 2011] [ got = took [give_health 10, 100], 'Picked up a stimpack.' ]
+    if [id eq 2012] [ got = took [give_health 25, 100], 'Picked up a medikit.' ]
+    if [id eq 2018 and th.armor lt 100] [
+        th.armor = 100
+        th.armor_kind = 1
+        got = took 1, 'Picked up the armor.'
+    ]
+    if [id eq 2019 and th.armor lt 200] [
+        th.armor = 200
+        th.armor_kind = 2
+        got = took 1, 'Picked up the megaarmor!'
+    ]
+    if [id eq 2013] [
+        th.all[th.player].health = num.min_int 200, [th.all[th.player].health add 100]
+        got = power 'Supercharge!'
+        quiet = 1
+    ]
+    if [id eq 83] [
+        th.all[th.player].health = 200
+        th.armor = 200
+        th.armor_kind = 2
+        got = power 'Megasphere!'
+        quiet = 1
+    ]
+    if [id eq 2022] [
+        th.invulnerable = 1050
+        got = power 'Invulnerability!'
+        quiet = 1
+    ]
+    if [id eq 2023] [
+        th.strong = 1
+        give_health 100, 100
+        next_gun = 0
+        got = power 'Berserk!'
+        quiet = 1
+    ]
+    if [id eq 2024] [
+        th.invisible = 2100
+        got = power 'Partial invisibility'
+        quiet = 1
+    ]
+    if [id eq 2025] [
+        th.suited = 2100
+        got = power 'Radiation shielding suit'
+        quiet = 1
+    ]
+    if [id eq 2026 and not th.has_map] [
+        th.has_map = 1
+        got = power 'Computer area map'
+        quiet = 1
+    ]
+    if [id eq 2045] [
+        th.bright_eyes = 4200
+        got = power 'Light amplification visor'
+        quiet = 1
+    ]
+    if [id eq 5] [ got = give_key 0, 1, 'Picked up a blue keycard.' ]
+    if [id eq 40] [ got = give_key 0, 2, 'Picked up a blue skull key.' ]
+    if [id eq 6] [ got = give_key 1, 1, 'Picked up a yellow keycard.' ]
+    if [id eq 39] [ got = give_key 1, 2, 'Picked up a yellow skull key.' ]
+    if [id eq 13] [ got = give_key 2, 1, 'Picked up a red keycard.' ]
+    if [id eq 38] [ got = give_key 2, 2, 'Picked up a red skull key.' ]
+    if [id eq 2007] [ got = took [give_ammo 0, 1, d], 'Picked up a clip.' ]
+    if [id eq 2048] [ got = took [give_ammo 0, 5, 0], 'Picked up a box of bullets.' ]
+    if [id eq 2008] [ got = took [give_ammo 1, 1, 0], 'Picked up 4 shotgun shells.' ]
+    if [id eq 2049] [ got = took [give_ammo 1, 5, 0], 'Picked up a box of shotgun shells.' ]
+    if [id eq 2010] [ got = took [give_ammo 3, 1, 0], 'Picked up a rocket.' ]
+    if [id eq 2046] [ got = took [give_ammo 3, 5, 0], 'Picked up a box of rockets.' ]
+    if [id eq 2047] [ got = took [give_ammo 2, 1, 0], 'Picked up an energy cell.' ]
+    if [id eq 17] [ got = took [give_ammo 2, 5, 0], 'Picked up an energy cell pack.' ]
+    if [id eq 8] [
+        if [not th.backpack] [
+            th.backpack = 1
+            int i = 0
+            while [i lt 4] [
+                th.most[i] = th.most[i] mul 2
+                i = i add 1
+            ]
+        ]
+        give_ammo 0, 1, 0
+        give_ammo 1, 1, 0
+        give_ammo 2, 1, 0
+        give_ammo 3, 1, 0
+        got = took 1, 'Picked up a backpack full of ammo!'
+    ]
+    if [id eq 2001] [ got = give_gun 2, d, 'You got the shotgun!' ]
+    if [id eq 82] [ got = give_gun 8, d, 'You got the super shotgun!' ]
+    if [id eq 2002] [ got = give_gun 3, d, 'You got the chaingun!' ]
+    if [id eq 2003] [ got = give_gun 4, d, 'You got the rocket launcher!' ]
+    if [id eq 2004] [ got = give_gun 5, d, 'You got the plasma gun!' ]
+    if [id eq 2006] [ got = give_gun 6, d, 'You got the BFG9000!  Oh, yes.' ]
+    if [id eq 2005] [ got = give_gun 7, d, 'A chainsaw!  Find some meat!' ]
+    if [not got] [ = 0 ]
+    if [id ge 2001 and id le 2006] [ quiet = 1 ]
+    if [id eq 82] [ quiet = 1 ]
+    if [not quiet] [ th.sound th.player, 'DSITEMUP' ]
+    th.gain_flash = num.min_int 24, [th.gain_flash add 6]
+    if [th.all[t].counts] [ th.items = th.items add 1 ]
+    th.remove t
+    = 1
+]
+
+# ---- Using doors and switches --------------------------------------------------------------------
+fn use_ahead [] int [
+    int p = th.player
+    float x = th.all[p].x
+    float y = th.all[p].y
+    float dx = num.cos th.all[p].angle mul 64.0
+    float dy = num.sin th.all[p].angle mul 64.0
+    float after = 0.0
+    int guard = 0
+    while [guard lt 64] [
+        # The next line along the reach.
+        float best = 2.0
+        int found = 0 sub 1
+        int l = 0
+        while [l lt level.line_count] [
+            float t = move.cross_at l, x, y, dx, dy
+            if [t gt after and t lt best] [
+                best = t
+                found = l
+            ]
+            l = l add 1
+        ]
+        if [found lt 0] [ = 0 ]
+        if [level.lines[found].special ne 0] [
+            if [level.line_side found, x, y eq 0] [ world.press_line found, p ]
+            = 1
+        ]
+        int stops = 0
+        if [level.lines[found].back lt 0] [ stops = 1 ]
+        else [
+            move.gap found
+            if [move.gap_top le move.gap_bottom] [ stops = 1 ]
+        ]
+        if [stops] [
+            th.sound p, 'DSNOWAY'
+            = 0
+        ]
+        after = best
+        guard = guard add 1
+    ]
+    = 0
+]
+
+# ---- Every tic ----------------------------------------------------------------------------------------
+pub fn begin_level [] int [
+    eye = 41.0
+    eye_drop = 0.0
+    bob = 0.0
+    view_z = th.all[th.player].z add eye
+    old_view_z = view_z
+    in_weapon = 0
+    raise gun
+    = 0
+]
+
+# Called when a step up or down should be smoothed out.
+pub fn stepped [float rise] int [
+    eye = eye sub rise
+    if [eye lt 20.0] [ eye = 20.0 ]
+    eye_drop = [41.0 sub eye] div 8.0
+    = 0
+]
+
+fn count_down [int n] int [
+    if [n gt 0] [ = n sub 1 ]
+    = 0
+]
+
+pub fn think [] int [
+    int p = th.player
+    clock = clock add 1
+    old_view_z = view_z
+    th.hurt_flash = count_down th.hurt_flash
+    th.gain_flash = count_down th.gain_flash
+    th.message_tics = count_down th.message_tics
+    th.invulnerable = count_down th.invulnerable
+    th.invisible = count_down th.invisible
+    th.suited = count_down th.suited
+    th.bright_eyes = count_down th.bright_eyes
+
+    if [th.all[p].health le 0] [
+        eye = num.max 6.0, [eye sub 1.0]
+        view_z = th.all[p].z add eye
+        int k = th.killer
+        if [k gt 0 and k ne p and th.all[k].kind ge 0] [
+            float off = num.turn [combat.angle_to p, k], th.all[p].angle
+            if [off gt 0.087] [ off = 0.087 ]
+            if [off lt 0.0 sub 0.087] [ off = 0.0 sub 0.087 ]
+            th.all[p].angle = th.all[p].angle add off
+        ]
+        run_gun []
+        = 0
+    ]
+
+    # Just out of a teleporter: hold still a moment.
+    if [th.all[p].wait gt 0 and th.all[p].wait lt 19] [ th.all[p].wait = th.all[p].wait sub 1 ]
+    else [
+        int grounded = 0
+        if [th.all[p].z le th.all[p].floor or th.ghost] [ grounded = 1 ]
+        if [grounded] [
+            float c = num.cos th.all[p].angle
+            float s = num.sin th.all[p].angle
+            th.all[p].vx = th.all[p].vx add c mul in_forward add s mul in_side
+            th.all[p].vy = th.all[p].vy add s mul in_forward sub c mul in_side
+        ]
+    ]
+    float v = th.all[p].vx mul th.all[p].vx add th.all[p].vy mul th.all[p].vy
+    bob = num.min 16.0, [v div 4.0]
+
+    # Recover from steps and landings.
+    if [eye lt 41.0] [
+        eye_drop = eye_drop add 0.25
+        eye = num.min 41.0, [eye add eye_drop]
+    ] else [ eye_drop = 0.0 ]
+    float wave = num.sin [clock mul num.tau div 20.0]
+    view_z = th.all[p].z add eye add bob mul 0.5 mul wave
+    view_z = num.min view_z, [th.all[p].ceil sub 4.0]
+
+    # Floors that hurt, and secrets.
+    int s = th.all[p].sector
+    int sp = level.sectors[s].special
+    if [sp ne 0 and th.all[p].z le level.sectors[s].floor] [
+        int harm = 0
+        if [sp eq 7] [ harm = 5 ]
+        if [sp eq 5] [ harm = 10 ]
+        if [sp eq 4 or sp eq 16 or sp eq 11] [ harm = 20 ]
+        if [th.suited gt 0 and [harm lt 20 or num.rnd [] ge 5]] [ harm = 0 ]
+        if [harm gt 0 and clock band 31 eq 0] [ combat.hurt p, 0, 0, harm ]
+        if [sp eq 11 and th.all[p].health le 10] [ world.leaving = 1 ]
+        if [sp eq 9] [
+            th.secrets = th.secrets add 1
+            level.sectors[s].special = 0
+            th.say 'You found a secret area!'
+            th.sound p, 'DSGETPOW'
+        ]
+    ]
+
+    if [in_weapon gt 0] [ choose in_weapon ]
+    in_weapon = 0
+    if [in_use] [
+        if [not use_held] [ use_ahead [] ]
+        use_held = 1
+    ] else [ use_held = 0 ]
+    run_gun []
+    = 0
+]
+
+pub fn collect_touched [] int [
+    int i = 0
+    while [i lt move.touched_count] [
+        int t = move.touched[i]
+        if [th.all[t].kind ge 0 and th.kinds[th.all[t].kind].item and th.all[th.player].health gt 0] [
+            float up = th.all[t].z sub th.all[th.player].z
+            if [up le th.all[th.player].height and up ge 0.0 sub 8.0] [ collect t ]
+        ]
+        i = i add 1
+    ]
+    move.touched_count = 0
+    = 0
+]
+
+pub fn switch_gun [int by] int [
+    int g = next_gun
+    int i = 0
+    while [i lt 9] [
+        g = [g add by add 9] mod 9
+        if [th.owned[g] and loaded g] [
+            next_gun = g
+            = 0
+        ]
+        i = i add 1
+    ]
+    = 0
+]

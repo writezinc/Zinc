@@ -1,0 +1,5 @@
+use './modules/facade_duplicate_type.zn' as facade only [Shape]
+
+fn main [] int [
+    = 0
+]

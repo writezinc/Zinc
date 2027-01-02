@@ -1,0 +1,101 @@
+# Ordinary ways of keeping owned data up to date.
+struct Node [
+    # sbc:own
+    str name
+    int score
+    # sbc:own
+    ptr Node next
+]
+
+fn make [str name] ptr Node [
+    ptr Node node = sys.alloc 1
+    node.name = str.slice name, 0, [str.len name]
+    = node
+]
+
+struct Pair [
+    # sbc:own
+    str key
+    # sbc:own
+    str value
+]
+
+# sbc:own
+ptr Node g_stack = null
+
+fn grow_name [ptr Node n] int [
+    str old = n.name
+    n.name = str.concat old, '.'
+    sys.free old
+    = 0
+]
+
+fn set_name [ptr Node n, str name] int [
+    str fresh = str.slice name, 0, [str.len name]
+    sys.free n.name
+    n.name = fresh
+    = 0
+]
+
+fn name_of [ptr Node n] str [ = n.name ]
+
+fn push [ptr Node node] int [
+    node.next = g_stack
+    g_stack = node
+    = 0
+]
+
+fn pop [] ptr Node [
+    ptr Node top = g_stack
+    g_stack = top.next
+    top.next = null
+    = top
+]
+
+fn free_node [ptr Node n] int [
+    sys.free n.name
+    sys.free n
+    = 0
+]
+
+fn remove_named [ptr Node head, str name] int [
+    ptr Node p = head
+    while [p.next] [
+        ptr Node dead = p.next
+        if [str.eq dead.name, name] [
+            p.next = dead.next
+            sys.free dead.name
+            sys.free dead
+        ] else [ p = p.next ]
+    ]
+    = 0
+]
+
+fn main [] int [
+    int i = 0
+    while [i lt 10] [
+        push make int.str i
+        i = i add 1
+    ]
+    grow_name g_stack
+    set_name g_stack, 'top'
+    str first = name_of g_stack
+    io.print first
+    remove_named g_stack, '5'
+    ptr Pair p = sys.alloc 1
+    p[0] = Pair [[str.slice 'k', 0, 1], [str.slice 'v', 0, 1]]
+    str key = p.key
+    str value = p.value
+    p.key = value
+    p.value = key
+    io.print str.concat p.key, p.value
+    sys.free p.key
+    sys.free p.value
+    sys.free p
+    while [g_stack] [
+        ptr Node node = pop []
+        io.print node.name
+        free_node node
+    ]
+    = 0
+]

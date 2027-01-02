@@ -1,0 +1,8 @@
+str title = 'global data'
+ptr int shared = null
+
+fn main [] int [
+    if [not title] [ = 1 ]
+    if [shared] [ = 2 ]
+    = 42
+]

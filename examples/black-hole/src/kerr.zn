@@ -1,0 +1,436 @@
+use './lattice' as space
+use './torus' as gas
+# Boyer-Lindquist coordinates, G = c = M = E = 1. The disk moves
+# toward increasing phi. Negative a means retrograde disk orbits.
+use 'zinc-math' as m
+
+pub float a = 0.0
+pub float inner = 6.0
+pub float horizon = 2.0
+
+pub fn drag [float r] float [
+    = 2.0 mul a div [r mul r mul r add a mul a mul [r add 2.0]]
+]
+
+pub fn omega [float r] float [
+    = 1.0 div [r mul m.sqrt r add a]
+]
+
+pub fn shift [float r, float lambda] float [
+    float x = m.sqrt r
+    float x3 = x mul r
+    = m.sqrt [x3 mul [x3 sub 3.0 mul x add 2.0 mul a]] div [x3 add a sub lambda]
+]
+
+fn stability [float x] float [
+    float r = x mul x
+    = r mul [r sub 6.0] add 8.0 mul a mul x sub 3.0 mul a mul a
+]
+
+pub fn set_spin [float spin] int [
+    a = m.clamp spin, [0.0 sub 0.95], 0.95
+    horizon = 1.0 add m.sqrt [1.0 sub a mul a]
+    float lo = m.sqrt horizon
+    float hi = 3.0
+    int i = 0
+    while [i lt 52] [
+        float x = 0.5 mul [lo add hi]
+        if [stability x lt 0.0] [ lo = x ] else [ hi = x ]
+        i = i add 1
+    ]
+    inner = hi mul hi
+    if [a eq 0.0] [ inner = 6.0 ]
+    = 0
+]
+
+# Page-Thorne integral (E - Omega L) dL in x = sqrt(r), zero ISCO torque.
+pub fn profile [ptr float table] int [
+    float last = m.sqrt inner
+    float integral = 0.0
+    int i = 0
+    table[0] = 0.0
+    while [i lt 6000] [
+        i = i add 1
+        float r = inner add [36.0 sub inner] mul m.to_float i div 6000.0
+        float x = m.sqrt r
+        float mid = [x add last] mul 0.5
+        integral = integral add [x sub last] mul stability mid div [mid mul [mid mul [mid mul mid sub 3.0] add 2.0 mul a]]
+        last = x
+        float f = integral div [r mul r mul [x mul [r sub 3.0] add 2.0 mul a]]
+        table[i] = f mul m.smoothstep [m.min 1.0, [[36.0 sub r] div 10.0]]
+    ]
+    i = 0
+    while [i le 6000] [
+        table[i] = table[i] mul 8726.80510425
+        i = i add 1
+    ]
+    = 0
+]
+
+# dr*/dr = (r^2+a^2)/Delta. Use the same additive constant as at a=0.
+fn tortoise [float r] float [
+    float minus = 2.0 sub horizon
+    float p = horizon mul m.log [[r sub horizon] mul 0.5]
+    float q = minus mul m.log [[r sub minus] mul 0.5]
+    = r add [p sub q] div [horizon sub 1.0]
+]
+
+pub struct Ray [
+    pub float radius
+    pub float delay
+    pub float angle
+    pub float sx
+    pub float sy
+    pub float sz
+]
+
+# Pinhole camera carried by a locally nonrotating observer. Convert
+# its unit local momentum to the E=1 constants used by the integrator.
+pub struct Launch [
+    pub float x
+    pub float y
+    pub float u
+    pub float v
+    pub float energy
+]
+
+# Unit-energy, zero angular momentum rain observer (Carter Q=0).
+# Use advanced Kerr time and azimuth, finite at the future horizon.
+pub struct Rain [
+    pub float r
+    pub float time
+    pub float psi
+]
+
+fn rates [float r, float ci] Rain [
+    float b = r mul r add a mul a
+    float sigma = r mul r add a mul a mul ci mul ci
+    float root = m.sqrt [2.0 mul r mul b]
+    float f = b div [b add root]
+    = Rain [[0.0 sub root] div sigma, [b mul f sub a mul a mul [1.0 sub ci mul ci]] div sigma, a mul [f sub 1.0] div sigma]
+]
+
+pub fn cauchy [] float [
+    = a mul a div horizon
+]
+
+pub fn endpoint_r [] float [
+    = m.min 0.02, [0.25 mul cauchy []]
+]
+
+pub fn playback [float r, float ci] float [
+    if [r ge horizon add 0.75] [ = 1.0 ]
+    Rain velocity = rates r, ci
+    = m.min 0.2, [r div [0.0 sub velocity.r]]
+]
+
+pub fn advance [Rain state, float ci, float dt] Rain [
+    while [dt gt 0.0 and state.r gt endpoint_r []] [
+        float h = m.min dt, 0.005
+        Rain initial = rates state.r, ci
+        # Limit fractional radial change as dr/dtau diverges near the ring.
+        h = m.min h, [0.01 mul state.r div [0.0 sub initial.r]]
+        Rain mid = rates [state.r add h mul 0.5 mul initial.r], ci
+        h = m.min h, [[endpoint_r [] sub state.r] div mid.r]
+        state.r = m.max [endpoint_r []], [state.r add h mul mid.r]
+        if [state.r le [endpoint_r []] mul 1.000000001] [ state.r = endpoint_r [] ]
+        state.time = state.time add h mul mid.time
+        state.psi = state.psi add h mul mid.psi
+        dt = dt sub h
+    ]
+    = state
+]
+
+pub bool falling = false
+float heading_cos = 1.0
+float heading_sin = 0.0
+float azimuth = 0.0
+
+pub fn frame [bool active, float yaw, float psi] int [
+    falling = active
+    heading_cos = m.cos yaw
+    heading_sin = m.sin yaw
+    azimuth = psi
+    = 0
+]
+
+# Local radial boost of the ZAMO tetrad, algebraically cancelling the
+# lapse before evaluation. n is the outward component of a past ray.
+fn rain_launch [float x, float y, float ci, float si, float r] Launch [
+    float b = r mul r add a mul a
+    float sigma = r mul r add a mul a mul ci mul ci
+    float area = b mul b sub a mul a mul [b sub 2.0 mul r] mul si mul si
+    float norm = 1.0 div m.sqrt [r mul r add x mul x add y mul y]
+    float n = [0.0 sub r mul heading_cos add x mul heading_sin] mul norm
+    float az = [x mul heading_cos add r mul heading_sin] mul norm mul m.sqrt [area div sigma]
+    float beta = m.sqrt [2.0 mul r mul b div area]
+    float energy = 1.0 add beta mul n sub 2.0 mul a mul r mul az mul si div area
+    if [energy le 0.000001] [ = Launch [0.0, 0.0, 0.0, 0.0, 0.0] ]
+    float radial = [0.0 sub m.sqrt area] mul [beta add n] div [r mul r mul energy]
+    = Launch [az div energy, y mul norm mul [m.sqrt sigma] div energy, 1.0 div r, radial, energy]
+]
+
+# Select additional quadrature points only. The null solver still
+# decides visibility and frequency shift independently at each point.
+pub fn line_samples [float x, float y, float r, float scale] int [
+    if [r mul heading_cos sub x mul heading_sin le 0.0] [ = 1 ]
+    float az = x mul heading_cos add r mul heading_sin
+    if [m.fabs az gt 0.12 mul r] [ = 1 ]
+    float edge = scale mul 0.5
+    Launch left = rain_launch [x sub edge], y, 0.0, 1.0, r
+    Launch right = rain_launch [x add edge], y, 0.0, 1.0, r
+    float low = m.min left.energy, right.energy
+    float high = m.max left.energy, right.energy
+    if [high le 0.0 or low gt 0.065] [ = 1 ]
+    if [low lt 0.003 and m.fabs y lt 0.20 mul r] [ = 32 ]
+    = 8
+]
+
+pub fn launch [float x, float y, float ci, float si, float r] Launch [
+    if [falling] [ = rain_launch x, y, ci, si, r ]
+    if [r eq 0.0] [ = Launch [x, y, 0.0, 1.0, 1.0] ]
+    float aa = a mul a
+    float r2 = r mul r
+    float sigma = r2 add aa mul ci mul ci
+    float delta = r2 sub 2.0 mul r add aa
+    float area = [r2 add aa] mul [r2 add aa] sub aa mul delta mul si mul si
+    float lapse = m.sqrt [sigma mul delta div area]
+    float omega_local = 2.0 mul a mul r div area
+    float norm = 1.0 div m.sqrt [r2 add x mul x add y mul y]
+    float az = x mul norm mul m.sqrt [area div sigma]
+    float energy = lapse sub omega_local mul az mul si
+    float polar = y mul norm mul m.sqrt sigma
+    float radial = norm mul m.sqrt [sigma mul delta] div [r mul energy]
+    = Launch [az div energy, polar div energy, 1.0 div r, radial, energy]
+]
+
+# Backward Mino time. u=1/r, mu=cos(theta), lambda=Lz/E, q=Carter/E^2.
+# In a frame rotated by the radial part of dphi, the horizontal components
+# X,Y of the radial unit vector satisfy X''=C X, Y''=C Y. This avoids the
+# polar coordinate singularity even for a camera on the spin axis.
+pub fn trace [float x, float y, float ci, float si, bool disk, float step] Ray [
+    = integrate [launch x, y, ci, si, 0.0], ci, si, disk, step
+]
+
+pub fn integrate [Launch start, float ci, float si, bool disk, float step] Ray [
+    # Reset even for a rejected launch. Neighboring pixels, secondary
+    # sky traces and subpixel rays must never share a wire segment.
+    if [space.tracing] [
+        if [step gt 0.1] [ space.reset 0.16 ] else [ space.reset 0.065 ]
+    ]
+    if [start.energy le 0.0] [ = Ray [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] ]
+    float x = start.x
+    float y = start.y
+    float aa = a mul a
+    float lambda = 0.0 sub x mul si
+    float l = x mul x add y mul y sub aa mul ci mul ci
+    float q = l sub lambda mul lambda
+    float k = q add [lambda sub a] mul [lambda sub a]
+    float b = aa sub l
+    # A forbidden radial interval before the nearest possible source
+    # excludes the whole ray. The lattice can extend inside the ISCO.
+    float nearest = inner
+    if [space.tracing] [ nearest = m.min nearest, 2.0 ]
+    if [falling and start.u gt 1.0 div nearest] [
+        float gate = m.min 3.0, nearest
+        if [start.u gt 1.0 div gate and gate mul [gate mul [gate mul gate add b] add 2.0 mul k] lt aa mul q] [
+            = Ray [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        ]
+        if [nearest gt gate and nearest mul [nearest mul [nearest mul nearest add b] add 2.0 mul k] lt aa mul q] [
+            = Ray [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        ]
+    ]
+    if [falling] [
+        # Future-directed light from this exterior must have E-Omega L
+        # positive where it enters the future event horizon.
+        if [start.u ge 1.0 div horizon and a mul lambda ge 2.0 mul horizon] [
+            = Ray [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        ]
+    ]
+    if [falling and start.u mul aa gt horizon and a mul lambda ge 2.0 mul aa div horizon] [
+        = Ray [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ]
+    float h = step div m.sqrt [m.max 16.0, [l add aa]]
+    float horizon_u = 1.0 div horizon
+    float inner_u = 1.0 div inner
+    float third = 1.0 div 3.0
+    float sixth = 1.0 div 6.0
+    float twelfth = 1.0 div 12.0
+    float factorial4 = 1.0 div 24.0
+    float h2 = h mul h
+    float u = start.u
+    float v = start.v
+    float z = ci
+    float w = y mul si
+    float xx = si
+    float yy = 0.0
+    float vx = 0.0 sub y mul ci
+    float vy = x
+    float rot = 0.0
+    float tau = 0.0
+    float sign = 1.0
+    if [falling] [
+        rot = azimuth
+        sign = 0.0 sub 1.0
+    ]
+    # R(r) = r^4 + b r^2 + 2 k r - a^2 Q. In rain mode integrate
+    # u=1/(r+1), so u'^2=u^4 R(1/u-1) is regular even near r=0.
+    float offset = 0.0
+    float constant = 0.0
+    float linear = b
+    float quadratic = 3.0 mul k
+    float cubic = 0.0 sub 2.0 mul aa mul q
+    if [falling] [
+        float scale = 1.0 div [1.0 add u]
+        v = v mul scale mul scale
+        u = u mul scale
+        offset = 1.0
+        constant = 0.0 sub 2.0
+        linear = b add 6.0
+        quadratic = 3.0 mul [k sub b sub 2.0]
+        cubic = 2.0 mul [1.0 add b sub 2.0 mul k sub aa mul q]
+        inner_u = 1.0 div [1.0 add inner]
+    ]
+    float resolution = 1.5
+    if [step gt 0.1] [ resolution = 0.55 ]
+    int n = 0
+    int limit = [20.0 div step] as int
+    # Near the ring the Mino interval grows even for direct sky rays.
+    # Resolve the local angular frequency while the radial motion is slow.
+    bool slow = falling and start.u gt 1.0 and k lt 0.18 and m.fabs b lt 0.7
+    float base = h
+    float wire_cutoff = 1.0 div [2.0 add offset]
+    if [space.tracing] [ limit = limit mul 3 ]
+    if [falling and start.u gt 1.0] [ limit = [80.0 div step] as int ]
+    if [slow] [ limit = [320.0 div step] as int ]
+    while [n lt limit] [
+        if [slow] [
+            h = base mul [1.0 add 2.0 mul m.clamp [[u sub 0.55] mul 4.0], 0.0, 1.0]
+            h2 = h mul h
+        ]
+        # Prevent a radial ray from stepping over the first lattice
+        # wires at the outer fade. Keep the deep Mino step inside r=2.
+        if [space.tracing and u lt 0.5] [
+            h = m.min base, 0.017
+            h2 = h mul h
+        ]
+        # Fourth-order Taylor step for the differentiated Carter potentials.
+        float f = constant add u mul [linear add u mul [quadratic add cubic mul u]]
+        float df = linear add u mul [2.0 mul quadratic add 3.0 mul cubic mul u]
+        float curvature = 2.0 mul quadratic add 6.0 mul cubic mul u
+        float ddf = df mul f add curvature mul v mul v
+        float c = 0.0 sub l sub 2.0 mul aa mul z mul z
+        float dc = 0.0 sub 4.0 mul aa mul z mul w
+        float g = [c add aa] mul z
+        float ddc = 0.0 sub 4.0 mul aa mul [w mul w add z mul g]
+        float g1 = [c add aa] mul w add dc mul z
+        float g2 = [c add aa] mul g add 2.0 mul dc mul w add ddc mul z
+        float s = h
+        float zn = z add h mul [w add h mul [0.5 mul g add h mul [g1 mul sixth add h mul g2 mul factorial4]]]
+        bool crossing = disk and z ne 0.0 and [z mul zn le 0.0] and [z ne zn]
+        if [crossing] [
+            float part = z div [z sub zn]
+            s = h mul part
+            # Correct the linear zero with one Newton step.
+            float err = z add s mul [w add s mul [0.5 mul g add s mul [[c add aa] mul w add dc mul z] mul sixth]]
+            s = m.clamp [s sub err div [w add s mul g]], 0.0, h
+            float test = u add s mul [v add s mul [0.5 mul f add s mul [df mul v mul sixth add s mul ddf mul factorial4]]]
+            if [test le 1.0 div [36.0 add offset] or test ge inner_u] [
+                crossing = false
+                s = h
+            ]
+        ]
+        float un = u add s mul [v add s mul [0.5 mul f add s mul [df mul v mul sixth add s mul ddf mul factorial4]]]
+        # Integrate the exterior fluid along this same null geodesic.
+        # ds is the Mino interval. Subdivide long steps in physical radius.
+        if [gas.tracing and [u lt 0.125 or un lt 0.125] and [u gt 0.032 or un gt 0.032]] [
+            float near = m.max 0.032, [m.min u, un]
+            int slices = m.clamp_int [[m.ceil [s div [near mul near] mul resolution]] as int], 1, 64
+            float ds = s div m.to_float slices
+            int sample = 0
+            while [sample lt slices] [
+                float p0 = ds mul [m.to_float sample add 0.5]
+                float inv = u add p0 mul [v add p0 mul [0.5 mul f add p0 mul df mul v mul sixth]]
+                if [inv gt 0.032 and inv lt 0.125] [
+                    float mu = z add p0 mul [w add p0 mul [0.5 mul g add p0 mul g1 mul sixth]]
+                    gas.segment [1.0 div inv sub offset], mu, lambda, start.energy, ds
+                ]
+                sample = sample add 1
+            ]
+        ]
+        if [falling] [
+            if [un ge 1.0] [ break ]
+            if [un le 0.0] [
+                s = u mul [1.0 add u mul [1.0 add u mul [1.0 sub b mul sixth]]]
+            ]
+        ] else [
+            if [un ge horizon_u] [ break ]
+            if [un le 0.0] [ s = u sub b mul u mul u mul u mul sixth ]
+        ]
+        float s2 = s mul s
+        float j = c mul c add ddc
+        float p = 1.0 add s2 mul [0.5 mul c add s mul [dc mul sixth add s mul j mul factorial4]]
+        float t = s mul [1.0 add s2 mul [c mul sixth add s mul dc mul twelfth]]
+        float xn = p mul xx add t mul vx
+        float yn = p mul yy add t mul vy
+        # Integrate azimuthal dragging and the regular part of flight
+        # time at the midpoint. Switch t +/- r* at closest approach.
+        float um = u add 0.5 mul s mul v add 0.125 mul s2 mul f
+        float d = 1.0 sub 2.0 mul um add aa mul um mul um
+        float vm = v add 0.5 mul s mul f add 0.125 mul s2 mul df mul v
+        float initial_phi = rot
+        float den = 1.0 add a mul [a sub lambda] mul um mul um add sign mul vm
+        if [falling] [
+            den = den sub um mul [2.0 sub um]
+            d = [1.0 sub um] mul [1.0 sub um] add aa mul um mul um
+            # Rationalized ingoing azimuth derivative. The past-directed
+            # ray may start inside r+ and travel out into the exterior.
+            if [den le 0.0000001] [ break ]
+            rot = rot add s mul a mul [1.0 sub k mul um mul um div den]
+        ] else [ rot = rot sub s mul a mul um mul [2.0 sub a mul lambda mul um] div d ]
+        if [space.tracing and [u lt wire_cutoff or un lt wire_cutoff] and u gt 0.018 and un gt 0.018 and [u gt 0.039 or un gt 0.039]] [
+            if [crossing] [ zn = 0.0 ]
+            space.segment [1.0 div u sub offset], xx, yy, z, initial_phi, [1.0 div un sub offset], xn, yn, zn, rot, a, horizon, falling
+        ]
+        if [not falling] [ d = 1.0 add aa mul um mul um ]
+        if [crossing] [
+            float radius = 1.0 div un sub offset
+            float zm = z add 0.5 mul s mul w
+            tau = tau add s mul [d mul k div den add a mul lambda sub aa mul [1.0 sub zm mul zm]]
+            if [falling] [
+                float minus = 2.0 sub horizon
+                rot = rot sub a mul [m.log [[radius sub horizon] div [radius sub minus]]] div [horizon sub minus]
+            ]
+            = Ray [radius, tau sub sign mul [tortoise radius], rot add [m.atan2 yn, xn], 0.0, 0.0, 0.0]
+        ]
+        if [un le 0.0] [
+            float co = m.cos rot
+            float sn = m.sin rot
+            float end_z = z add s mul [w add s mul [0.5 mul g add s mul [[c add aa] mul w add dc mul z] mul sixth]]
+            = Ray [0.0, 0.0, 0.0, xn mul co sub yn mul sn, yn mul co add xn mul sn, end_z]
+        ]
+        if [disk] [
+            float zm = z add 0.5 mul h mul w
+            tau = tau add h mul [d mul k div den add a mul lambda sub aa mul [1.0 sub zm mul zm]]
+        ]
+        float d3c = 0.0 sub 4.0 mul aa mul [3.0 mul w mul g add z mul g1]
+        float dp = h mul [c add h mul [0.5 mul dc add h mul [j mul sixth add h mul [d3c add 4.0 mul c mul dc] mul factorial4]]]
+        float dt = 1.0 add h2 mul [0.5 mul c add h mul [dc mul third add h mul [j add 2.0 mul ddc] mul factorial4]]
+        vx = dp mul xx add dt mul vx
+        vy = dp mul yy add dt mul vy
+        xx = xn
+        yy = yn
+        float g3 = [c add aa] mul g1 add 3.0 mul [dc mul g add ddc mul w] add d3c mul z
+        w = w add h mul [g add h mul [0.5 mul g1 add h mul [g2 mul sixth add h mul g3 mul factorial4]]]
+        z = zn
+        float d3f = df mul df mul v add 3.0 mul curvature mul v mul f add 6.0 mul cubic mul v mul v mul v
+        u = un
+        v = v add h mul [f add h mul [0.5 mul df mul v add h mul [ddf mul sixth add h mul d3f mul factorial4]]]
+        if [disk and sign gt 0.0 and v lt 0.0] [
+            sign = 0.0 sub 1.0
+            tau = tau sub 2.0 mul tortoise [1.0 div u]
+        ]
+        n = n add 1
+    ]
+    = Ray [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+]

@@ -1,0 +1,179 @@
+# Whole-program ELF64 ET_REL. Internal calls are already resolved. Only main
+# is exported. Symbol 1 is the local data section and 2 is main.
+bool g_native_emit_object = false
+bool g_native_runtime = false
+
+# Private runtime ABI: zn_ functions take integer or pointer arguments
+# and return one integer or pointer. Their indices share the import table.
+struct RuntimeExport [
+    str name
+    int index
+    int offset
+    ptr RuntimeExport next
+]
+ptr RuntimeExport g_runtime_exports = null
+
+struct NativeRelocation [
+    int offset
+    int kind
+    int symbol
+    int addend
+    str name
+    ptr NativeRelocation next
+]
+ptr NativeRelocation g_native_relocations = null
+int g_native_text_count = 0
+int g_native_pointer_count = 0
+int g_native_symbols = 3
+int g_native_names = 6
+
+fn native_runtime_export [str name, int offset] int [
+    ptr RuntimeExport item = sys.alloc 1
+    if [not item] [ = native_reject 'cannot allocate runtime export' ]
+    str copy = str.slice name, 0, str.len name
+    if [not copy or str.len name ge [2147483647 sub g_native_names]] [ = native_reject 'runtime symbol table overflow' ]
+    item[0] = RuntimeExport [copy, g_native_symbols, offset, g_runtime_exports]
+    g_runtime_exports = item
+    g_native_symbols = g_native_symbols add 1
+    g_native_names = g_native_names add str.len name add 1
+    = 1
+]
+
+fn native_reloc [int offset, int kind, int addend, str name] int [
+    ptr NativeRelocation item = sys.alloc 1
+    if [not item] [ = native_reject 'cannot allocate ELF relocation' ]
+    int symbol = 1
+    str first = ''
+    if [str.len name] [
+        # Index each external symbol once, even for thousands of calls.
+        str found = fn_index_get 10, name
+        if [str.eq found, ''] [
+            symbol = g_native_symbols
+            g_native_symbols = symbol add 1
+            fn_index_put 10, name, int.str symbol
+            first = str.slice name, 0, str.len name
+            if [not first or str.len name ge [2147483647 sub g_native_names]] [ = native_reject 'ELF symbol table overflow' ]
+            g_native_names = g_native_names add str.len name add 1
+        ] else [ symbol = native_decimal found ]
+        sys.free found
+    ]
+    if [kind eq 1] [ g_native_pointer_count = g_native_pointer_count add 1 ]
+    else [ g_native_text_count = g_native_text_count add 1 ]
+    item[0] = NativeRelocation [offset, kind, symbol, addend, first, g_native_relocations]
+    g_native_relocations = item
+    = 1
+]
+
+fn native_cc_data [int offset, int pos, bool pointer] int [
+    if [pointer] [ = native_reloc offset, 1, pos, '' ]
+    = native_reloc offset, 2, [pos sub 4], ''
+]
+
+# Each symbol and RELA entry occupies 24 bytes. Bound the complete layout
+# before multiplying or rounding up to the next section alignment.
+fn native_module_object [str output, bytes code, bytes data] int [
+    int n = bytes.len code
+    int m = bytes.len data
+    int room = 2147483647 sub 1024
+    if [n gt room or m gt [room sub n]] [ = native_reject 'ELF section size overflow' ]
+    room = room sub n sub m
+    if [g_native_names gt room] [ = native_reject 'ELF string table overflow' ]
+    int entries = [room sub g_native_names] div 24
+    if [g_native_symbols gt entries or g_native_text_count gt [entries sub g_native_symbols] or g_native_pointer_count gt [entries sub g_native_symbols sub g_native_text_count]] [
+        = native_reject 'ELF relocation table overflow'
+    ]
+    int payload = object_align8 [64 add n]
+    int rt = object_align8 [payload add m]
+    int rd = rt add [24 mul g_native_text_count]
+    int sym = rd add [24 mul g_native_pointer_count]
+    int names = sym add [24 mul g_native_symbols]
+    int strings = names add g_native_names
+    int sh = object_align8 [strings add 80]
+    bytes image = bytes.alloc [sh add 576]
+    if [not image] [ = native_reject 'cannot allocate native object' ]
+    object_u image, 0, 1179403647, 4
+    object_u image, 4, 65794, 4
+    object_u image, 16, 1, 2
+    object_u image, 18, 62, 2
+    object_u image, 20, 1, 4
+    object_u image, 40, sh, 8
+    object_u image, 52, 64, 2
+    object_u image, 58, 64, 2
+    object_u image, 60, 9, 2
+    object_u image, 62, 7, 2
+    native_elf_copy image, 64, code
+    native_elf_copy image, payload, data
+    object_string image, [names add 1], 'main'
+    object_u image, [sym add 28], 3, 1
+    object_u image, [sym add 30], 2, 2
+    int local_count = 2
+    if [g_native_runtime or not g_native_main_seen] [
+        local_count = 3
+        object_u image, [sym add 52], 3, 1
+        object_u image, [sym add 54], 1, 2
+    ] else [
+        object_u image, [sym add 48], 1, 4
+        object_u image, [sym add 52], 18, 1
+        object_u image, [sym add 54], 1, 2
+        object_u image, [sym add 56], g_native_entry_offset, 8
+    ]
+    object_string image, [strings add 1], '.text'
+    object_section image, [sh add 64], 1, 1, 6, 64, n, 0, 0, 16, 0
+    object_string image, [strings add 7], '.data'
+    object_section image, [sh add 128], 7, 1, 3, payload, m, 0, 0, 8, 0
+    object_string image, [strings add 13], '.rela.text'
+    object_section image, [sh add 192], 13, 4, 64, rt, [rd sub rt], 5, 1, 8, 24
+    object_string image, [strings add 24], '.rela.data'
+    object_section image, [sh add 256], 24, 4, 64, rd, [sym sub rd], 5, 2, 8, 24
+    object_string image, [strings add 35], '.symtab'
+    object_section image, [sh add 320], 35, 2, 0, sym, [names sub sym], 6, local_count, 8, 24
+    object_string image, [strings add 43], '.strtab'
+    object_section image, [sh add 384], 43, 3, 0, names, g_native_names, 0, 0, 1, 0
+    object_string image, [strings add 51], '.shstrtab'
+    object_section image, [sh add 448], 51, 3, 0, strings, 80, 0, 0, 1, 0
+    object_string image, [strings add 61], '.note.GNU-stack'
+    object_section image, [sh add 512], 61, 1, 0, sh, 0, 0, 0, 1, 0
+    int cursor = 6
+    while [g_runtime_exports] [
+        ptr RuntimeExport export = g_runtime_exports
+        int pos = sym add [24 mul export.index]
+        object_u image, pos, cursor, 4
+        object_u image, [pos add 4], 18, 1
+        object_u image, [pos add 6], 1, 2
+        object_u image, [pos add 8], export.offset, 8
+        object_string image, [names add cursor], export.name
+        cursor = cursor add str.len export.name add 1
+        g_runtime_exports = export.next
+        sys.free export.name
+        sys.free export
+    ]
+    while [g_native_relocations] [
+        ptr NativeRelocation item = g_native_relocations
+        int at = rt
+        if [item.kind eq 1] [
+            at = rd
+            rd = rd add 24
+            if [item.offset lt 0 or item.offset gt [m sub 8]] [ = native_reject 'invalid data relocation' ]
+        ] else [
+            rt = rt add 24
+            if [item.offset lt 0 or item.offset gt [n sub 4]] [ = native_reject 'invalid code relocation' ]
+        ]
+        object_u image, at, item.offset, 8
+        object_u image, [at add 8], item.kind, 4
+        object_u image, [at add 12], item.symbol, 4
+        object_u image, [at add 16], item.addend, 8
+        if [str.len item.name] [
+            int slot = sym add [24 mul item.symbol]
+            object_u image, slot, cursor, 4
+            object_u image, [slot add 4], 16, 1
+            object_string image, [names add cursor], item.name
+            cursor = cursor add str.len item.name add 1
+            sys.free item.name
+        ]
+        g_native_relocations = item.next
+        sys.free item
+    ]
+    int ok = fs.write_bytes output, image
+    bytes.free image
+    = ok
+]

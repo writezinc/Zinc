@@ -1,0 +1,63 @@
+# A binary tree that owns both children, freed by recursion.
+struct Tree [
+    int key
+    # sbc:own
+    str label
+    # sbc:own
+    ptr Tree left
+    # sbc:own
+    ptr Tree right
+]
+
+fn leaf [int key] ptr Tree [
+    ptr Tree t = sys.alloc 1
+    t.key = key
+    t.label = int.str key
+    = t
+]
+
+fn insert [ptr Tree at, int key] int [
+    if [key lt at.key] [
+        if [not at.left] [
+            at.left = leaf key
+            = 0
+        ]
+        = insert at.left, key
+    ]
+    if [not at.right] [
+        at.right = leaf key
+        = 0
+    ]
+    = insert at.right, key
+]
+
+fn size [ptr Tree at] int [
+    if [not at] [ = 0 ]
+    int here = str.len at.label
+    = here add [[size at.left] add [size at.right]]
+]
+
+fn drop [ptr Tree at] int [
+    if [not at] [ = 0 ]
+    ptr Tree left = at.left
+    ptr Tree right = at.right
+    at.left = null
+    at.right = null
+    drop left
+    drop right
+    sys.free at.label
+    sys.free at
+    = 0
+]
+
+fn main [] int [
+    ptr Tree root = leaf 50
+    int i = 0
+    while [i lt 60] [
+        insert root, [[i mul 37] mod 101]
+        i = i add 1
+    ]
+    io.print int.str size root
+    drop root
+    = 0
+]

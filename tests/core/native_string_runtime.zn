@@ -1,0 +1,28 @@
+str title = 'Zinc'
+
+fn retain [str text, int number] int [
+    int ignored = str.eq text, 'different'
+    int length = str.len text
+    = length add number
+]
+
+fn main [] int [
+    ptr int empty = null
+    sys.free empty
+    str missing = null
+    if [str.len title ne 4] [ = 1 ]
+    if [str.at title, 0 ne 90] [ = 2 ]
+    if [str.at title, 3 ne 99] [ = 3 ]
+    if [str.at title, 4 ne 0] [ = 4 ]
+    int negative = str.len missing
+    negative = negative sub 1
+    if [str.at title, negative ne 0] [ = 5 ]
+    if [str.at missing, 0 ne 0] [ = 6 ]
+    if [str.len missing ne 0] [ = 7 ]
+    if [str.eq missing, missing ne 1] [ = 8 ]
+    if [str.eq missing, '' ne 0] [ = 9 ]
+    if [str.eq title, 'Zinc' ne 1] [ = 10 ]
+    if [str.eq title, 'Lit' ne 0] [ = 11 ]
+    if [str.eq title, 'Lita' ne 0] [ = 12 ]
+    = retain title, 38
+]

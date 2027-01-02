@@ -1,0 +1,13 @@
+use 'zinc-str' as text
+use 'zinc-json' as json
+
+fn main [] int [
+    str upper = text.upper 'Hello, Zinc!'
+    str quoted = json.quote upper
+    io.print quoted
+    text.Parts words = text.split 'one,two,three', ','
+    str joined = text.join words, ' / '
+    io.print joined
+    text.free_parts words
+    = 0
+]

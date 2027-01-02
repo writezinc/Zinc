@@ -1,0 +1,41 @@
+# expect: use after free
+# A store on one branch only is still seen by a load that may be the same slot.
+struct Node [
+    # sbc:own
+    str name
+    # sbc:own
+    ptr Node next
+]
+fn mk [] ptr Node [
+    ptr Node n = sys.alloc 1
+    n.name = str.slice 'abc', 0, 3
+    = n
+]
+fn second [ptr Node p] ptr Node [
+    if [p] [ = p.next ]
+    = null
+]
+fn walk [ptr Node p] int [
+    if [p] [ io.print p.name ]
+    = 0
+]
+fn free_one [ptr Node p] int [
+    if [p] [
+        sys.free p.name
+        sys.free p
+    ]
+    = 0
+]
+fn main [] int [
+    ptr Node a = mk []
+    ptr Node b = mk []
+    b.next = mk []
+    ptr Node y = second b
+    if [y] [ y.next = a ]
+    ptr Node w = b.next
+    ptr Node v = w.next
+    w.next = null
+    free_one v
+    walk a
+    = 0
+]

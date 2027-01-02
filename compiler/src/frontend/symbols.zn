@@ -1,0 +1,363 @@
+# A table is text with one key=value line for each entry, or a handle made by
+# map_new: chr 1 and a number, which is its kind in the hash index below. Big
+# programs need the second sort, as adding to the first copies all of it.
+int g_map_count = 100
+
+fn map_new [] str [
+    g_map_count = g_map_count add 1
+    str number = int.str g_map_count
+    str mark = str.chr 1
+    str table = str.concat mark, number
+    sys.free mark
+    sys.free number
+    = table
+]
+
+fn map_kind [str table] int [
+    if [[str.len table] eq 0] [ = 0 ]
+    if [[str.at table, 0] ne 1] [ = 0 ]
+    int kind = 0
+    int i = 1
+    int n = str.len table
+    while [i lt n] [
+        kind = [kind mul 10] add [[str.at table, i] sub 48]
+        i = i add 1
+    ]
+    = kind
+]
+
+fn map_put [str table, str key, str value] str [
+    int kind = map_kind table
+    if [kind gt 0] [
+        fn_index_put kind, key, value
+        = table
+    ]
+    str r = str.concat table, key
+    str next = str.concat r, '='
+    sys.free r
+    r = next
+    next = str.concat r, value
+    sys.free r
+    r = next
+    str nl = str.chr 10
+    next = str.concat r, nl
+    sys.free r
+    sys.free nl
+    = next
+]
+
+# Function and module metadata share this index; kind separates namespaces.
+struct FnIndexNode [
+    str key
+    str value
+    int kind
+    ptr FnIndexNode next
+]
+struct FnIndexBucket [
+    ptr FnIndexNode first
+]
+ptr FnIndexBucket g_fn_index = null
+
+fn fn_index_reset [] int [
+    if [g_fn_index] [
+        int i = 0
+        while [i lt 8192] [
+            ptr FnIndexNode node = g_fn_index[i].first
+            while [node] [
+                ptr FnIndexNode next = node.next
+                sys.free node.key
+                sys.free node.value
+                sys.free node
+                node = next
+            ]
+            i = i add 1
+        ]
+        sys.free g_fn_index
+    ]
+    g_fn_index = sys.alloc 8192
+    if [not g_fn_index] [ = fatal 'cannot allocate function index' ]
+    int i = 0
+    while [i lt 8192] [
+        g_fn_index[i].first = null
+        i = i add 1
+    ]
+    = 0
+]
+
+fn fn_index_hash [str key, int kind] int [
+    int hash = kind
+    int i = 0
+    int n = str.len key
+    while [i lt n] [
+        hash = [[hash mul 33] add str.at key, i] band 8191
+        i = i add 1
+    ]
+    = hash
+]
+
+fn fn_index_put [int kind, str key, str value] int [
+    if [not g_fn_index] [ = fatal 'function index is unavailable' ]
+    ptr FnIndexNode node = sys.alloc 1
+    if [not node] [ = fatal 'cannot allocate function index entry' ]
+    str key_copy = str.slice key, 0, str.len key
+    str value_copy = str.slice value, 0, str.len value
+    if [not key_copy or not value_copy] [
+        if [key_copy] [ sys.free key_copy ]
+        if [value_copy] [ sys.free value_copy ]
+        sys.free node
+        = fatal 'cannot allocate function index value'
+    ]
+    int bucket = fn_index_hash key, kind
+    node[0] = FnIndexNode [key_copy, value_copy, kind, g_fn_index[bucket].first]
+    g_fn_index[bucket].first = node
+    = 1
+]
+
+fn fn_index_get [int kind, str key] str [
+    if [not g_fn_index] [ = str.slice '', 0, 0 ]
+    int bucket = fn_index_hash key, kind
+    ptr FnIndexNode node = g_fn_index[bucket].first
+    while [node] [
+        if [node.kind eq kind and str.eq node.key, key] [ = str.slice node.value, 0, str.len node.value ]
+        node = node.next
+    ]
+    = str.slice '', 0, 0
+]
+
+# Find the newest entry for key. A line matches when it starts with the key
+# and an equals sign, so most lines are rejected at their first byte.
+fn map_get [str table, str key] str [
+    int kind = map_kind table
+    if [kind gt 0] [ = fn_index_get kind, key ]
+    bytes table_bytes = bytes.from_str table
+    bytes key_bytes = bytes.from_str key
+    int n = bytes.len table_bytes
+    int key_len = bytes.len key_bytes
+    int line_end = n
+    if [line_end gt 0 and [bytes.at table_bytes, [line_end sub 1]] eq 10] [
+        line_end = line_end sub 1
+    ]
+    # An entry's key ends at its first equals sign and cannot contain one.
+    int i = 0
+    while [i lt key_len] [
+        if [bytes.at key_bytes, i eq 61] [ line_end = 0 ]
+        i = i add 1
+    ]
+    while [line_end gt 0] [
+        int line_start = line_end
+        while [line_start gt 0] [
+            if [[bytes.at table_bytes, [line_start sub 1]] eq 10] [ break ]
+            line_start = line_start sub 1
+        ]
+        int separator = line_start add key_len
+        if [separator lt line_end] [
+            if [bytes.at table_bytes, separator eq 61] [
+                i = 0
+                while [i lt key_len] [
+                    int pos = line_start add i
+                    if [bytes.at table_bytes, pos ne bytes.at key_bytes, i] [ break ]
+                    i = i add 1
+                ]
+                if [i eq key_len] [
+                    str value = source_span table_bytes, [separator add 1], line_end
+                    bytes.free table_bytes
+                    bytes.free key_bytes
+                    = value
+                ]
+            ]
+        ]
+        if [line_start eq 0] [ break ]
+        line_end = line_start sub 1
+    ]
+    bytes.free table_bytes
+    bytes.free key_bytes
+    = str.slice '', 0, 0
+]
+
+fn fn_param_key [str name, int index] str [
+    str r = str.concat name, '@'
+    = str.concat r, int.str index
+]
+
+fn is_builtin_type_name [str s] int [
+    if [str.eq s, 'int'] [ = 1 ]
+    if [str.eq s, 'float'] [ = 1 ]
+    if [str.eq s, 'str'] [ = 1 ]
+    if [str.eq s, 'bytes'] [ = 1 ]
+    if [str.eq s, 'bool'] [ = 1 ]
+    if [str.eq s, 'char'] [ = 1 ]
+    if [str.eq s, 'long'] [ = 1 ]
+    if [str.eq s, 'f32'] [ = 1 ]
+    if [str.eq s, 'ptr'] [ = 1 ]
+    if [str.eq s, 'arr'] [ = 1 ]
+    = 0
+]
+
+# The struct an unqualified name means in the current file: the file's own, then an
+# imported one. The entry file's structs have plain names, so looking up the bare name
+# would leak them into modules, where they are neither declared nor imported.
+# Returns '' for no struct and '@ambiguous@' for clashing imports.
+fn visible_struct [str name] str [
+    str own = module_struct_symbol g_tok_file, name
+    if [is_struct_type own] [ = own ]
+    = map_get g_module_unqualified_structs, name
+]
+
+fn is_type_name [str s] int [
+    if [enum_type s] [ = 1 ]
+    if [is_builtin_type_name s] [ = 1 ]
+    if [str.eq s, 'fn' and bracket_follows []] [ = 1 ]
+    if [str.len [type_parameter s]] [ = 1 ]
+    = not str.eq [visible_struct s], ''
+]
+
+fn parse_type [int unused] str [
+    if [not str.eq g_kind, 'id'] [
+        fatal 'expected type name'
+        = 'int'
+    ]
+    str t = g_text
+    if [enum_type t] [
+        next_tok 0
+        = 'int'
+    ]
+    next_tok 0
+    if [str.eq t, 'fn'] [
+        g_uses_wide = true
+        expect_kind 'lb'
+        str typ = 'fn('
+        int count = 0
+        while [not str.eq g_kind, 'rb' and g_fatal_error eq 0] [
+            if [count gt 0] [ typ = str.concat typ, ',' ]
+            typ = str.concat typ, parse_type 0
+            count = count add 1
+            if [str.eq g_kind, 'comma'] [ next_tok 0 ]
+            else [ break ]
+        ]
+        expect_kind 'rb'
+        typ = str.concat typ, ')'
+        = str.concat typ, parse_type 0
+    ]
+    if [str.eq g_kind, 'dot'] [
+        next_tok 0
+        if [not str.eq g_kind, 'id'] [
+            fatal 'expected type name after module alias'
+            = 'int'
+        ]
+        str source_name = g_text
+        next_tok 0
+        str resolved_type = resolve_module_struct t, source_name
+        if [str.eq resolved_type, ''] [
+            str msg = str.concat 'unknown type in module: ', t
+            msg = str.concat msg, '.'
+            msg = str.concat msg, source_name
+            fail_prev msg
+            = 'int'
+        ]
+        = resolved_type
+    ]
+    if [str.eq t, 'ptr'] [
+        if [not str.eq g_kind, 'id'] [
+            fatal 'pointer type expects an element type'
+            = 'ptr int'
+        ]
+        str elem = parse_type 0
+        = str.concat 'ptr ', elem
+    ]
+    if [str.eq t, 'arr'] [
+        # Bare `arr name = [...]` keeps local literal inference.
+        if [not str.eq g_kind, 'id' or not is_type_name g_text] [ = 'arr' ]
+        str elem2 = parse_type 0
+        if [not str.eq g_kind, 'int'] [
+            fatal 'explicit array type expects a fixed integer length'
+            = 'arr 0 int'
+        ]
+        str count = g_text
+        next_tok 0
+        str r = str.concat 'arr ', count
+        r = str.concat r, ' '
+        = str.concat r, elem2
+    ]
+    str bound = type_parameter t
+    if [str.len bound] [
+        if [str.eq bound, 'long' or str.eq bound, 'f32'] [ g_uses_wide = true ]
+        = bound
+    ]
+    if [str.eq t, 'int'] [ = t ]
+    if [str.eq t, 'float'] [ = t ]
+    if [str.eq t, 'str'] [ = t ]
+    if [str.eq t, 'bytes'] [ = t ]
+    if [str.eq t, 'bool'] [ = t ]
+    if [str.eq t, 'char'] [ = t ]
+    if [str.eq t, 'long' or str.eq t, 'f32'] [
+        g_uses_wide = true
+        = t
+    ]
+    str visible_type = visible_struct t
+    if [str.eq visible_type, '@ambiguous@'] [
+        str ambiguous_msg = str.concat 'ambiguous imported type: ', t
+        ambiguous_msg = str.concat ambiguous_msg, ambiguous_hint t
+        fail_prev ambiguous_msg
+        = 'int'
+    ]
+    if [not str.eq visible_type, ''] [ = visible_type ]
+    str msg = str.concat 'unknown type: ', t
+    fail_prev msg
+    = 'int'
+]
+
+fn is_decl_type [str s] int [
+    = is_builtin_type_name s
+]
+
+fn is_type_start [str s] int [
+    = is_type_name s
+]
+
+fn is_aggregate_type [str t] int [
+    if [str.starts t, 'arr '] [ = 1 ]
+    if [is_struct_type t] [ = 1 ]
+    = 0
+]
+
+# A module's own function or import alias comes before a global that another
+# module happens to export under the same name.
+fn own_name_first [str name] int [
+    if [not str.eq [fn_index_get 2, [module_function_symbol g_tok_file, name]], ''] [ = 1 ]
+    if [not str.eq g_kind, 'dot'] [ = 0 ]
+    = not [str.eq [map_get g_module_aliases, [module_scope name]], '']
+]
+
+fn local_type [str name] str [
+    str t = map_get g_locals, name
+    if [not str.eq t, ''] [ = t ]
+    str global_symbol = module_global_symbol g_tok_file, name
+    t = map_get g_globals, global_symbol
+    if [not str.eq t, ''] [ = t ]
+    global_symbol = map_get g_module_unqualified_globals, name
+    if [str.eq global_symbol, ''] [ = '' ]
+    if [own_name_first name] [ = '' ]
+    if [str.eq global_symbol, '@ambiguous@'] [
+        str msg = str.concat 'ambiguous imported global: ', name
+        msg = str.concat msg, ambiguous_hint name
+        fatal_prev msg
+        = ''
+    ]
+    if [not str.eq global_symbol, ''] [ = map_get g_globals, global_symbol ]
+    = ''
+]
+
+fn local_addr [str name] str [
+    str a = map_get g_local_addrs, name
+    if [not str.eq a, ''] [ = a ]
+    # Keep symbol lookup independent of IR declaration order; bootstrap parses
+    # functions in source order and the native backend is declared before IR.
+    str global_symbol = module_global_symbol g_tok_file, name
+    str global_type = map_get g_globals, global_symbol
+    if [str.eq global_type, ''] [
+        global_symbol = map_get g_module_unqualified_globals, name
+        if [str.eq global_symbol, '@ambiguous@'] [ = '' ]
+    ]
+    if [not str.eq global_symbol, ''] [ = str.concat '$g:', global_symbol ]
+    = str.concat '$g:', name
+]

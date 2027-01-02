@@ -1,0 +1,1087 @@
+# The moving parts of a level: doors, lifts, floors, crushers, stairs, lights, switches,
+# teleporters and exits.
+use './num.zn' as num
+use './gfx.zn' as gfx
+use './level.zn' as level
+use './things.zn' as th
+use './move.zn' as move
+use './combat.zn' as combat
+
+# ---- What each line special does -------------------------------------------------------------
+# How it is set off
+int walk = 1
+int press = 2
+int shot = 3
+int door = 4
+struct Rule [
+    int how
+    int again
+    int act
+    float speed
+    int key
+]
+ptr Rule rules = null
+
+int a_raise = 1
+int a_open = 2
+int a_close = 3
+int a_close_open = 4
+int a_to_highest = 10
+int a_to_lowest = 11
+int a_near_highest = 12
+int a_to_ceiling = 13
+int a_to_next = 14
+int a_up_24 = 15
+int a_up_24_swap = 16
+int a_up_32_swap = 17
+int a_next_swap = 18
+int a_floor_crush = 19
+int a_up_texture = 20
+int a_lowest_swap = 21
+int a_up_512 = 22
+int a_lift = 30
+int a_shuttle = 31
+int a_shuttle_stop = 32
+int a_ceil_floor = 40
+int a_ceil_crush = 41
+int a_ceil_up = 42
+int a_crusher = 43
+int a_crusher_stop = 44
+int a_stairs = 50
+int a_stairs_fast = 51
+int a_brightest = 60
+int a_full = 61
+int a_blink = 62
+int a_dark = 63
+int a_darkest = 64
+int a_exit = 70
+int a_secret_exit = 71
+int a_teleport = 72
+int a_donut = 73
+
+fn rule [int n, int how, int again, int act, float speed, int key] int [
+    rules[n].how = how
+    rules[n].again = again
+    rules[n].act = act
+    rules[n].speed = speed
+    rules[n].key = key
+    = 0
+]
+
+# The four usual versions of an action: once and repeatable, by switch and by walking.
+fn four [int s1, int sr, int w1, int wr, int act, float speed] int [
+    if [s1] [ rule s1, press, 0, act, speed, 0 ]
+    if [sr] [ rule sr, press, 1, act, speed, 0 ]
+    if [w1] [ rule w1, walk, 0, act, speed, 0 ]
+    if [wr] [ rule wr, walk, 1, act, speed, 0 ]
+    = 0
+]
+
+pub fn define [] int [
+    rules = sys.alloc 256
+    int i = 0
+    while [i lt 256] [
+        rules[i].how = 0
+        i = i add 1
+    ]
+    # Doors opened by hand. Keys: 1 blue, 2 yellow, 3 red.
+    rule 1, door, 1, a_raise, 2.0, 0
+    rule 26, door, 1, a_raise, 2.0, 1
+    rule 27, door, 1, a_raise, 2.0, 2
+    rule 28, door, 1, a_raise, 2.0, 3
+    rule 31, door, 0, a_open, 2.0, 0
+    rule 32, door, 0, a_open, 2.0, 1
+    rule 33, door, 0, a_open, 2.0, 3
+    rule 34, door, 0, a_open, 2.0, 2
+    rule 117, door, 1, a_raise, 8.0, 0
+    rule 118, door, 0, a_open, 8.0, 0
+    # Doors elsewhere
+    four 29, 63, 4, 90, a_raise, 2.0
+    four 111, 114, 108, 105, a_raise, 8.0
+    four 103, 61, 2, 86, a_open, 2.0
+    four 112, 115, 109, 106, a_open, 8.0
+    four 50, 42, 3, 75, a_close, 2.0
+    four 113, 116, 110, 107, a_close, 8.0
+    four 0, 0, 16, 76, a_close_open, 2.0
+    rule 46, shot, 1, a_open, 2.0, 0
+    rule 99, press, 1, a_open, 8.0, 1
+    rule 133, press, 0, a_open, 8.0, 1
+    rule 134, press, 1, a_open, 8.0, 3
+    rule 135, press, 0, a_open, 8.0, 3
+    rule 136, press, 1, a_open, 8.0, 2
+    rule 137, press, 0, a_open, 8.0, 2
+    # Floors
+    four 102, 45, 19, 83, a_to_highest, 1.0
+    four 23, 60, 38, 82, a_to_lowest, 1.0
+    four 71, 70, 36, 98, a_near_highest, 4.0
+    four 101, 64, 5, 91, a_to_ceiling, 1.0
+    rule 24, shot, 0, a_to_ceiling, 1.0, 0
+    four 18, 69, 119, 128, a_to_next, 1.0
+    four 131, 132, 130, 129, a_to_next, 4.0
+    four 0, 0, 58, 92, a_up_24, 1.0
+    four 15, 66, 59, 93, a_up_24_swap, 0.5
+    four 14, 67, 0, 0, a_up_32_swap, 0.5
+    four 20, 68, 22, 95, a_next_swap, 0.5
+    rule 47, shot, 0, a_next_swap, 0.5, 0
+    four 55, 65, 56, 94, a_floor_crush, 1.0
+    four 0, 0, 30, 96, a_up_texture, 1.0
+    four 0, 0, 37, 84, a_lowest_swap, 1.0
+    four 140, 0, 0, 0, a_up_512, 1.0
+    # Lifts
+    four 21, 62, 10, 88, a_lift, 4.0
+    four 122, 123, 121, 120, a_lift, 8.0
+    four 0, 0, 53, 87, a_shuttle, 1.0
+    four 0, 0, 54, 89, a_shuttle_stop, 0.0
+    # Ceilings
+    four 41, 43, 0, 0, a_ceil_floor, 1.0
+    four 0, 0, 44, 72, a_ceil_crush, 1.0
+    four 0, 0, 40, 0, a_ceil_up, 1.0
+    four 49, 0, 25, 73, a_crusher, 1.0
+    four 0, 0, 6, 77, a_crusher, 2.0
+    four 0, 0, 141, 0, a_crusher, 1.0
+    four 0, 0, 57, 74, a_crusher_stop, 0.0
+    # Stairs
+    four 7, 0, 8, 0, a_stairs, 0.25
+    four 127, 0, 100, 0, a_stairs_fast, 4.0
+    # Lights
+    four 0, 0, 12, 80, a_brightest, 0.0
+    four 0, 138, 13, 81, a_full, 0.0
+    four 0, 0, 17, 0, a_blink, 0.0
+    four 0, 139, 35, 79, a_dark, 0.0
+    four 0, 0, 104, 0, a_darkest, 0.0
+    # The rest
+    four 11, 0, 52, 0, a_exit, 0.0
+    four 51, 0, 124, 0, a_secret_exit, 0.0
+    four 0, 0, 39, 97, a_teleport, 0.0
+    four 0, 0, 125, 126, a_teleport, 0.0
+    four 9, 0, 0, 0, a_donut, 0.5
+    = 0
+]
+
+# ---- Moving floors and ceilings ----------------------------------------------------------------
+struct Mover [
+    int act
+    int sector
+    # 1 up, -1 down, 0 waiting
+    int dir
+    float speed
+    float low
+    float high
+    int timer
+    int pic
+    int tag
+]
+ptr Mover movers = null
+int mover_used = 0
+int mover_room = 1024
+int clock = 0
+
+# 0 while running, 1 for the normal exit, 2 for the secret one.
+pub int leaving = 0
+
+fn start [int s, int act, int dir, float speed, float low, float high] int [
+    int i = 0
+    while [i lt mover_used and movers[i].act ne 0] [ i = i add 1 ]
+    if [i ge mover_room] [ = 0 sub 1 ]
+    if [i eq mover_used] [ mover_used = mover_used add 1 ]
+    movers[i].act = act
+    movers[i].sector = s
+    movers[i].dir = dir
+    movers[i].speed = speed
+    movers[i].low = low
+    movers[i].high = high
+    movers[i].timer = 0
+    movers[i].pic = 0 sub 1
+    movers[i].tag = level.sectors[s].tag
+    level.sectors[s].mover = i add 1
+    = i
+]
+
+fn stop [int m] int [
+    level.sectors[movers[m].sector].mover = 0
+    movers[m].act = 0
+    = 0
+]
+
+fn noise [int s, str name] int [ = th.sound_at name, [[level.sectors[s].x0 add level.sectors[s].x1] div 2.0], [[level.sectors[s].y0 add level.sectors[s].y1] div 2.0] ]
+
+# Settle everything standing in a sector whose floor or ceiling moved.
+# Returns 1 if something no longer fits.
+fn settle [int s, int crush] int [
+    int stuck = 0
+    float x0 = level.sectors[s].x0
+    float y0 = level.sectors[s].y0
+    float x1 = level.sectors[s].x1
+    float y1 = level.sectors[s].y1
+    int i = 1
+    while [i lt th.used] [
+        int k = th.all[i].kind
+        if [k ge 0] [
+            float r = th.all[i].radius
+            if [th.all[i].x add r gt x0 and th.all[i].x sub r lt x1 and th.all[i].y add r gt y0 and th.all[i].y sub r lt y1 and not th.kinds[k].missile] [
+                int grounded = 0
+                if [th.all[i].z le th.all[i].floor] [ grounded = 1 ]
+                move.measure i, th.all[i].x, th.all[i].y
+                th.all[i].floor = move.at_floor
+                th.all[i].ceil = move.at_ceil
+                th.all[i].drop = move.at_drop
+                if [th.kinds[k].hangs] [ th.all[i].z = move.at_ceil sub th.all[i].height ]
+                else [
+                    if [grounded] [ th.all[i].z = move.at_floor ]
+                    else [ if [th.all[i].z add th.all[i].height gt move.at_ceil] [ th.all[i].z = move.at_ceil sub th.all[i].height ] ]
+                ]
+                if [move.at_ceil sub move.at_floor lt th.all[i].height and th.all[i].shootable] [
+                    stuck = 1
+                    if [crush and clock band 3 eq 0] [
+                        combat.hurt i, 0, 0, 10
+                        th.spawn th.e_blood, th.all[i].x, th.all[i].y, [th.all[i].z add th.all[i].height mul 0.5]
+                    ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = stuck
+]
+
+# Move one plane towards a height. 0 still going, 1 arrived, 2 blocked.
+fn shift [int s, int is_ceiling, float to, float speed, int crush] int [
+    float was = level.sectors[s].floor
+    if [is_ceiling] [ was = level.sectors[s].ceil ]
+    float now = was
+    int there = 0
+    if [to gt was] [
+        now = was add speed
+        if [now ge to] [ there = 1 ]
+    ] else [
+        now = was sub speed
+        if [now le to] [ there = 1 ]
+    ]
+    if [there] [ now = to ]
+    if [is_ceiling] [ level.sectors[s].ceil = now ]
+    else [ level.sectors[s].floor = now ]
+    if [settle s, crush and not crush] [
+        if [is_ceiling] [ level.sectors[s].ceil = was ]
+        else [ level.sectors[s].floor = was ]
+        settle s, 0
+        = 2
+    ]
+    = there
+]
+
+fn run_mover [int m] int [
+    int act = movers[m].act
+    int s = movers[m].sector
+    float speed = movers[m].speed
+    int dir = movers[m].dir
+    int fast = 0
+    if [speed ge 8.0] [ fast = 1 ]
+
+    # Doors
+    if [act le a_close_open] [
+        if [dir eq 0] [
+            movers[m].timer = movers[m].timer sub 1
+            if [movers[m].timer gt 0] [ = 0 ]
+            movers[m].dir = 0 sub 1
+            str cue = 'DSDORCLS'
+            if [act eq a_close_open] [
+                movers[m].dir = 1
+                cue = 'DSDOROPN'
+            ]
+            if [fast] [ cue = 'DSBDCLS' ]
+            noise s, cue
+            = 0
+        ]
+        if [dir gt 0] [
+            if [shift s, 1, movers[m].high, speed, 0 eq 1] [
+                if [act eq a_raise] [
+                    movers[m].dir = 0
+                    movers[m].timer = 150
+                ] else [ stop m ]
+            ]
+            = 0
+        ]
+        int r = shift s, 1, level.sectors[s].floor, speed, 0
+        if [r eq 1] [
+            if [act eq a_close_open] [
+                movers[m].dir = 0
+                movers[m].timer = 1050
+            ] else [ stop m ]
+        ]
+        if [r eq 2 and act ne a_close] [
+            movers[m].dir = 1
+            noise s, 'DSDOROPN'
+        ]
+        = 0
+    ]
+
+    # Lifts
+    if [act eq a_lift or act eq a_shuttle] [
+        if [dir eq 0] [
+            movers[m].timer = movers[m].timer sub 1
+            if [movers[m].timer gt 0] [ = 0 ]
+            movers[m].dir = 0 sub 1
+            if [level.sectors[s].floor le movers[m].low] [ movers[m].dir = 1 ]
+            noise s, 'DSPSTART'
+            = 0
+        ]
+        float to = movers[m].low
+        if [dir gt 0] [ to = movers[m].high ]
+        int r = shift s, 0, to, speed, 0
+        if [r eq 2 and dir gt 0] [
+            movers[m].dir = 0 sub 1
+            noise s, 'DSPSTART'
+        ]
+        if [r eq 1] [
+            noise s, 'DSPSTOP'
+            if [dir gt 0 and act eq a_lift] [ stop m ]
+            else [
+                movers[m].dir = 0
+                movers[m].timer = 105
+            ]
+        ]
+        = 0
+    ]
+
+    if [clock band 7 eq 0 and act ne a_crusher] [ noise s, 'DSSTNMOV' ]
+    # Ceilings
+    if [act ge a_ceil_floor and act le a_crusher] [
+        float to = movers[m].low
+        if [dir gt 0] [ to = movers[m].high ]
+        int crush = 0
+        if [act eq a_crusher or act eq a_ceil_crush] [ if [dir lt 0] [ crush = 1 ] ]
+        # A crusher slows down while it has something in its grip.
+        if [crush and movers[m].timer gt 0] [
+            speed = speed div 8.0
+            movers[m].timer = movers[m].timer sub 1
+        ]
+        int r = shift s, 1, to, speed, crush
+        if [crush and settle s, 0] [ movers[m].timer = 8 ]
+        if [r eq 1] [
+            if [act eq a_crusher] [ movers[m].dir = 0 sub dir ]
+            else [ stop m ]
+        ]
+        = 0
+    ]
+
+    # Floors
+    float to = movers[m].low
+    if [dir gt 0] [ to = movers[m].high ]
+    int crush = 0
+    if [act eq a_floor_crush] [ crush = 1 ]
+    if [shift s, 0, to, speed, crush eq 1] [
+        if [movers[m].pic ge 0] [
+            level.sectors[s].fpic = movers[m].pic
+            level.sectors[s].special = 0
+        ]
+        noise s, 'DSPSTOP'
+        stop m
+    ]
+    = 0
+]
+
+# ---- Heights around a sector ----------------------------------------------------------------------
+fn lowest_floor [int s] float [
+    float best = level.sectors[s].floor
+    int i = 0
+    while [i lt level.sectors[s].walls] [
+        int o = level.beyond level.sector_lines[level.sectors[s].first add i], s
+        if [o ge 0] [ best = num.min best, level.sectors[o].floor ]
+        i = i add 1
+    ]
+    = best
+]
+
+fn highest_floor [int s] float [
+    float best = 0.0 sub 500.0
+    int i = 0
+    while [i lt level.sectors[s].walls] [
+        int o = level.beyond level.sector_lines[level.sectors[s].first add i], s
+        if [o ge 0] [ best = num.max best, level.sectors[o].floor ]
+        i = i add 1
+    ]
+    = best
+]
+
+fn next_floor [int s] float [
+    float now = level.sectors[s].floor
+    float best = 1000000.0
+    int i = 0
+    while [i lt level.sectors[s].walls] [
+        int o = level.beyond level.sector_lines[level.sectors[s].first add i], s
+        if [o ge 0 and level.sectors[o].floor gt now] [ best = num.min best, level.sectors[o].floor ]
+        i = i add 1
+    ]
+    if [best gt 100000.0] [ = now ]
+    = best
+]
+
+fn lowest_ceil [int s] float [
+    float best = 1000000.0
+    int i = 0
+    while [i lt level.sectors[s].walls] [
+        int o = level.beyond level.sector_lines[level.sectors[s].first add i], s
+        if [o ge 0] [ best = num.min best, level.sectors[o].ceil ]
+        i = i add 1
+    ]
+    if [best gt 100000.0] [ = level.sectors[s].ceil ]
+    = best
+]
+
+fn highest_ceil [int s] float [
+    float best = level.sectors[s].ceil
+    int i = 0
+    while [i lt level.sectors[s].walls] [
+        int o = level.beyond level.sector_lines[level.sectors[s].first add i], s
+        if [o ge 0] [ best = num.max best, level.sectors[o].ceil ]
+        i = i add 1
+    ]
+    = best
+]
+
+fn shortest_texture [int s] float [
+    int best = 32000
+    int i = 0
+    while [i lt level.sectors[s].walls] [
+        int l = level.sector_lines[level.sectors[s].first add i]
+        if [level.lines[l].side1 ge 0] [
+            int a = level.sides[level.lines[l].side0].bottom
+            int b = level.sides[level.lines[l].side1].bottom
+            if [a gt 0] [ best = num.min_int best, gfx.texs[a].h ]
+            if [b gt 0] [ best = num.min_int best, gfx.texs[b].h ]
+        ]
+        i = i add 1
+    ]
+    if [best eq 32000] [ = 0.0 ]
+    float h = best
+    = h
+]
+
+fn neighbour_light [int s, int brightest, int start] int [
+    int best = start
+    int i = 0
+    while [i lt level.sectors[s].walls] [
+        int o = level.beyond level.sector_lines[level.sectors[s].first add i], s
+        if [o ge 0] [
+            int v = level.sectors[o].light
+            if [brightest and v gt best] [ best = v ]
+            if [not brightest and v lt best] [ best = v ]
+        ]
+        i = i add 1
+    ]
+    = best
+]
+
+# ---- Setting things off -----------------------------------------------------------------------------
+fn door_cue [int s, int opening, float speed] int [
+    str cue = 'DSDORCLS'
+    if [opening] [ cue = 'DSDOROPN' ]
+    if [speed ge 8.0] [
+        cue = 'DSBDCLS'
+        if [opening] [ cue = 'DSBDOPN' ]
+    ]
+    = noise s, cue
+]
+
+fn set_going [int s, int act, float speed, int l] int [
+    float floor = level.sectors[s].floor
+    float ceil = level.sectors[s].ceil
+    int front = level.lines[l].front
+    int down = 0 sub 1
+
+    if [act eq a_raise or act eq a_open] [
+        start s, act, 1, speed, floor, [lowest_ceil s sub 4.0]
+        door_cue s, 1, speed
+        = 1
+    ]
+    if [act eq a_close or act eq a_close_open] [
+        start s, act, down, speed, floor, ceil
+        door_cue s, 0, speed
+        = 1
+    ]
+    if [act eq a_to_highest] [
+        start_floor s, act, speed, [highest_floor s]
+        = 1
+    ]
+    if [act eq a_to_lowest] [
+        start_floor s, act, speed, [lowest_floor s]
+        = 1
+    ]
+    if [act eq a_near_highest] [
+        float to = highest_floor s
+        if [to ne floor] [ to = to add 8.0 ]
+        start_floor s, act, speed, to
+        = 1
+    ]
+    if [act eq a_to_ceiling] [
+        start_floor s, act, speed, [num.min [lowest_ceil s], ceil]
+        = 1
+    ]
+    if [act eq a_floor_crush] [
+        start_floor s, act, speed, [[num.min [lowest_ceil s], ceil] sub 8.0]
+        = 1
+    ]
+    if [act eq a_to_next] [
+        start_floor s, act, speed, [next_floor s]
+        = 1
+    ]
+    if [act eq a_up_24] [
+        start_floor s, act, speed, [floor add 24.0]
+        = 1
+    ]
+    if [act eq a_up_512] [
+        start_floor s, act, speed, [floor add 512.0]
+        = 1
+    ]
+    if [act eq a_up_texture] [
+        start_floor s, act, speed, [floor add shortest_texture s]
+        = 1
+    ]
+    if [act eq a_up_24_swap or act eq a_up_32_swap or act eq a_next_swap] [
+        float to = floor add 24.0
+        if [act eq a_up_32_swap] [ to = floor add 32.0 ]
+        if [act eq a_next_swap] [ to = next_floor s ]
+        level.sectors[s].fpic = level.sectors[front].fpic
+        level.sectors[s].special = 0
+        start_floor s, act, speed, to
+        = 1
+    ]
+    if [act eq a_lowest_swap] [
+        float to = lowest_floor s
+        int m = start_floor s, act, speed, to
+        # Take on the look of whichever neighbour the floor comes level with.
+        int i = 0
+        while [i lt level.sectors[s].walls and m ge 0] [
+            int o = level.beyond level.sector_lines[level.sectors[s].first add i], s
+            if [o ge 0 and level.sectors[o].floor eq to] [
+                movers[m].pic = level.sectors[o].fpic
+                break
+            ]
+            i = i add 1
+        ]
+        = 1
+    ]
+    if [act eq a_lift] [
+        start s, act, down, speed, [lowest_floor s], floor
+        noise s, 'DSPSTART'
+        = 1
+    ]
+    if [act eq a_shuttle] [
+        float hi = num.max floor, [highest_floor s]
+        start s, act, down, speed, [lowest_floor s], hi
+        noise s, 'DSPSTART'
+        = 1
+    ]
+    if [act eq a_ceil_floor] [
+        start s, act, down, speed, floor, ceil
+        = 1
+    ]
+    if [act eq a_ceil_crush or act eq a_crusher] [
+        start s, act, down, speed, [floor add 8.0], ceil
+        = 1
+    ]
+    if [act eq a_ceil_up] [
+        start s, act, 1, speed, ceil, [highest_ceil s]
+        = 1
+    ]
+    if [act eq a_stairs] [ = stairs s, speed, 8.0 ]
+    if [act eq a_stairs_fast] [ = stairs s, speed, 16.0 ]
+    if [act eq a_donut] [ = donut s, speed ]
+    = 0
+]
+
+fn start_floor [int s, int act, float speed, float to] int [
+    float from = level.sectors[s].floor
+    if [to lt from] [ = start s, act, [0 sub 1], speed, to, from ]
+    = start s, act, 1, speed, from, to
+]
+
+# Raise this sector and then each neighbour with the same floor, one step higher every time.
+fn stairs [int s, float speed, float step] int [
+    int pic = level.sectors[s].fpic
+    float to = level.sectors[s].floor add step
+    start_floor s, a_stairs, speed, to
+    int guard = 0
+    while [guard lt 512] [
+        int next = 0 sub 1
+        int i = 0
+        while [i lt level.sectors[s].walls] [
+            int l = level.sector_lines[level.sectors[s].first add i]
+            int o = level.lines[l].back
+            if [level.lines[l].front eq s and o ge 0 and o ne s] [
+                if [level.sectors[o].fpic eq pic and level.sectors[o].mover eq 0] [
+                    next = o
+                    break
+                ]
+            ]
+            i = i add 1
+        ]
+        if [next lt 0] [ break ]
+        to = to add step
+        start_floor next, a_stairs, speed, to
+        s = next
+        guard = guard add 1
+    ]
+    = 1
+]
+
+# A pillar sinks while the ring around it rises to meet the floor outside.
+fn donut [int s, float speed] int [
+    if [level.sectors[s].walls eq 0] [ = 0 ]
+    int ring = level.beyond level.sector_lines[level.sectors[s].first], s
+    if [ring lt 0] [ = 0 ]
+    int i = 0
+    while [i lt level.sectors[ring].walls] [
+        int o = level.beyond level.sector_lines[level.sectors[ring].first add i], ring
+        if [o ge 0 and o ne s] [
+            float to = level.sectors[o].floor
+            level.sectors[ring].special = 0
+            if [level.sectors[ring].mover eq 0] [
+                int m = start_floor ring, a_to_next, speed, to
+                if [m ge 0] [ movers[m].pic = level.sectors[o].fpic ]
+            ]
+            start_floor s, a_to_lowest, speed, to
+            = 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn act_on_tag [int l, int act, float speed] int [
+    int tag = level.lines[l].tag
+    int did = 0
+    int i = 0
+    if [act eq a_crusher_stop or act eq a_shuttle_stop] [
+        int what = a_crusher
+        if [act eq a_shuttle_stop] [ what = a_shuttle ]
+        while [i lt mover_used] [
+            if [movers[i].act eq what and movers[i].tag eq tag] [ stop i ]
+            i = i add 1
+        ]
+        = 1
+    ]
+    while [i lt level.sector_count] [
+        if [level.sectors[i].tag eq tag] [
+            if [act ge a_brightest and act le a_darkest] [
+                int v = level.sectors[i].light
+                if [act eq a_brightest] [ v = neighbour_light i, 1, 0 ]
+                if [act eq a_full] [ v = 255 ]
+                if [act eq a_dark] [ v = 35 ]
+                if [act eq a_darkest] [ v = neighbour_light i, 0, v ]
+                if [act eq a_blink] [ add_lamp i, 2, 35 ]
+                level.sectors[i].light = v
+                did = 1
+            ] else [ if [level.sectors[i].mover eq 0] [ if [set_going i, act, speed, l] [ did = 1 ] ] ]
+        ]
+        i = i add 1
+    ]
+    = did
+]
+
+# ---- Switches ---------------------------------------------------------------------------------------
+struct Button [
+    int side
+    int part
+    int tex
+    int timer
+]
+ptr Button buttons = null
+
+fn part_of [int side, int part] int [
+    if [part eq 0] [ = level.sides[side].top ]
+    if [part eq 1] [ = level.sides[side].mid ]
+    = level.sides[side].bottom
+]
+
+fn set_part [int side, int part, int tex] int [
+    if [part eq 0] [ level.sides[side].top = tex ]
+    if [part eq 1] [ level.sides[side].mid = tex ]
+    if [part eq 2] [ level.sides[side].bottom = tex ]
+    = 0
+]
+
+fn flip_switch [int l, int again] int [
+    int side = level.lines[l].side0
+    str cue = 'DSSWTCHN'
+    int sp = level.lines[l].special
+    if [sp eq 11 or sp eq 51] [ cue = 'DSSWTCHX' ]
+    int part = 0
+    while [part lt 3] [
+        int tex = part_of side, part
+        int other = 0
+        if [tex gt 0] [ other = gfx.switch_pair tex ]
+        if [other gt 0] [
+            set_part side, part, other
+            th.sound_at cue, level.lines[l].x1, level.lines[l].y1
+            if [again] [
+                int i = 0
+                while [i lt 16] [
+                    if [buttons[i].timer eq 0] [
+                        buttons[i].side = side
+                        buttons[i].part = part
+                        buttons[i].tex = tex
+                        buttons[i].timer = 35
+                        break
+                    ]
+                    i = i add 1
+                ]
+            ]
+            = 1
+        ]
+        part = part add 1
+    ]
+    = 0
+]
+
+# ---- Teleporters -------------------------------------------------------------------------------------
+fn teleport [int l, int t] int [
+    int tag = level.lines[l].tag
+    int i = 0
+    while [i lt level.spot_count] [
+        if [level.spots[i].kind eq 14] [
+            float x = level.spots[i].x
+            float y = level.spots[i].y
+            int s = level.sector_at x, y
+            if [level.sectors[s].tag eq tag] [ = arrive t, x, y, level.spots[i].angle ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn arrive [int t, float x, float y, float angle] int [
+    # The player crushes whoever stands there. A monster just waits its turn.
+    int i = 1
+    while [i lt th.used] [
+        if [i ne t and th.all[i].kind ge 0 and th.all[i].shootable] [
+            float reach = th.all[i].radius add th.all[t].radius
+            if [num.abs [th.all[i].x sub x] lt reach and num.abs [th.all[i].y sub y] lt reach] [
+                if [t ne th.player] [ = 0 ]
+                combat.hurt i, t, t, 10000
+            ]
+        ]
+        i = i add 1
+    ]
+    float ox = th.all[t].x
+    float oy = th.all[t].y
+    float oz = th.all[t].floor
+    int s = level.sector_at x, y
+    float z = level.sectors[s].floor
+    th.all[t].x = x
+    th.all[t].y = y
+    move.measure t, x, y
+    th.all[t].floor = move.at_floor
+    th.all[t].ceil = move.at_ceil
+    th.all[t].drop = move.at_drop
+    th.all[t].z = move.at_floor
+    th.all[t].px = x
+    th.all[t].py = y
+    th.all[t].pz = move.at_floor
+    th.all[t].sector = s
+    th.all[t].angle = angle
+    th.all[t].vx = 0.0
+    th.all[t].vy = 0.0
+    th.all[t].vz = 0.0
+    if [t eq th.player] [ th.all[t].wait = 18 ]
+    int a = th.spawn th.e_fog, ox, oy, oz
+    if [a] [ th.sound a, 'DSTELEPT' ]
+    int b = th.spawn th.e_fog, [x add num.cos angle mul 20.0], [y add num.sin angle mul 20.0], z
+    if [b] [ th.sound b, 'DSTELEPT' ]
+    = 1
+]
+
+# ---- Lines -----------------------------------------------------------------------------------------------
+arr str 4 key_names = ['', 'blue', 'yellow', 'red']
+
+fn has_key [int key] int [
+    if [key eq 0] [ = 1 ]
+    if [th.keys[key sub 1] ne 0] [ = 1 ]
+    = 0
+]
+
+fn ask_key [int t, int key] int [
+    if [has_key key] [ = 1 ]
+    if [t eq th.player] [
+        str text = str.concat 'You need a ', key_names[key]
+        th.say str.concat text, ' key'
+        th.sound t, 'DSOOF'
+    ]
+    = 0
+]
+
+fn monster_may [int sp] int [
+    if [sp eq 39 or sp eq 97 or sp eq 125 or sp eq 126 or sp eq 4 or sp eq 10 or sp eq 88] [ = 1 ]
+    = 0
+]
+
+# Something stepped over a line.
+pub fn cross [int l, int t, int side] int [
+    int sp = level.lines[l].special
+    if [sp le 0 or sp ge 256] [ = 0 ]
+    if [rules[sp].how ne walk] [ = 0 ]
+    if [t ne th.player and not monster_may sp] [ = 0 ]
+    if [t eq th.player and [sp eq 125 or sp eq 126]] [ = 0 ]
+    if [th.all[t].kind lt 0 or not th.all[t].shootable] [ = 0 ]
+    int act = rules[sp].act
+    int did = 0
+    if [act eq a_teleport] [ if [side eq 0] [ did = teleport l, t ] ]
+    else [
+        did = 1
+        if [act eq a_exit] [ leaving = 1 ]
+        else [
+            if [act eq a_secret_exit] [ leaving = 2 ]
+            else [ act_on_tag l, act, rules[sp].speed ]
+        ]
+    ]
+    if [did and not rules[sp].again] [ level.lines[l].special = 0 ]
+    = did
+]
+
+pub fn struck [int l, int t] int [
+    int sp = level.lines[l].special
+    if [sp le 0 or sp ge 256] [ = 0 ]
+    if [rules[sp].how ne shot] [ = 0 ]
+    if [t ne th.player and sp ne 46] [ = 0 ]
+    if [act_on_tag l, rules[sp].act, rules[sp].speed] [
+        flip_switch l, rules[sp].again
+        if [not rules[sp].again] [ level.lines[l].special = 0 ]
+    ]
+    = 1
+]
+
+# Someone pressed on the front of a line. Returns 1 if that did something.
+pub fn press_line [int l, int t] int [
+    int sp = level.lines[l].special
+    if [sp le 0 or sp ge 256] [ = 0 ]
+    int how = rules[sp].how
+    if [how ne press and how ne door] [ = 0 ]
+    if [t ne th.player] [ if [level.lines[l].flags band 32 or sp ne 1] [ = 0 ] ]
+    if [not ask_key t, rules[sp].key] [ = 0 ]
+    int act = rules[sp].act
+    if [how eq door] [
+        int s = level.lines[l].back
+        if [s lt 0] [ = 0 ]
+        int m = level.sectors[s].mover sub 1
+        if [m ge 0] [
+            # Pressing a moving door turns it around.
+            if [movers[m].act ne a_raise or not rules[sp].again] [ = 0 ]
+            if [movers[m].dir lt 0] [
+                movers[m].dir = 1
+                door_cue s, 1, movers[m].speed
+            ] else [
+                if [t ne th.player] [ = 0 ]
+                movers[m].dir = 0 sub 1
+                door_cue s, 0, movers[m].speed
+            ]
+            = 1
+        ]
+        set_going s, act, rules[sp].speed, l
+        if [not rules[sp].again] [ level.lines[l].special = 0 ]
+        = 1
+    ]
+    if [act eq a_exit or act eq a_secret_exit] [
+        flip_switch l, 0
+        leaving = 1
+        if [act eq a_secret_exit] [ leaving = 2 ]
+        = 1
+    ]
+    if [act_on_tag l, act, rules[sp].speed] [
+        flip_switch l, rules[sp].again
+        if [not rules[sp].again] [ level.lines[l].special = 0 ]
+        = 1
+    ]
+    = 0
+]
+
+# ---- Lights ------------------------------------------------------------------------------------------------
+struct Lamp [
+    int sector
+    # 1 random flicker, 2 strobe, 3 glow, 4 fire
+    int how
+    int low
+    int high
+    int timer
+    int dark
+    int dir
+]
+ptr Lamp lamps = null
+int lamp_count = 0
+int lamp_room = 4096
+
+fn add_lamp [int s, int how, int dark] int [
+    if [lamp_count ge lamp_room] [ = 0 ]
+    int n = lamp_count
+    lamp_count = lamp_count add 1
+    int high = level.sectors[s].light
+    int low = neighbour_light s, 0, high
+    if [low eq high and how ne 3] [ low = 0 ]
+    if [how eq 4] [ low = num.min_int high, [neighbour_light s, 0, high add 16] ]
+    lamps[n].sector = s
+    lamps[n].how = how
+    lamps[n].low = low
+    lamps[n].high = high
+    lamps[n].timer = num.rnd [] band 7 add 1
+    lamps[n].dark = dark
+    lamps[n].dir = 0 sub 1
+    = 0
+]
+
+fn run_lamp [int n] int [
+    int s = lamps[n].sector
+    if [lamps[n].how eq 3] [
+        int v = level.sectors[s].light add lamps[n].dir mul 8
+        if [v le lamps[n].low] [
+            v = lamps[n].low
+            lamps[n].dir = 1
+        ]
+        if [v ge lamps[n].high] [
+            v = lamps[n].high
+            lamps[n].dir = 0 sub 1
+        ]
+        level.sectors[s].light = v
+        = 0
+    ]
+    lamps[n].timer = lamps[n].timer sub 1
+    if [lamps[n].timer gt 0] [ = 0 ]
+    if [lamps[n].how eq 4] [
+        level.sectors[s].light = num.max_int lamps[n].low, [lamps[n].high sub [num.rnd [] band 3] mul 16]
+        lamps[n].timer = 4
+        = 0
+    ]
+    int lit = 0
+    if [level.sectors[s].light eq lamps[n].high] [ lit = 1 ]
+    if [lit] [ level.sectors[s].light = lamps[n].low ]
+    else [ level.sectors[s].light = lamps[n].high ]
+    if [lamps[n].how eq 1] [
+        lamps[n].timer = num.rnd [] band 7 add 1
+        if [not lit] [ lamps[n].timer = num.rnd [] band 63 add 1 ]
+    ] else [
+        lamps[n].timer = 5
+        if [lit] [ lamps[n].timer = lamps[n].dark ]
+    ]
+    = 0
+]
+
+# ---- Level start and every tic -------------------------------------------------------------------------------
+pub fn begin_level [] int [
+    if [not rules] [
+        define []
+        movers = sys.alloc mover_room
+        lamps = sys.alloc lamp_room
+        buttons = sys.alloc 16
+    ]
+    mover_used = 0
+    lamp_count = 0
+    leaving = 0
+    clock = 0
+    int i = 0
+    while [i lt 16] [
+        buttons[i].timer = 0
+        i = i add 1
+    ]
+    i = 0
+    while [i lt level.sector_count] [
+        int sp = level.sectors[i].special
+        if [sp eq 1] [ add_lamp i, 1, 0 ]
+        if [sp eq 2 or sp eq 4 or sp eq 13] [ add_lamp i, 2, 15 ]
+        if [sp eq 3 or sp eq 12] [ add_lamp i, 2, 35 ]
+        if [sp eq 8] [ add_lamp i, 3, 0 ]
+        if [sp eq 17] [ add_lamp i, 4, 0 ]
+        if [sp eq 9] [ th.secret_total = th.secret_total add 1 ]
+        if [sp eq 10 or sp eq 14] [
+            # Doors on a timer: shut after 30 seconds, or open after five minutes.
+            int m = start i, a_raise, 0, 2.0, level.sectors[i].floor, [lowest_ceil i sub 4.0]
+            if [m ge 0] [
+                movers[m].timer = 1050
+                if [sp eq 14] [
+                    movers[m].act = a_close_open
+                    movers[m].timer = 10500
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn tick [] int [
+    clock = clock add 1
+    int i = 0
+    while [i lt mover_used] [
+        if [movers[i].act ne 0] [ run_mover i ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt lamp_count] [
+        run_lamp i
+        i = i add 1
+    ]
+    i = 0
+    while [i lt 16] [
+        if [buttons[i].timer gt 0] [
+            buttons[i].timer = buttons[i].timer sub 1
+            if [buttons[i].timer eq 0] [
+                set_part buttons[i].side, buttons[i].part, buttons[i].tex
+                th.sound_at 'DSSWTCHN', th.all[th.player].x, th.all[th.player].y
+            ]
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt level.line_count] [
+        if [level.lines[i].special eq 48] [ level.sides[level.lines[i].side0].xoff = level.sides[level.lines[i].side0].xoff add 1.0 ]
+        i = i add 1
+    ]
+    # Lines crossed or shot since last time.
+    i = 0
+    while [i lt move.crossed_count] [
+        if [move.crossed_side[i] lt 0] [ struck move.crossed[i], move.crosser[i] ]
+        else [ cross move.crossed[i], move.crosser[i], move.crossed_side[i] ]
+        i = i add 1
+    ]
+    move.crossed_count = 0
+    = 0
+]
+
+# Some maps open up once every boss of a kind is dead.
+pub fn boss_check [int id, int episode, int map] int [
+    int act = 0
+    int tag = 666
+    if [episode eq 0] [
+        if [map eq 7 and id eq 67] [ act = a_to_lowest ]
+        if [map eq 7 and id eq 68] [
+            act = a_up_texture
+            tag = 667
+        ]
+        if [id eq 72] [ act = a_open ]
+    ] else [
+        if [map eq 8] [
+            if [episode eq 1 and id eq 3003] [ act = a_to_lowest ]
+            if [episode eq 2 and id eq 16] [ act = a_exit ]
+            if [episode eq 3 and id eq 7] [ act = a_exit ]
+            if [episode eq 4 and id eq 7] [ act = a_to_lowest ]
+        ]
+        if [episode eq 4 and map eq 6 and id eq 16] [ act = a_open ]
+    ]
+    if [act eq 0] [ = 0 ]
+    int i = 1
+    while [i lt th.used] [
+        if [th.is_kind i, id and th.all[i].health gt 0] [ = 0 ]
+        i = i add 1
+    ]
+    if [act eq a_exit] [
+        leaving = 1
+        = 1
+    ]
+    i = 0
+    while [i lt level.sector_count] [
+        if [level.sectors[i].tag eq tag and level.sectors[i].mover eq 0] [
+            float speed = 1.0
+            if [act eq a_open] [ speed = 8.0 ]
+            set_going i, act, speed, 0
+        ]
+        i = i add 1
+    ]
+    = 1
+]

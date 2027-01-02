@@ -1,0 +1,7 @@
+[package]
+name = "build-app"
+version = "0.1.0"
+entry = "src/main.zn"
+
+[dependencies]
+math = { path = "../build-math", version = "~0.2.0" }

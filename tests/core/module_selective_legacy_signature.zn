@@ -1,0 +1,11 @@
+use './modules/legacy_point.zn' only [Point as Coordinate, make_point as create]
+
+fn coordinate_value [Coordinate point] int [
+    = point.x
+]
+
+fn main [] int [
+    Coordinate point = create []
+    if [coordinate_value point ne 42] [ = 1 ]
+    = 0
+]

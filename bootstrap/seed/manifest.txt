@@ -1,0 +1,4 @@
+Zinc trusted seed
+platform=linux-x86_64
+verification=linked stage2==stage3==stage4 byte-for-byte
+source=build/zincc

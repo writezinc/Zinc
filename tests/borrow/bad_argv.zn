@@ -1,0 +1,6 @@
+# expect: cannot release 'argv'
+fn main [int argc, ptr str argv] int [
+    str first = argv[0]
+    sys.free argv
+    = argc
+]

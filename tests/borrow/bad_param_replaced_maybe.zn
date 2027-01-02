@@ -1,0 +1,13 @@
+# expect: may already have been released
+use io
+fn shout [str word, int n] int [
+    if [n] [ word = str.concat word, '!' ]
+    sys.free word
+    = 0
+]
+fn main [int argc, ptr str argv] int [
+    str s = str.concat 'a', 'b'
+    shout s, 0
+    io.print s
+    = 0
+]

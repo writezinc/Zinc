@@ -1,0 +1,2 @@
+use './names_b.zn' as w
+pub fn second [] int [ = w.update [] ]

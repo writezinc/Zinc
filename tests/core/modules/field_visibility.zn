@@ -1,0 +1,8 @@
+pub struct Record [
+    pub int code
+    int secret
+]
+
+pub fn make_record [] Record [
+    = Record [7, 99]
+]

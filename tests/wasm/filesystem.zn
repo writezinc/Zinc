@@ -1,0 +1,53 @@
+fn main [] int [
+    str source = '/sandbox/zinc-wasi-roundtrip.txt'
+    str renamed = '/sandbox/zinc-wasi-roundtrip-renamed.txt'
+    int wrote = fs.write_text source, 'from WASI'
+    if [wrote eq 0] [ = 1 ]
+    if [not fs.exists source] [ = 2 ]
+    if [not fs.rename source, renamed] [ = 3 ]
+    if [fs.exists source] [ = 4 ]
+    str text = fs.read_text renamed
+    if [not str.eq text, 'from WASI'] [ = 7 ]
+    if [not fs.remove renamed] [ = 5 ]
+    if [fs.exists renamed] [ = 6 ]
+
+    str missing_text = fs.read_text '/sandbox/zinc-wasi-missing.txt'
+    if [missing_text] [ = 20 ]
+    if [str.eq missing_text, ''] [ = 21 ]
+    str missing_entries = fs.list '/sandbox/zinc-wasi-missing-dir'
+    if [missing_entries] [ = 22 ]
+
+    str directory = '/sandbox/zinc-wasi-dir'
+    str nested = '/sandbox/zinc-wasi-dir/nested.txt'
+    if [not fs.mkdir directory] [ = 8 ]
+    str empty_entries = fs.list directory
+    if [str.len empty_entries ne 0] [ = 12 ]
+    if [not empty_entries] [ = 23 ]
+    if [fs.write_text '/outside/zinc-wasi-denied.txt', 'no'] [ = 13 ]
+    if [not fs.write_text nested, 'inside'] [ = 9 ]
+    str entries = fs.list directory
+    if [not str.starts entries, 'nested.txt'] [ = 14 ]
+    if [str.len entries ne 11] [ = 15 ]
+    if [not fs.remove nested] [ = 10 ]
+    if [not fs.rmdir directory] [ = 11 ]
+
+    str empty_text_path = '/sandbox/zinc-wasi-empty.txt'
+    if [not fs.write_text empty_text_path, ''] [ = 24 ]
+    str empty_text = fs.read_text empty_text_path
+    if [not empty_text] [ = 25 ]
+    if [not str.eq empty_text, ''] [ = 26 ]
+    if [not fs.remove empty_text_path] [ = 27 ]
+
+    bytes empty = bytes.alloc 0
+    str empty_path = '/sandbox/zinc-wasi-empty.bin'
+    if [fs.write_bytes empty_path, empty eq 0] [ = 16 ]
+    bytes empty_read = fs.read_bytes empty_path
+    if [not empty_read] [ = 17 ]
+    if [bytes.len empty_read ne 0] [ = 18 ]
+    if [not fs.remove empty_path] [ = 19 ]
+    bytes.free empty_read
+    bytes.free empty
+
+    io.print 'WASI file: [text]'
+    = 0
+]

@@ -1,0 +1,454 @@
+# Structured control flow: the CFG of one function -> nested block / loop / if.
+#
+# Every CFG the frontend produces is reducible, so the dominator tree gives the nesting
+# (Ramsey, "Beyond Relooper", ICFP 2022):
+#   - a target of a back edge is a loop header and becomes `loop`; `br` to it continues;
+#   - a block with several forward predecessors is a merge point. Its immediate dominator
+#     opens a `block` that ends right before it; `br` to it leaves that block;
+#   - any other block has one predecessor and is emitted in place of the jump to it.
+# The walk keeps its own stack of open constructs, so deep nesting costs no recursion.
+# Irreducible graphs fall back to the dispatcher in lower.zn.
+
+# Records of the current function, indexed once.
+str g_ws_ir = ''
+bytes g_ws_raw = null
+ptr int g_ws_starts = null
+int g_ws_records = 0
+
+int g_ws_blocks = 0
+ptr str g_ws_label = null
+ptr int g_ws_first = null
+ptr int g_ws_last = null
+# Successors: the taken and the other edge, or -1. A plain branch only uses the first.
+ptr int g_ws_yes = null
+ptr int g_ws_no = null
+# Phi records of each block, linked through g_ws_phi_next.
+ptr int g_ws_phi = null
+ptr int g_ws_phi_next = null
+# Label hash table (open addressing) -> block index.
+ptr int g_ws_hash = null
+int g_ws_hash_size = 0
+
+int g_ws_reached = 0
+ptr int g_ws_order = null
+ptr int g_ws_number = null
+ptr int g_ws_idom = null
+ptr int g_ws_forward = null
+ptr int g_ws_is_loop = null
+# Merge-point children in the dominator tree, latest in reverse postorder first.
+ptr int g_ws_merge = null
+ptr int g_ws_merge_next = null
+
+# Open constructs: 0 = block ending before target, 1 = loop at target, 2 = if whose
+# else path is the edge from -> target.
+int g_ws_depth = 0
+int g_ws_open_capacity = 0
+ptr int g_ws_open_kind = null
+ptr int g_ws_open_target = null
+ptr int g_ws_open_from = null
+
+fn ws_ints [int count, int value] ptr int [
+    ptr int list = sys.alloc [count add 1]
+    if [not list] [
+        fatal 'could not allocate wasm control-flow tables'
+        = null
+    ]
+    int i = 0
+    while [i le count] [
+        list[i] = value
+        i = i add 1
+    ]
+    = list
+]
+
+fn ws_field [int record, int wanted] str [
+    = ir_index_field g_ws_ir, g_ws_starts, record, wanted
+]
+
+fn ws_hash_slot [str label] int [
+    int slot = fn_index_hash label, 0
+    slot = slot band [g_ws_hash_size sub 1]
+    while [g_ws_hash[slot] ge 0] [
+        int block = g_ws_hash[slot]
+        if [str.eq g_ws_label[block], label] [ = slot ]
+        slot = [slot add 1] band [g_ws_hash_size sub 1]
+    ]
+    = slot
+]
+
+fn ws_block_of [str label] int [
+    int slot = ws_hash_slot label
+    int block = g_ws_hash[slot]
+    if [block lt 0] [
+        str msg = str.concat 'unknown block ', label
+        wasm_reject msg
+        = 0
+    ]
+    = block
+]
+
+# Split the function into blocks and record successors and phis.
+fn ws_scan [str ir] int [
+    g_ws_ir = ir
+    g_ws_records = ir_index_record_count ir
+    g_ws_starts = ws_ints g_ws_records, 0
+    ir_index_fill ir, g_ws_records, g_ws_starts
+    g_ws_raw = bytes.from_str ir
+    if [not g_ws_raw] [ = fatal 'could not allocate wasm function text' ]
+    int count = 1
+    int r = 0
+    while [r lt g_ws_records] [
+        str op = ws_field r, 0
+        if [str.eq op, 'label'] [ count = count add 1 ]
+        sys.free op
+        r = r add 1
+    ]
+    g_ws_blocks = count
+    g_ws_label = sys.alloc count
+    if [not g_ws_label] [ = fatal 'could not allocate wasm control-flow tables' ]
+    g_ws_first = ws_ints count, 0
+    g_ws_last = ws_ints count, 0
+    g_ws_yes = ws_ints count, [0 sub 1]
+    g_ws_no = ws_ints count, [0 sub 1]
+    g_ws_phi = ws_ints count, [0 sub 1]
+    g_ws_phi_next = ws_ints g_ws_records, [0 sub 1]
+    g_ws_hash_size = 16
+    while [g_ws_hash_size lt count mul 2] [ g_ws_hash_size = g_ws_hash_size mul 2 ]
+    g_ws_hash = ws_ints g_ws_hash_size, [0 sub 1]
+    g_ws_label[0] = str.slice 'entry', 0, 5
+    int slot = ws_hash_slot 'entry'
+    g_ws_hash[slot] = 0
+
+    int block = 0
+    int last_phi = 0 sub 1
+    r = 0
+    while [r lt g_ws_records] [
+        str what = ws_field r, 0
+        if [str.eq what, 'label'] [
+            g_ws_last[block] = r
+            block = block add 1
+            g_ws_first[block] = r add 1
+            g_ws_label[block] = ws_field r, 1
+            int free_slot = ws_hash_slot g_ws_label[block]
+            g_ws_hash[free_slot] = block
+            last_phi = 0 sub 1
+        ]
+        if [str.eq what, 'phi'] [
+            if [last_phi lt 0] [ g_ws_phi[block] = r ] else [ g_ws_phi_next[last_phi] = r ]
+            last_phi = r
+        ]
+        sys.free what
+        r = r add 1
+    ]
+    g_ws_last[block] = g_ws_records
+
+    block = 0
+    while [block lt count] [
+        # A block without a terminator falls through to the next one.
+        int next = block add 1
+        if [next ge count] [ next = 0 sub 1 ]
+        if [g_ws_last[block] gt g_ws_first[block]] [
+            int end = g_ws_last[block] sub 1
+            str term = ws_field end, 0
+            if [str.eq term, 'return' or str.eq term, 'unreachable'] [ next = 0 sub 1 ]
+            if [str.eq term, 'branch'] [
+                str to = ws_field end, 1
+                next = ws_block_of to
+                sys.free to
+            ]
+            if [str.eq term, 'cbranch'] [
+                str yes = ws_field end, 2
+                str no = ws_field end, 3
+                next = ws_block_of yes
+                g_ws_no[block] = ws_block_of no
+                sys.free yes
+                sys.free no
+            ]
+            sys.free term
+        ]
+        g_ws_yes[block] = next
+        block = block add 1
+    ]
+    = 0
+]
+
+# Reverse postorder of the blocks reachable from entry.
+fn ws_number_blocks [int unused] int [
+    int n = g_ws_blocks
+    ptr int post = ws_ints n, 0
+    ptr int stack = ws_ints n, 0
+    # 0 = not seen, 1 = visiting its first successor, 2 = its second, 3 = finished.
+    ptr int state = ws_ints n, 0
+    int done = 0
+    int top = 1
+    state[0] = 1
+    while [top gt 0] [
+        int at = top sub 1
+        int block = stack[at]
+        int next = 0 sub 1
+        # Visit the second edge first, so the taken edge comes earlier in the order.
+        if [state[block] eq 1] [ next = g_ws_no[block] ]
+        if [state[block] eq 2] [ next = g_ws_yes[block] ]
+        if [state[block] eq 3] [
+            post[done] = block
+            done = done add 1
+            top = top sub 1
+        ]
+        else [
+            state[block] = state[block] add 1
+            if [next ge 0] [
+                if [state[next] eq 0] [
+                    state[next] = 1
+                    stack[top] = next
+                    top = top add 1
+                ]
+            ]
+        ]
+    ]
+    g_ws_reached = done
+    g_ws_order = ws_ints n, 0
+    g_ws_number = ws_ints n, [0 sub 1]
+    int i = 0
+    while [i lt done] [
+        int from_end = done sub 1 sub i
+        int placed = post[from_end]
+        g_ws_order[i] = placed
+        g_ws_number[placed] = i
+        i = i add 1
+    ]
+    sys.free post
+    sys.free stack
+    sys.free state
+    = done
+]
+
+fn ws_intersect [int left, int right] int [
+    int a = left
+    int b = right
+    while [a ne b] [
+        while [g_ws_number[a] gt g_ws_number[b]] [ a = g_ws_idom[a] ]
+        while [g_ws_number[b] gt g_ws_number[a]] [ b = g_ws_idom[b] ]
+    ]
+    = a
+]
+
+fn ws_relax_idom [int from, int to] int [
+    if [to le 0] [ = 0 ]
+    int best = from
+    if [g_ws_idom[to] ge 0] [ best = ws_intersect g_ws_idom[to], from ]
+    if [best eq g_ws_idom[to]] [ = 0 ]
+    g_ws_idom[to] = best
+    = 1
+]
+
+# Classify one edge. Returns 0 when it is a retreating edge into a block that does not
+# dominate its source, which makes the graph irreducible.
+fn ws_classify_edge [int from, int to] int [
+    if [to lt 0] [ = 1 ]
+    if [g_ws_number[to] gt g_ws_number[from]] [
+        g_ws_forward[to] = g_ws_forward[to] add 1
+        = 1
+    ]
+    int up = from
+    while [g_ws_number[up] gt g_ws_number[to]] [ up = g_ws_idom[up] ]
+    if [up ne to] [ = 0 ]
+    g_ws_is_loop[to] = 1
+    = 1
+]
+
+# Dominators (Cooper, Harvey and Kennedy), loop headers and merge points.
+# Returns 0 for an irreducible graph.
+fn ws_analyse [int unused] int [
+    int n = g_ws_blocks
+    ws_number_blocks 0
+    g_ws_idom = ws_ints n, [0 sub 1]
+    g_ws_forward = ws_ints n, 0
+    g_ws_is_loop = ws_ints n, 0
+    g_ws_merge = ws_ints n, [0 sub 1]
+    g_ws_merge_next = ws_ints n, [0 sub 1]
+    g_ws_idom[0] = 0
+    int changed = 1
+    while [changed] [
+        changed = 0
+        int i = 0
+        while [i lt g_ws_reached] [
+            int from = g_ws_order[i]
+            if [ws_relax_idom from, g_ws_yes[from]] [ changed = 1 ]
+            if [ws_relax_idom from, g_ws_no[from]] [ changed = 1 ]
+            i = i add 1
+        ]
+    ]
+    int e = 0
+    while [e lt g_ws_reached] [
+        int source = g_ws_order[e]
+        if [ws_classify_edge source, g_ws_yes[source] eq 0] [ = 0 ]
+        if [ws_classify_edge source, g_ws_no[source] eq 0] [ = 0 ]
+        e = e add 1
+    ]
+    int m = 0
+    while [m lt g_ws_reached] [
+        int block = g_ws_order[m]
+        if [g_ws_forward[block] gt 1] [
+            int parent = g_ws_idom[block]
+            g_ws_merge_next[block] = g_ws_merge[parent]
+            g_ws_merge[parent] = block
+        ]
+        m = m add 1
+    ]
+    = 1
+]
+
+fn ws_release [int unused] int [
+    int b = 0
+    while [b lt g_ws_blocks] [
+        sys.free g_ws_label[b]
+        b = b add 1
+    ]
+    sys.free g_ws_label
+    ir_index_free g_ws_starts
+    bytes.free g_ws_raw
+    sys.free g_ws_first
+    sys.free g_ws_last
+    sys.free g_ws_yes
+    sys.free g_ws_no
+    sys.free g_ws_phi
+    sys.free g_ws_phi_next
+    sys.free g_ws_hash
+    sys.free g_ws_order
+    sys.free g_ws_number
+    sys.free g_ws_idom
+    sys.free g_ws_forward
+    sys.free g_ws_is_loop
+    sys.free g_ws_merge
+    sys.free g_ws_merge_next
+    = 0
+]
+
+# ---- Emission --------------------------------------------------------------------------------
+
+fn ws_open [int kind, int target, int from] int [
+    if [g_ws_depth ge g_ws_open_capacity] [
+        int next = g_ws_open_capacity mul 2
+        if [next lt 64] [ next = 64 ]
+        if [g_ws_open_kind] [
+            g_ws_open_kind = sys.realloc g_ws_open_kind, next
+            g_ws_open_target = sys.realloc g_ws_open_target, next
+            g_ws_open_from = sys.realloc g_ws_open_from, next
+        ] else [
+            g_ws_open_kind = sys.alloc next
+            g_ws_open_target = sys.alloc next
+            g_ws_open_from = sys.alloc next
+        ]
+        if [not g_ws_open_kind or not g_ws_open_target or not g_ws_open_from] [
+            = fatal 'could not allocate wasm control-flow stack'
+        ]
+        g_ws_open_capacity = next
+    ]
+    g_ws_open_kind[g_ws_depth] = kind
+    g_ws_open_target[g_ws_depth] = target
+    g_ws_open_from[g_ws_depth] = from
+    g_ws_depth = g_ws_depth add 1
+    # block = 2, loop = 3, if = 4, all without a result.
+    wop [2 add kind]
+    = wop 64
+]
+
+fn ws_label_depth [int target] int [
+    int i = g_ws_depth sub 1
+    while [i ge 0] [
+        if [g_ws_open_kind[i] ne 2 and g_ws_open_target[i] eq target] [ = g_ws_depth sub 1 sub i ]
+        i = i sub 1
+    ]
+    wasm_reject 'internal error: jump target is not in scope'
+    = 0
+]
+
+# True when the edge has to be a `br` instead of placing its target inline.
+fn ws_is_jump [int from, int to] int [
+    if [g_ws_forward[to] gt 1] [ = 1 ]
+    = g_ws_number[to] le g_ws_number[from]
+]
+
+# Follow one edge. Returns the block to emit next, or -1 when control has left.
+fn ws_edge [int from, int to] int [
+    if [to lt 0] [
+        wop 0
+        = 0 sub 1
+    ]
+    wasm_phi_copies from, to
+    if [ws_is_jump from, to eq 0] [ = to ]
+    int depth = ws_label_depth to
+    # The end of the innermost block is already the next instruction.
+    int top = g_ws_depth sub 1
+    if [depth eq 0 and g_ws_open_kind[top] eq 0] [ = 0 sub 1 ]
+    wop_u 12, depth
+    = 0 sub 1
+]
+
+fn ws_plain_jump [int from, int to] int [
+    if [g_ws_phi[to] ge 0] [ = 0 ]
+    = ws_is_jump from, to
+]
+
+# Emit the records of a block and its terminator. Returns like ws_edge.
+fn ws_emit_block [int block] int [
+    int r = g_ws_first[block]
+    int stop = g_ws_last[block]
+    while [r lt stop and g_fatal_error eq 0] [
+        str op = ws_field r, 0
+        bool branch = str.eq op, 'branch'
+        bool conditional = str.eq op, 'cbranch'
+        bool leaves = str.eq op, 'return' or str.eq op, 'unreachable'
+        sys.free op
+        if [branch] [ = ws_edge block, g_ws_yes[block] ]
+        if [conditional] [
+            int yes = g_ws_yes[block]
+            int no = g_ws_no[block]
+            str condition = ws_field r, 1
+            wasm_push condition, 'bool'
+            sys.free condition
+            if [ws_plain_jump block, yes] [
+                wop_u 13, ws_label_depth yes
+                = ws_edge block, no
+            ]
+            if [ws_plain_jump block, no] [
+                wop 69
+                wop_u 13, ws_label_depth no
+                = ws_edge block, yes
+            ]
+            ws_open 2, no, block
+            = ws_edge block, yes
+        ]
+        g_wf_record = r
+        str line = ir_index_line g_ws_ir, g_ws_starts, r
+        wasm_lower_record line
+        sys.free line
+        if [leaves] [ = 0 sub 1 ]
+        r = r add 1
+    ]
+    = ws_edge block, g_ws_yes[block]
+]
+
+fn ws_emit_function [int unused] int [
+    g_ws_depth = 0
+    int block = 0
+    while [block ge 0 and g_fatal_error eq 0] [
+        if [g_ws_is_loop[block]] [ ws_open 1, block, 0 ]
+        int merge = g_ws_merge[block]
+        while [merge ge 0] [
+            ws_open 0, merge, 0
+            merge = g_ws_merge_next[merge]
+        ]
+        block = ws_emit_block block
+        while [block lt 0 and g_ws_depth gt 0 and g_fatal_error eq 0] [
+            g_ws_depth = g_ws_depth sub 1
+            int kind = g_ws_open_kind[g_ws_depth]
+            int target = g_ws_open_target[g_ws_depth]
+            wop 11
+            if [kind eq 0] [ block = target ]
+            if [kind eq 2] [ block = ws_edge g_ws_open_from[g_ws_depth], target ]
+        ]
+    ]
+    # Every path has returned or jumped.
+    = wop 0
+]

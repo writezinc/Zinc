@@ -1,0 +1,5 @@
+fn main [] int [
+    int result = process.exec 'curl', '--connect-timeout\n1\n--max-time\n2\n--silent\n--output\n/dev/null\nhttp://127.0.0.1:__NETWORK_PORT__'
+    if [result eq 0] [ = 1 ]
+    = 0
+]

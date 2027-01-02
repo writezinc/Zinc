@@ -1,0 +1,8 @@
+# expect: 'p' may already have been released
+fn main [] int [
+    ptr int p = sys.alloc 1
+    ptr int q = sys.realloc p, 8
+    p[0] = 1
+    sys.free q
+    = 0
+]

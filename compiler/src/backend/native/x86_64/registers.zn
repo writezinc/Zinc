@@ -1,0 +1,77 @@
+# Keep short integer live ranges in EAX, R10D and R11D. Count the definition and all
+# references, including phi inputs. Hash collisions only force spills.
+bytes g_native_mentions = null
+str g_native_eax = null
+str g_native_r10 = null
+str g_native_r11 = null
+bool g_native_keep_eax = false
+
+fn native_count_mentions [bytes raw] int [
+    g_native_mentions = bytes.alloc 4096
+    if [not g_native_mentions] [ = 0 ]
+    int n = bytes.len raw
+    int i = 0
+    while [i lt n] [
+        if [bytes.at raw, i eq 36 and bytes.at raw, [i add 1] eq 118] [
+            i = i add 2
+            int key = 0
+            while [i lt n] [
+                int digit = bytes.at raw, i
+                if [digit lt 48 or digit gt 57] [ break ]
+                key = [key mul 10 add digit sub 48] band 4095
+                i = i add 1
+            ]
+            int count = bytes.at g_native_mentions, key
+            if [count lt 3] [ bytes.set g_native_mentions, key, [count add 1] ]
+        ] else [ i = i add 1 ]
+    ]
+    = 1
+]
+
+# Decide before emitting any instruction for this record. Spill on a
+# different operand, control-flow boundary, call or implicit clobber.
+fn native_plan_eax [bytes code, str op, str a, str b, str c] int [
+    bool producer = str.eq op, 'arith_int' or str.eq op, 'compare_int' or str.eq op, 'compare_bool'
+    g_native_keep_eax = false
+    # R10D and R11D survive the integer arithmetic and comparison
+    # sequences. Spill before other instructions, including control flow.
+    if [not producer] [
+        if [g_native_r10] [
+            int slot = native_slot_put g_native_r10
+            native_emit_bytes code, '68|137'
+            native_stack_operand code, 2, native_slot_offset slot
+            sys.free g_native_r10
+            g_native_r10 = null
+        ]
+        if [g_native_r11] [
+            int slot = native_slot_put g_native_r11
+            native_emit_bytes code, '68|137'
+            native_stack_operand code, 3, native_slot_offset slot
+            sys.free g_native_r11
+            g_native_r11 = null
+        ]
+    ]
+    if [g_native_eax] [
+        bool consume = producer and str.eq c, g_native_eax
+        if [str.eq op, 'return' and str.eq b, g_native_eax] [ consume = true ]
+        if [str.eq op, 'cbranch' and str.eq a, g_native_eax] [ consume = true ]
+        if [not consume] [
+            if [producer and not g_native_r10] [
+                native_emit_bytes code, '65|137|194'
+                g_native_r10 = g_native_eax
+            ] else [ if [producer and not g_native_r11] [
+                native_emit_bytes code, '65|137|195'
+                g_native_r11 = g_native_eax
+            ] else [
+                native_store_eax code, g_native_eax
+                sys.free g_native_eax
+            ] ]
+            g_native_eax = null
+        ]
+    ]
+    if [producer and g_native_mentions] [
+        int id = ir_temp_id a
+        if [id gt 0 and bytes.at g_native_mentions, [id band 4095] eq 2] [ g_native_keep_eax = true ]
+    ]
+    = 1
+]

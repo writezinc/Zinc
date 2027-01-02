@@ -1,0 +1,9 @@
+# sbc:borrow
+extern fn strlen [ptr char s] long
+fn main [] int [
+    str s = str.concat 'ab', 'c'
+    int n = strlen s as ptr char
+    io.print s
+    sys.free s
+    = n sub 3
+]

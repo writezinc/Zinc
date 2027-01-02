@@ -1,0 +1,17 @@
+# expect: 'p' may already have been released
+fn later [ptr int p, int n] int [
+    if [n gt 0] [ = now p, [n sub 1] ]
+    = 0
+]
+fn now [ptr int p, int n] int [
+    if [n eq 0] [
+        sys.free p
+        = 0
+    ]
+    = later p, n
+]
+fn main [] int [
+    ptr int p = sys.alloc 1
+    later p, 3
+    = p[0]
+]

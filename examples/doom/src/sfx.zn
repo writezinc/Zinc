@@ -1,0 +1,203 @@
+# Sound effects and music from the WAD, mixed here and piped to whichever player the system has.
+# There is no audio library to install: without a player the game is simply silent.
+use './wad.zn' as wad
+use './things.zn' as th
+use './hear.zn' as hear
+use './fm.zn' as fm
+use './tune.zn' as tune
+use './songs.zn' as songs
+use 'zinc-time' as time
+
+# sbc:handle
+extern fn popen [str cmd, str mode] ptr char
+# sbc:borrow
+extern fn fileno [ptr char stream] int
+extern fn fcntl [int fd, int cmd, long arg] int
+# sbc:borrow
+extern fn write [int fd, ptr char data, long size] long
+# sbc:keep
+extern fn signal [int number, long handler] long
+
+int rate = 22050
+int fd = 0
+bytes out = null
+int start_ms = 0
+int sent = 0
+
+struct Voice [
+    int lump
+    int count
+    # Sample position and step in 1/4096 of a sample.
+    int pos
+    int step
+    int left
+    int right
+    int born
+]
+ptr Voice voices = null
+int births = 0
+# The next slice of music, and whether there is any.
+ptr int music_l = null
+ptr int music_r = null
+pub bool music = true
+
+pub fn open [] int [
+    str cmd = process.env 'DOOM_SOUND'
+    int own = 0
+    if [cmd] [ if [str.len cmd gt 0] [ own = 1 ] ]
+    if [not own] [ cmd = 'exec 2>/dev/null; if command -v pacat; then exec pacat --raw --format=s16le --rate=22050 --channels=2 --latency-msec=40; elif command -v aplay; then exec aplay -q -t raw -f S16_LE -r 22050 -c 2 -B 60000; elif command -v pw-cat; then exec pw-cat -p --rate 22050 --channels 2 --format s16 --latency 40ms -; fi >/dev/null' ]
+    # Losing the player must not end the game.
+    signal 13, 1
+    ptr char pipe = popen cmd, 'w'
+    if [not pipe] [ = 0 ]
+    fd = fileno pipe
+    # Never wait for the player, and keep the pipe short so sounds are prompt.
+    if [not own] [
+        fcntl fd, 4, 2048
+        fcntl fd, 1031, 16384
+    ]
+    out = bytes.alloc 4096
+    voices = sys.alloc 16
+    int i = 0
+    while [i lt 16] [
+        voices[i].lump = 0 sub 1
+        i = i add 1
+    ]
+    if [music] [
+        music_l = sys.alloc fm.SLICE
+        music_r = sys.alloc fm.SLICE
+        ptr float numbers = sys.alloc fm.NUMBERS
+        ptr float softer = sys.alloc 128
+        ptr int tables = sys.alloc fm.TABLES
+        ptr int channels = sys.alloc tune.CHANNEL_WORDS
+        ptr int tracks = sys.alloc tune.TRACK_WORDS
+        ptr int ops = sys.alloc fm.OP_WORDS
+        ptr int players = sys.alloc fm.VOICE_WORDS
+        fm.setup rate, tables, players, ops, numbers
+        tune.setup tracks, channels, softer
+    ]
+    start_ms = time.now_ms []
+    = 1
+]
+
+# Play the song for a screen of the game, unless it is playing already.
+pub fn song_for [int screen] int [
+    if [fd eq 0 or not music or songs.choose screen eq 0] [ = 0 ]
+    if [songs.lump lt 0] [ = tune.stop [] ]
+    bytes data = wad.file_of songs.lump
+    bytes bank = wad.file_of songs.bank
+    = tune.play [[bytes.ptr data] as ptr int], [wad.place_of songs.lump], [wad.size songs.lump], [[bytes.ptr bank] as ptr int], [wad.place_of songs.bank], [wad.size songs.bank], [songs.loops eq 1]
+]
+
+fn play [int n] int [
+    if [hear.place n eq 0] [ = 0 ]
+    # Take a free voice, or the oldest.
+    int v = 0
+    int i = 0
+    while [i lt 16] [
+        if [voices[i].lump lt 0] [
+            v = i
+            break
+        ]
+        if [voices[i].born lt voices[v].born] [ v = i ]
+        i = i add 1
+    ]
+    births = births add 1
+    voices[v].lump = hear.lump
+    voices[v].count = hear.count
+    voices[v].pos = 0
+    voices[v].step = [hear.rate mul 4096.0 div rate] as int
+    voices[v].left = [hear.left mul 70.0] as int
+    voices[v].right = [hear.right mul 70.0] as int
+    voices[v].born = births
+    = 1
+]
+
+fn put16 [int at, int value] int [
+    if [value gt 32767] [ value = 32767 ]
+    if [value lt 0 sub 32768] [ value = 0 sub 32768 ]
+    bytes.set out, at, [value band 255]
+    bytes.set out, [at add 1], [[value shr 8] band 255]
+    = 0
+]
+
+# Mix 512 stereo frames and hand them over.
+fn mix [] int [
+    int i = 0
+    while [i lt 512] [
+        int l = 0
+        int r = 0
+        if [music] [
+            int k = i band 15
+            if [k eq 0] [
+                int j = 0
+                while [j lt 16] [
+                    music_l[j] = 0
+                    music_r[j] = 0
+                    j = j add 1
+                ]
+                tune.step []
+                fm.slice music_l, music_r, 1300
+            ]
+            l = music_l[k]
+            r = music_r[k]
+        ]
+        int v = 0
+        while [v lt 16] [
+            if [voices[v].lump ge 0] [
+                int at = voices[v].pos shr 12
+                if [at ge voices[v].count] [ voices[v].lump = 0 sub 1 ]
+                else [
+                    int s = wad.u8 voices[v].lump, [24 add at] sub 128
+                    l = l add s mul voices[v].left
+                    r = r add s mul voices[v].right
+                    voices[v].pos = voices[v].pos add voices[v].step
+                ]
+            ]
+            v = v add 1
+        ]
+        put16 [i mul 4], l
+        put16 [i mul 4 add 2], r
+        i = i add 1
+    ]
+    write fd, [bytes.ptr out], 2048
+    sent = sent add 512
+    = 0
+]
+
+# Start the sounds the game asked for and stay about 60 ms ahead of the clock.
+pub fn update [] int [
+    int i = 0
+    if [fd gt 0] [
+        while [i lt th.noise_count] [
+            play i
+            i = i add 1
+        ]
+        int elapsed = time.now_ms [] sub start_ms add 60
+        int due = elapsed mul 22 add elapsed div 20
+        # After a pause, skip ahead rather than play catch-up.
+        if [due sub sent gt 11025] [ sent = due sub 2048 ]
+        while [sent lt due] [ mix [] ]
+    ]
+    th.noise_count = 0
+    = 0
+]
+
+# For scripted runs: mix exactly one game tic, whatever the clock says.
+int owed = 0
+pub fn update_tic [] int [
+    if [fd gt 0] [
+        int i = 0
+        while [i lt th.noise_count] [
+            play i
+            i = i add 1
+        ]
+        owed = owed add 630
+        while [owed ge 512] [
+            mix []
+            owed = owed sub 512
+        ]
+    ]
+    th.noise_count = 0
+    = 0
+]

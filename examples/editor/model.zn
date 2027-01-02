@@ -1,0 +1,10 @@
+pub struct Point [
+    pub int x
+    int secret
+]
+
+pub Point origin = Point [10, 99]
+
+pub fn add [int left, int right] int [
+    = left add right
+]

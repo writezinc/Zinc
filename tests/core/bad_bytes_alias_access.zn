@@ -1,0 +1,10 @@
+fn main [] int [
+    bytes owner = bytes.from_str 'abc'
+    bytes alias = owner
+    bytes second_alias = alias
+    bytes other = bytes.from_str 'abc'
+    bytes.free owner
+    int size = bytes.len other
+    bytes.free other
+    = bytes.at second_alias, [size sub 3]
+]

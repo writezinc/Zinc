@@ -1,0 +1,115 @@
+use 'zinc-test' as t
+use 'zinc-str' as s
+
+fn search_tests [ptr t.Suite u] int [
+    t.group u, 'search'
+    t.eq_int u, 'find', [s.find 'hello world', 'o'], 4
+    t.eq_int u, 'find missing', [s.find 'hello', 'z'], [0 sub 1]
+    t.eq_int u, 'find from', [s.find_from 'hello world', 'o', 5], 7
+    t.eq_int u, 'find last', [s.find_last 'a.b.c', '.'], 3
+    t.eq_int u, 'find empty needle', [s.find 'abc', ''], 0
+    t.ok u, 'contains', [s.contains 'zinc lang', 'nc l']
+    t.not_ok u, 'not contains', [s.contains 'zinc', 'zincs']
+    t.ok u, 'ends', [s.ends 'main.zn', '.zn']
+    t.not_ok u, 'ends longer suffix', [s.ends 'zn', 'main.zn']
+    t.eq_int u, 'count', [s.count 'a,b,,c', ','], 3
+    t.eq_int u, 'count non-overlapping', [s.count 'aaaa', 'aa'], 2
+    = 0
+]
+
+fn transform_tests [ptr t.Suite u] int [
+    t.group u, 'transform'
+    t.eq_str u, 'replace all', [s.replace 'a-b-c', '-', '+'], 'a+b+c'
+    t.eq_str u, 'replace longer', [s.replace 'one two', 'two', 'three'], 'one three'
+    t.eq_str u, 'replace with empty', [s.replace 'a b c', ' ', ''], 'abc'
+    t.eq_str u, 'replace none', [s.replace 'abc', 'x', 'y'], 'abc'
+    t.eq_str u, 'replace empty old', [s.replace 'abc', '', 'y'], 'abc'
+    t.eq_str u, 'repeat', [s.repeat 'ab', 3], 'ababab'
+    t.eq_str u, 'repeat zero', [s.repeat 'ab', 0], ''
+    t.eq_str u, 'upper', [s.upper 'Zinc 1.0!'], 'ZINC 1.0!'
+    t.eq_str u, 'lower', [s.lower 'Zinc LANG'], 'zinc lang'
+    t.eq_str u, 'pad left', [s.pad_left '42', 5, '0'], '00042'
+    t.eq_str u, 'pad right', [s.pad_right 'ab', 4, '.'], 'ab..'
+    t.eq_str u, 'pad already wide', [s.pad_left 'abcdef', 3, ' '], 'abcdef'
+    = 0
+]
+
+fn split_tests [ptr t.Suite u] int [
+    t.group u, 'split'
+    s.Parts parts = s.split 'a,b,,c', ','
+    t.eq_int u, 'count', parts.count, 4
+    t.eq_str u, 'first', [s.part parts, 0], 'a'
+    t.eq_str u, 'empty middle', [s.part parts, 2], ''
+    t.eq_str u, 'last', [s.part parts, 3], 'c'
+    t.eq_str u, 'out of range', [s.part parts, 9], ''
+    t.eq_str u, 'join', [s.join parts, ' | '], 'a | b |  | c'
+    s.free_parts parts
+    s.Parts words = s.split 'one::two', '::'
+    t.eq_str u, 'multi-char separator', [s.part words, 1], 'two'
+    s.free_parts words
+    s.Parts whole = s.split 'abc', ''
+    t.eq_int u, 'empty separator', whole.count, 1
+    s.free_parts whole
+    = 0
+]
+
+fn parse_tests [ptr t.Suite u] int [
+    t.group u, 'to_int'
+    s.Int a = s.to_int '123'
+    t.ok u, 'plain ok', a.ok
+    t.eq_int u, 'plain', a.value, 123
+    s.Int b = s.to_int '-45'
+    t.eq_int u, 'negative', b.value, [0 sub 45]
+    s.Int c = s.to_int '+7'
+    t.eq_int u, 'plus sign', c.value, 7
+    s.Int d = s.to_int '2147483647'
+    t.ok u, 'max ok', d.ok
+    t.eq_int u, 'max', d.value, 2147483647
+    s.Int e = s.to_int '-2147483648'
+    t.ok u, 'min ok', e.ok
+    s.Int f = s.to_int '2147483648'
+    t.not_ok u, 'overflow rejected', f.ok
+    s.Int g = s.to_int '-2147483649'
+    t.not_ok u, 'underflow rejected', g.ok
+    s.Int h = s.to_int '12a'
+    t.not_ok u, 'junk rejected', h.ok
+    s.Int i = s.to_int ''
+    t.not_ok u, 'empty rejected', i.ok
+    s.Int j = s.to_int '-'
+    t.not_ok u, 'sign only rejected', j.ok
+    = 0
+]
+
+fn builder_tests [ptr t.Suite u] int [
+    t.group u, 'builder'
+    ptr s.Builder b = s.builder []
+    t.eq_str u, 'empty', [s.build b], ''
+    s.add b, 'n='
+    s.add_int b, 42
+    t.eq_str u, 'mixed', [s.build b], 'n=42'
+    s.close b
+    # 20,000 appends crosses many chunks; check length and both ends.
+    ptr s.Builder big = s.builder []
+    int k = 0
+    while [k lt 20000] [
+        s.add big, 'xy'
+        k = k add 1
+    ]
+    s.add big, 'END'
+    str text = s.build big
+    t.eq_int u, 'large length', [str.len text], 40003
+    t.ok u, 'large start', [str.starts text, 'xyxy']
+    t.ok u, 'large end', [s.ends text, 'xyEND']
+    s.close big
+    = 0
+]
+
+fn main [] int [
+    ptr t.Suite u = t.suite 'zinc-str'
+    search_tests u
+    transform_tests u
+    split_tests u
+    parse_tests u
+    builder_tests u
+    = t.finish u
+]

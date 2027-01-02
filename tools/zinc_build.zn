@@ -1,0 +1,295 @@
+use fs
+use path
+use process
+use bytes
+use io
+
+int g_source_failed = 0
+
+fn fail_step [str step, int status] int [
+    io.print 'build failed: [step]'
+    = status
+]
+
+fn run [str program, str args, str step] int [
+    int status = process.exec program, args
+    if [status ne 0] [ = fail_step step, status ]
+    = 0
+]
+
+fn append_source [str whole, str file] str [
+    str part = fs.read_text file
+    if [not part] [
+        io.print 'cannot read compiler module: [file]'
+        g_source_failed = 1
+        = whole
+    ]
+    str with_part = str.concat whole, part
+    = str.concat with_part, str.chr 10
+]
+
+fn compiler_source [] str [
+    str out = ''
+    str manifest = fs.read_text 'compiler/sources.list'
+    if [not manifest] [
+        io.print 'cannot read compiler source manifest: compiler/sources.list'
+        g_source_failed = 1
+        = ''
+    ]
+    int n = str.len manifest
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at manifest, i eq 10] [
+            str file = str.trim str.slice manifest, start, i
+            start = i add 1
+            if [not str.eq file, '' and not str.starts file, '#'] [
+                out = append_source out, file
+                if [g_source_failed] [ = '' ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = out
+]
+
+fn clang_program [] str [
+    str value = process.env 'CLANG'
+    if [value] [ = value ]
+    = 'clang'
+]
+
+fn trusted_seed [] str [
+    str explicit = process.env 'ZINC_SEED'
+    if [explicit] [ = explicit ]
+    str bundled = 'bootstrap/seed/zinc-linux-x86_64'
+    if [fs.exists bundled] [ = bundled ]
+    = ''
+]
+
+fn compile_native [str clang, str llvm, str output] int [
+    str args = '-Wno-override-module\n-O2\n'
+    # Extra flags for the compiler and driver themselves, as the Makefile found
+    # them to work: link-time optimization makes the compiler faster.
+    str extra = process.env 'ZINC_HOST_FLAGS'
+    if [extra and not str.eq extra, ''] [ args = str.concat args, [str.concat extra, '\n'] ]
+    args = str.concat args, llvm
+    args = str.concat args, '\nruntime/zinc_runtime.ll\nruntime/zinc_bytes.ll\nruntime/zinc_fs.ll\nruntime/zinc_fs_posix.ll\nruntime/zinc_path.ll\nruntime/zinc_process_posix.ll\n-o\n'
+    args = str.concat args, output
+    = run clang, args, output
+]
+
+fn build_driver [str clang] int [
+    int emit = run 'build/zincc.next', 'tools/zinc_driver.zn\nbuild/zinc-driver.ll', 'emit Zinc driver'
+    if [emit ne 0] [ = emit ]
+
+    = compile_native clang, 'build/zinc-driver.ll', 'build/zinc-driver.next'
+]
+
+fn same_file [str left_path, str right_path] int [
+    bytes left = fs.read_bytes left_path
+    if [not left] [
+        io.print 'cannot read verification file: [left_path]'
+        = 0
+    ]
+    bytes right = fs.read_bytes right_path
+    if [not right] [
+        io.print 'cannot read verification file: [right_path]'
+        bytes.free left
+        = 0
+    ]
+
+    int same = bytes.eq left, right
+    bytes.free left
+    bytes.free right
+    = same
+]
+
+fn publication_exists [str file] int [
+    str args = str.concat '-e\n', file
+    if [process.exec 'test', args eq 0] [ = 1 ]
+    args = str.concat '-L\n', file
+    = process.exec 'test', args eq 0
+]
+
+fn publication_available [str file] int [
+    str backup = str.concat file, '.previous'
+    if [publication_exists backup] [
+        io.print 'publication backup already exists: [backup]'
+        io.print 'inspect and recover the interrupted publication before rebuilding'
+        = 0
+    ]
+    if [publication_exists file] [
+        str args = str.concat '-f\n', file
+        if [process.exec 'test', args ne 0] [
+            io.print 'publication target is not a regular file: [file]'
+            = 0
+        ]
+    ]
+    = 1
+]
+
+fn backup_publication [str file] int [
+    if [not publication_exists file] [ = 1 ]
+    str backup = str.concat file, '.previous'
+    = fs.rename file, backup
+]
+
+fn restore_publication [str file, int published] int [
+    str backup = str.concat file, '.previous'
+    if [publication_exists backup] [
+        if [fs.rename backup, file] [ = 1 ]
+        io.print 'cannot restore [file]; previous file remains at [backup]'
+        = 0
+    ]
+    if [published] [
+        if [not fs.remove file] [
+            io.print 'cannot remove failed publication: [file]'
+            = 0
+        ]
+    ]
+    = 1
+]
+
+fn fail_publication [str step, int status, int compiler, int driver, int proof] int [
+    int recovered = restore_publication 'build/zincc.verified', proof
+    if [not restore_publication 'build/zinc-driver', driver] [ recovered = 0 ]
+    if [not restore_publication 'build/zincc', compiler] [ recovered = 0 ]
+    if [recovered] [ io.print 'previous compiler, driver, and verification snapshot restored' ]
+    = fail_step step, status
+]
+
+fn discard_publication_backup [str file] int [
+    str backup = str.concat file, '.previous'
+    if [publication_exists backup] [
+        if [not fs.remove backup] [
+            io.print 'publication succeeded; remove leftover backup after inspection: [backup]'
+        ]
+    ]
+    = 0
+]
+
+fn publish_build [] int [
+    bytes compiler = fs.read_bytes 'build/zincc.next'
+    if [not compiler] [ = fail_step 'read verified compiler', 14 ]
+    int recorded = fs.write_bytes 'build/zincc.verified.next', compiler
+    bytes.free compiler
+    if [not recorded] [ = fail_step 'stage verified compiler record', 15 ]
+    if [not fs.write_text 'build/.selfhost-verified.next', 'linked-stages-v1\n'] [
+        = fail_step 'stage self-host verification', 18
+    ]
+
+    if [not publication_available 'build/zincc'] [ = fail_step 'prepare compiler publication', 19 ]
+    if [not publication_available 'build/zinc-driver'] [ = fail_step 'prepare driver publication', 19 ]
+    if [not publication_available 'build/zincc.verified'] [ = fail_step 'prepare verification publication', 19 ]
+    if [not backup_publication 'build/zincc'] [ = fail_step 'back up compiler', 20 ]
+    if [not backup_publication 'build/zinc-driver'] [
+        = fail_publication 'back up driver', 20, 0, 0, 0
+    ]
+    if [not backup_publication 'build/zincc.verified'] [
+        = fail_publication 'back up verification snapshot', 20, 0, 0, 0
+    ]
+    if [not fs.rename 'build/zincc.next', 'build/zincc'] [
+        = fail_publication 'publish compiler', 16, 0, 0, 0
+    ]
+    if [not fs.rename 'build/zinc-driver.next', 'build/zinc-driver'] [
+        = fail_publication 'publish driver', 17, 1, 0, 0
+    ]
+    if [not fs.rename 'build/zincc.verified.next', 'build/zincc.verified'] [
+        = fail_publication 'publish verified compiler record', 15, 1, 1, 0
+    ]
+    if [not fs.rename 'build/.selfhost-verified.next', 'build/.selfhost-verified'] [
+        = fail_publication 'record self-host verification', 18, 1, 1, 1
+    ]
+    discard_publication_backup 'build/zincc'
+    discard_publication_backup 'build/zinc-driver'
+    discard_publication_backup 'build/zincc.verified'
+    = 0
+]
+
+fn verify_self_host [str clang] int [
+    io.print 'Stage 2: stage1 compiler -> current LLVM IR'
+    int stage2 = run 'build/zincc-stage1', 'build/zincc.zn\nbuild/zincc-stage2.ll', 'stage2 self-host emission'
+    if [stage2 ne 0] [ = stage2 ]
+    int link2 = compile_native clang, 'build/zincc-stage2.ll', 'build/zincc-stage2'
+    if [link2 ne 0] [ = link2 ]
+
+    io.print 'Stage 3: stage2 compiler -> verification LLVM IR'
+    int stage3 = run 'build/zincc-stage2', 'build/zincc.zn\nbuild/zincc-stage3.ll', 'stage3 self-host emission'
+    if [stage3 ne 0] [ = stage3 ]
+
+    if [same_file 'build/zincc-stage2.ll', 'build/zincc-stage3.ll' eq 0] [
+        io.print 'self-host verification failed: stage2 and stage3 LLVM IR differ'
+        = 90
+    ]
+
+    int link3 = compile_native clang, 'build/zincc-stage3.ll', 'build/zincc.next'
+    if [link3 ne 0] [ = link3 ]
+    io.print 'Stage 4: stage3 compiler -> final verification LLVM IR'
+    int stage4 = run 'build/zincc.next', 'build/zincc.zn\nbuild/zincc-stage4.ll', 'stage4 self-host emission'
+    if [stage4 ne 0] [ = stage4 ]
+    if [same_file 'build/zincc-stage3.ll', 'build/zincc-stage4.ll' eq 0] [
+        io.print 'self-host verification failed: stage3 and stage4 LLVM IR differ'
+        = 91
+    ]
+
+    io.print 'Zinc self-host equality: stage2 == stage3 == stage4'
+    = 0
+]
+
+fn build_compiler [] int [
+    if [publication_exists 'build/.selfhost-verified'] [
+        if [not fs.remove 'build/.selfhost-verified'] [
+            io.print 'cannot invalidate previous self-host verification'
+            = 13
+        ]
+    ]
+
+    str source = compiler_source []
+    if [g_source_failed or str.len source eq 0] [ = 10 ]
+    if [fs.write_text 'build/zincc.zn', source eq 0] [ = 11 ]
+
+    str clang = clang_program []
+    str seed = trusted_seed []
+    if [not seed] [
+        io.print 'Zinc bootstrap failed: trusted seed is required'
+        io.print 'set ZINC_SEED or install bootstrap/seed/zinc-linux-x86_64'
+        = 12
+    ]
+
+    io.print 'Zinc bootstrap seed: [seed]'
+    io.print 'Stage 1: trusted seed -> transition compiler'
+    int stage1 = run seed, 'build/zincc.zn\nbuild/zincc-stage1.ll', 'seed compile'
+    if [stage1 ne 0] [ = stage1 ]
+
+    int compiler_link = compile_native clang, 'build/zincc-stage1.ll', 'build/zincc-stage1'
+    if [compiler_link ne 0] [ = compiler_link ]
+
+    int verified = verify_self_host clang
+    if [verified ne 0] [ = verified ]
+
+    int driver = build_driver clang
+    if [driver ne 0] [ = driver ]
+
+    int publication = publish_build []
+    if [publication ne 0] [ = publication ]
+
+    io.print 'Zinc-native compiler build: passed'
+    = 0
+]
+
+fn main [int argc, ptr str argv] int [
+    fs.mkdir 'build'
+    if [not fs.mkdir 'build/.bootstrap-lock'] [
+        io.print 'build refused: cannot acquire checkout lock: build/.bootstrap-lock'
+        io.print 'another build or seed export may be running, or an interrupted operation left the lock'
+        io.print 'verify no operation is active and inspect publication backups before removing the lock directory'
+        = 22
+    ]
+    int status = build_compiler []
+    if [not fs.remove 'build/.bootstrap-lock'] [
+        io.print 'build failed: cannot release checkout lock: build/.bootstrap-lock'
+        if [status eq 0] [ = 23 ]
+    ]
+    = status
+]

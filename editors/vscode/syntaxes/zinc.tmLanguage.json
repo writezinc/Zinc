@@ -1,0 +1,152 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Zinc",
+  "scopeName": "source.zinc",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#builtins" },
+    { "include": "#constants" },
+    { "include": "#types" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.number-sign.zinc",
+          "begin": "#",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.comment.zinc" }
+          },
+          "end": "$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.single.zinc",
+          "begin": "'",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.string.begin.zinc" }
+          },
+          "end": "'",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.zinc" }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.zinc",
+              "match": "\\\\(?:[nrt'\\\\\\[]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})"
+            },
+            {
+              "name": "variable.other.interpolation.zinc",
+              "match": "\\[[A-Za-z_][A-Za-z0-9_.]*\\]"
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.zinc",
+          "match": "-?\\b[0-9]+(?:\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)\\b"
+        },
+        {
+          "name": "constant.numeric.integer.zinc",
+          "match": "-?\\b(?:0x[0-9A-Fa-f]+|0b[01]+|[0-9]+)\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.zinc" },
+            "2": { "name": "entity.name.function.zinc" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.struct.zinc" },
+            "2": { "name": "entity.name.type.struct.zinc" }
+          }
+        },
+        {
+          "match": "\\b(use)\\s+('(?:\\\\.|[^'])*'|[A-Za-z_][A-Za-z0-9_.]*)",
+          "captures": {
+            "1": { "name": "keyword.control.import.zinc" },
+            "2": { "name": "string.unquoted.import-path.zinc" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.zinc",
+          "match": "\\b(?:if|else|while|loop|temp(?=\\s*\\[)|in|match|is|return|break|continue|struct|enum|generic|fn|extern|link)\\b"
+        },
+        {
+          "name": "keyword.control.import.zinc",
+          "match": "\\b(?:use|only)\\b"
+        },
+        {
+          "name": "storage.modifier.visibility.zinc",
+          "match": "\\bpub\\b"
+        },
+        {
+          "name": "keyword.other.memory.zinc",
+          "match": "\\b(?:alloc|realloc|free)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.zinc",
+          "match": "\\b(?:int|long|f32|float|bool|char|str|bytes|ptr|arr)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.word.zinc",
+          "match": "\\b(?:add|sub|mul|div|mod|band|bor|bxor|shl|shr|ushr|eq|ne|gt|lt|ge|le|and|or|not|as)\\b"
+        },
+        {
+          "name": "keyword.operator.assignment.zinc",
+          "match": "="
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.zinc",
+          "match": "\\b(?:io|fs|path|process|net|bytes|str|int|float|sys)\\.[A-Za-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.zinc",
+          "match": "\\b(?:true|false)\\b"
+        },
+        {
+          "name": "constant.language.null.zinc",
+          "match": "\\bnull\\b"
+        }
+      ]
+    }
+  }
+}

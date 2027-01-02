@@ -1,0 +1,94 @@
+use io
+
+struct Rand [
+    long seed
+    f32 scale
+]
+
+long g_mult = 25214903917
+
+extern fn labs [long x] long
+
+# Java's java.util.Random.
+fn next [ptr Rand r, int bits] int [
+    r[0].seed = [r[0].seed mul g_mult add 11] band 281474976710655
+    = [r[0].seed ushr [48 sub bits]] as int
+]
+
+fn half [f32 x] f32 [
+    = x mul 0.5
+]
+
+fn total [ptr long values, int n] long [
+    long sum = 0
+    int i = 0
+    while [i lt n] [
+        sum = sum add values[i]
+        i = i add 1
+    ]
+    = sum
+]
+
+fn main [] int [
+    ptr Rand r = sys.alloc 1
+    r[0].seed = 42 bxor g_mult
+    r[0].scale = 0.1
+    io.print next r, 32
+    io.print next r, 32
+    io.print r[0].seed
+
+    long big = 3000000000
+    long sq = big mul big
+    io.print sq
+    io.print 'sq = [sq]'
+    io.print -big
+    io.print -3000000000
+    io.print sq div 7
+    io.print sq mod 7
+    io.print sq shr 40
+    io.print -1 as long ushr 60
+    int one = 1
+    io.print one as long shl 40
+    io.print sq gt big
+    io.print sq as int
+    int small = 7
+    long widened = small
+    io.print widened add small
+    io.print big as float div 7.0
+
+    f32 a = 16777216.0
+    f32 b = a add 1
+    io.print b
+    io.print b eq a
+    float d = 16777216.0 add 1.0
+    io.print d
+    f32 third = 1.0 as f32 div 3.0
+    io.print third
+    io.print third as float
+    float wide = 1.0 div 3.0
+    io.print wide
+    io.print third mul wide
+    io.print half third
+    io.print third as f32 gt 0.3
+    io.print 'third = [third]'
+    io.print -third
+    io.print 7 as f32 mod 2.5
+    io.print third mul 100 as int
+    io.print r[0].scale add 0.2
+
+    ptr long values = sys.alloc 3
+    values[0] = sq
+    values[1] = big
+    values[2] = 1
+    io.print total values, 3
+    arr long 2 pair = [big, sq]
+    io.print pair[1]
+    io.print labs -5
+    long kept = labs sq
+    io.print kept
+    int cut = labs -9
+    io.print cut
+    sys.free values
+    sys.free r
+    = 0
+]

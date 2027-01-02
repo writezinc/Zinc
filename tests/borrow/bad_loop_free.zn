@@ -1,0 +1,10 @@
+# expect: cannot release 'p': it may already have been released
+fn main [] int [
+    ptr int p = sys.alloc 1
+    int i = 0
+    while [i lt 3] [
+        sys.free p
+        i = i add 1
+    ]
+    = 0
+]

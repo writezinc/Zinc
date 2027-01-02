@@ -1,0 +1,81 @@
+use 'zinc-test' as t
+use 'zinc-cli' as cli
+use 'zinc-json' as json
+
+# Builds a parser like a typical tool and parses the given arguments.
+fn parse_line [ptr str argv, int argc] ptr cli.Parser [
+    ptr cli.Parser p = cli.new_parser 'tool', 'A test tool.'
+    cli.flag p, 'verbose', 'v', 'talk more'
+    cli.option p, 'level', 'l', 'N', 'how hard', '3'
+    cli.positional p, 'input', 'file to read'
+    cli.parse_args p, argc, argv
+    = p
+]
+
+fn cli_tests [ptr t.Suite s] int [
+    t.group s, 'cli'
+    ptr str argv = sys.alloc 8
+
+    argv[0] = 'tool'
+    argv[1] = 'in.zn'
+    argv[2] = '--level=7'
+    argv[3] = '-v'
+    ptr cli.Parser p = parse_line argv, 4
+    t.eq_str s, 'no error', [cli.error p], ''
+    t.eq_str s, 'positional', [cli.arg p, 0], 'in.zn'
+    t.eq_str s, 'inline option value', [cli.value p, 'level'], '7'
+    t.ok s, 'short flag', cli.has p, 'verbose'
+    cli.close p
+
+    argv[1] = 'in.zn'
+    p = parse_line argv, 2
+    t.eq_str s, 'option default', [cli.value p, 'level'], '3'
+    t.not_ok s, 'absent flag', cli.has p, 'verbose'
+    cli.close p
+
+    argv[1] = '--level'
+    p = parse_line argv, 2
+    t.eq_str s, 'missing value', [cli.error p], 'missing value for --level'
+    cli.close p
+
+    argv[1] = '--'
+    argv[2] = '-v'
+    p = parse_line argv, 3
+    t.eq_str s, 'dash dash makes positional', [cli.arg p, 0], '-v'
+    t.not_ok s, 'dash dash skips flags', cli.has p, 'verbose'
+    str usage = cli.help p
+    t.contains s, 'help lists option', usage, '-l, --level N'
+    t.contains s, 'help shows default', usage, '(default: 3)'
+    cli.close p
+
+    sys.free argv
+    = 0
+]
+
+fn json_tests [ptr t.Suite s] int [
+    t.group s, 'json'
+    str doc = '{"name":"Zinc","tags":["fast","small"],"n":42}'
+    t.ok s, 'valid document', json.valid doc
+    t.not_ok s, 'trailing comma rejected', json.valid '[1,2,]'
+    json.Text name = json.member doc, 'name'
+    json.Text decoded = json.text name.value
+    t.eq_str s, 'member text', decoded.value, 'Zinc'
+    json.Text tags = json.member doc, 'tags'
+    json.Text second = json.element tags.value, 1
+    t.eq_str s, 'array element', second.value, '"small"'
+    json.Text n = json.member doc, 'n'
+    json.Integer number = json.unsigned_int n.value
+    t.eq_int s, 'integer', number.value, 42
+    json.Text missing = json.member doc, 'nope'
+    t.not_ok s, 'missing key', missing.ok
+    t.eq_str s, 'kind', [json.kind doc], 'object'
+    t.eq_str s, 'quote escapes', [json.quote 'a"b'], '"a\\"b"'
+    = 0
+]
+
+fn main [] int [
+    ptr t.Suite s = t.suite 'unit-tests'
+    cli_tests s
+    json_tests s
+    = t.finish s
+]

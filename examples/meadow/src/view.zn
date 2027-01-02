@@ -1,0 +1,389 @@
+# The camera, sun shadow maps, frame buffers and sample accumulation.
+use './vec.zn' as v
+use './noise.zn' as n
+use './terrain.zn' as land
+use './shots.zn' as look
+use './grass.zn' as grass
+use './ground.zn' as ground
+use './sky.zn' as sky
+use './gl.zn'
+use './gl.zn' as gl
+use 'zinc-math' as m
+
+pub int width = 1280
+pub int height = 720
+int multi = 4
+int raw_frame = 0
+int flat_frame = 0
+int sum_frame = 0
+int small_frame = 0
+pub int flat_image = 0
+int sum_image = 0
+int out_image = 0
+int shade_size = 2048
+int shade_frame = 0
+int shade_near = 0
+int shade_far = 0
+ptr float view = null
+ptr float proj = null
+ptr float light = null
+ptr float plane = null
+ptr float planes = null
+
+# Current camera, metres and radians.
+pub float ex = 0.0
+pub float ey = 1.0
+pub float ez = 0.0
+pub float yaw = 0.0
+pub float pitch = 0.0
+pub float roll = 0.0
+pub float fov = 0.6
+float near = 0.05
+float far = 9000.0
+ptr v.V right = null
+ptr v.V up = null
+ptr v.V ahead = null
+
+fn attach [int texture_id, int slot] int [
+    glFramebufferTexture2D 36160, slot, 3553, texture_id, 0
+    int s = glCheckFramebufferStatus 36160
+    if [s ne 36053] [ io.print 'meadow: framebuffer status [s]' ]
+    = s
+]
+
+fn colour_target [int internal] int [
+    int id = gl.texture []
+    gl.sampling id, 9987, 9729, 33071, 33071
+    glTexImage2D 3553, 0, internal, width, height, 0, 6408, 5126, null
+    = id
+]
+
+fn shade_target [] int [
+    int id = gl.texture []
+    gl.sampling id, 9729, 9729, 33069, 33069
+    glTexImage2D 3553, 0, 33190, shade_size, shade_size, 0, 6402, 5125, null
+    # Compare against stored depth, one everywhere outside the map.
+    glTexParameteri 3553, 34892, 34894
+    glTexParameteri 3553, 34893, 515
+    glTexParameteri 3553, 34891, 6409
+    ptr int border = sys.alloc 4
+    int i = 0
+    while [i lt 4] [
+        border[i] = 2147483647
+        i = i add 1
+    ]
+    glTexParameteriv 3553, 4100, border
+    sys.free border
+    = id
+]
+
+pub fn init [int w, int h, int samples] int [
+    width = w
+    height = h
+    multi = samples
+    right = sys.alloc 1
+    up = sys.alloc 1
+    ahead = sys.alloc 1
+    view = gl.matrix []
+    proj = gl.matrix []
+    light = gl.matrix []
+    plane = sys.alloc 4
+    planes = sys.alloc 24
+    raw_frame = gl.framebuffer []
+    glBindFramebuffer 36160, raw_frame
+    int colour = gl.renderbuffer []
+    glBindRenderbuffer 36161, colour
+    glRenderbufferStorageMultisample 36161, multi, 34842, w, h
+    glFramebufferRenderbuffer 36160, 36064, 36161, colour
+    int depth = gl.renderbuffer []
+    glBindRenderbuffer 36161, depth
+    glRenderbufferStorageMultisample 36161, multi, 36012, w, h
+    glFramebufferRenderbuffer 36160, 36096, 36161, depth
+    int s = glCheckFramebufferStatus 36160
+    if [s ne 36053] [ io.print 'meadow: multisample framebuffer status [s]' ]
+    flat_image = colour_target 34842
+    flat_frame = gl.framebuffer []
+    glBindFramebuffer 36160, flat_frame
+    attach flat_image, 36064
+    sum_image = colour_target 34836
+    sum_frame = gl.framebuffer []
+    glBindFramebuffer 36160, sum_frame
+    attach sum_image, 36064
+    shade_near = shade_target []
+    shade_far = shade_target []
+    shade_frame = gl.framebuffer []
+    glBindFramebuffer 36160, shade_frame
+    glDrawBuffer 0
+    glReadBuffer 0
+    attach shade_near, 36096
+    glBindFramebuffer 36160, 0
+    = gl.check 'view.init'
+]
+
+pub fn aim [float x, float y, float z, float turn, float tip, float tilt, float angle] int [
+    ex = x
+    ey = y
+    ez = z
+    yaw = turn
+    pitch = tip
+    roll = tilt
+    fov = angle
+    float cp = m.cos pitch
+    ahead[0] = v.of [[m.sin yaw] mul cp], [m.sin pitch], [0.0 sub [m.cos yaw] mul cp]
+    v.V side = v.of [m.cos yaw], 0.0, [m.sin yaw]
+    v.V top = v.cross side, ahead[0]
+    float c = m.cos roll
+    float s = m.sin roll
+    right[0] = v.plus [v.scale side, c], [v.scale top, s]
+    up[0] = v.plus [v.scale top, c], [v.scale side, [0.0 sub s]]
+    = 1
+]
+
+pub fn from_shot [] int [
+    float d = 0.017453292519943295
+    float y = land.height look.eye_x, look.eye_z add look.eye_h
+    = aim look.eye_x, y, look.eye_z, [look.yaw mul d], [look.pitch mul d], [look.roll mul d], [look.fov mul d]
+]
+
+# Move forward along the ground from the shot's starting point.
+pub fn push [float d] int [
+    ex = look.eye_x add d mul m.sin yaw
+    ez = look.eye_z sub d mul m.cos yaw
+    ey = land.height look.eye_x, look.eye_z add look.eye_h
+    = 1
+]
+
+fn store_plane [int i, v.V nrm] int [
+    v.V u = v.unit nrm
+    planes[i mul 4] = u.x
+    planes[i mul 4 add 1] = u.y
+    planes[i mul 4 add 2] = u.z
+    planes[i mul 4 add 3] = 0.0 sub [u.x mul ex add u.y mul ey add u.z mul ez]
+    = 0
+]
+
+pub fn frustum [float margin] ptr float [
+    float ty = m.tan [fov mul 0.5] mul margin
+    float tx = ty mul [width as float] div [height as float]
+    store_plane 0, [v.plus right[0], [v.scale ahead[0], tx]]
+    store_plane 1, [v.minus [v.scale ahead[0], tx], right[0]]
+    store_plane 2, [v.plus up[0], [v.scale ahead[0], ty]]
+    store_plane 3, [v.minus [v.scale ahead[0], ty], up[0]]
+    store_plane 4, ahead[0]
+    = planes
+]
+
+pub fn build_sky [] int [
+    float ty = m.tan [fov mul 0.5]
+    sky.build right[0], up[0], ahead[0], [ty mul [width as float] div [height as float]], ty
+    v.V far_air = sky.haze_colour ahead[0]
+    look.haze[0] = far_air
+    = 1
+]
+
+# Load the camera with a sub-pixel shift and a point on the lens.
+fn load_camera [float jx, float jy, float lx, float ly] int [
+    float ty = m.tan [fov mul 0.5] mul near
+    float tx = ty mul [width as float] div [height as float]
+    float k = near div look.focus
+    float ox = 0.0 sub 2.0 mul jx mul tx div [width as float] sub lx mul k
+    float oy = 0.0 sub 2.0 mul jy mul ty div [height as float] sub ly mul k
+    float l = ox sub tx
+    float r = ox add tx
+    float b = oy sub ty
+    float t = oy add ty
+    proj[0] = 2.0 mul near div [r sub l]
+    proj[5] = 2.0 mul near div [t sub b]
+    proj[8] = [r add l] div [r sub l]
+    proj[9] = [t add b] div [t sub b]
+    proj[10] = 0.0 sub [far add near] div [far sub near]
+    proj[11] = 0.0 sub 1.0
+    proj[14] = 0.0 sub 2.0 mul far mul near div [far sub near]
+    proj[15] = 0.0
+    v.V e = v.along [v.along [v.of ex, ey, ez], right[0], lx], up[0], ly
+    view[0] = right[0].x
+    view[4] = right[0].y
+    view[8] = right[0].z
+    view[12] = 0.0 sub v.dot right[0], e
+    view[1] = up[0].x
+    view[5] = up[0].y
+    view[9] = up[0].z
+    view[13] = 0.0 sub v.dot up[0], e
+    view[2] = 0.0 sub ahead[0].x
+    view[6] = 0.0 sub ahead[0].y
+    view[10] = 0.0 sub ahead[0].z
+    view[14] = v.dot ahead[0], e
+    glMatrixMode 5889
+    glLoadMatrixd proj
+    glMatrixMode 5888
+    glLoadMatrixd view
+    = 1
+]
+
+# ---- Sun shadows ------------------------------------------------------------------
+struct Volume [
+    v.V u
+    v.V w
+    v.V s
+    v.V c
+    float reach
+    float depth
+]
+
+fn volume [v.V c, float reach, float depth, v.V sun] Volume [
+    v.V u = v.unit [v.cross sun, [v.of 0.31, 0.0, 0.95]]
+    v.V w = v.cross u, sun
+    # Whole texels keep a moving map from shimmering.
+    float texel = 2.0 mul reach div [shade_size as float]
+    float a = m.floor [v.dot c, u div texel] mul texel
+    float b = m.floor [v.dot c, w div texel] mul texel
+    float d = v.dot c, sun
+    v.V snapped = v.plus [v.plus [v.scale u, a], [v.scale w, b]], [v.scale sun, d]
+    = Volume [u, w, sun, snapped, reach, depth]
+]
+
+fn cast_shadows [int texture_id, Volume k, float t, int deepest] int [
+    glBindFramebuffer 36160, shade_frame
+    glFramebufferTexture2D 36160, 36096, 3553, texture_id, 0
+    glViewport 0, 0, shade_size, shade_size
+    glClear 256
+    light[0] = k.u.x div k.reach
+    light[4] = k.u.y div k.reach
+    light[8] = k.u.z div k.reach
+    light[12] = 0.0 sub [v.dot k.u, k.c] div k.reach
+    light[1] = k.w.x div k.reach
+    light[5] = k.w.y div k.reach
+    light[9] = k.w.z div k.reach
+    light[13] = 0.0 sub [v.dot k.w, k.c] div k.reach
+    light[2] = 0.0 sub k.s.x div k.depth
+    light[6] = 0.0 sub k.s.y div k.depth
+    light[10] = 0.0 sub k.s.z div k.depth
+    light[14] = [v.dot k.s, k.c] div k.depth
+    light[15] = 1.0
+    glMatrixMode 5889
+    glLoadMatrixd light
+    glMatrixMode 5888
+    glLoadIdentity []
+    glDisable 3553
+    grass.draw_near t, k.c.x, k.c.z, [k.reach mul 1.5], deepest
+    glEnable 3553
+    = 1
+]
+
+fn shade_plane [int axis, v.V a, v.V c, float scale, float shift] int [
+    plane[0] = a.x mul scale
+    plane[1] = a.y mul scale
+    plane[2] = a.z mul scale
+    plane[3] = shift sub [v.dot a, c] mul scale
+    glTexGeni axis, 9472, 9216
+    glTexGendv axis, 9474, plane
+    = 0
+]
+
+# Project a shadow map over the scene. Requires the camera in MODELVIEW.
+fn use_shadow [int unit, int texture_id, Volume k, float bias] int [
+    glActiveTexture [33984 add unit]
+    glEnable 3553
+    glBindTexture 3553, texture_id
+    glTexEnvi 8960, 8704, 8448
+    shade_plane 8192, k.u, k.c, [0.5 div k.reach], 0.5
+    shade_plane 8193, k.w, k.c, [0.5 div k.reach], 0.5
+    shade_plane 8194, k.s, k.c, [0.0 sub 0.5 div k.depth], [0.5 sub bias]
+    glEnable 3168
+    glEnable 3169
+    glEnable 3170
+    = glActiveTexture 33984
+]
+
+fn no_shadow [int unit] int [
+    glActiveTexture [33984 add unit]
+    glDisable 3168
+    glDisable 3169
+    glDisable 3170
+    glDisable 3553
+    = glActiveTexture 33984
+]
+
+ptr Volume kept = null
+pub float shade_x = 0.0
+pub float shade_z = 0.0
+pub float shade_reach = 5.0
+pub float wide_x = 0.0
+pub float wide_z = 0.0
+pub float wide_reach = 26.0
+
+# One complete exposure at time t into the multisample buffer, then resolved.
+pub fn expose [float t, float jx, float jy, float lx, float ly, v.V sun, bool fresh] int [
+    v.V c0 = v.of shade_x, [land.height shade_x, shade_z], shade_z
+    v.V c1 = v.of wide_x, [land.height wide_x, wide_z], wide_z
+    # Shadow maps last for a few samples. Each new set moves the sun within
+    # its disc, which softens the penumbras.
+    if [not kept] [ kept = sys.alloc 2 ]
+    if [fresh] [
+        kept[0] = volume c0, shade_reach, 24.0, sun
+        kept[1] = volume c1, wide_reach, 70.0, sun
+    ]
+    Volume near_box = kept[0]
+    Volume far_box = kept[1]
+    glEnable 2929
+    glDepthMask 1
+    if [fresh] [
+        int near_deep = 4
+        int far_deep = 3
+        if [not look.blade_shadows] [
+            near_deep = 0 sub 1
+            far_deep = 0 sub 1
+        ]
+        cast_shadows shade_near, near_box, t, near_deep
+        cast_shadows shade_far, far_box, t, far_deep
+    ]
+    glBindFramebuffer 36160, raw_frame
+    glViewport 0, 0, width, height
+    glClear [16384 bor 256]
+    load_camera jx, jy, lx, ly
+    sky.draw v.V [ex, ey, ez]
+    use_shadow 0, shade_near, near_box, [0.004 div 24.0]
+    use_shadow 1, shade_far, far_box, [0.05 div 70.0]
+    glEnable 33880
+    glEnable 2912
+    gl.fog look.haze_density, look.haze[0].x, look.haze[0].y, look.haze[0].z
+    glEnable 2929
+    ground.draw true
+    grass.draw t
+    glDisable 2912
+    glDisable 33880
+    no_shadow 1
+    no_shadow 0
+    glDisable 2929
+    glBindFramebuffer 36008, raw_frame
+    glBindFramebuffer 36009, flat_frame
+    glBlitFramebuffer 0, 0, width, height, 0, 0, width, height, 16384, 9728
+    = 1
+]
+
+pub fn begin_sum [] int [
+    glBindFramebuffer 36160, sum_frame
+    glViewport 0, 0, width, height
+    = glClear 16384
+]
+
+pub fn add_sum [float weight] int [
+    glBindFramebuffer 36160, sum_frame
+    glViewport 0, 0, width, height
+    gl.flat_view []
+    glEnable 3553
+    glBindTexture 3553, flat_image
+    glTexParameteri 3553, 10241, 9729
+    glEnable 3042
+    glBlendFunc 1, 1
+    glColor4d weight, weight, weight, weight
+    gl.quad []
+    glColor4d 1.0, 1.0, 1.0, 1.0
+    = glDisable 3042
+]
+
+# Copy the accumulated light as 32-bit floats.
+pub fn read_sum [ptr int out] int [
+    glBindTexture 3553, sum_image
+    = glGetTexImage 3553, 0, 6408, 5126, out
+]

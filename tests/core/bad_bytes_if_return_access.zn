@@ -1,0 +1,10 @@
+fn main [int argc, ptr str argv] int [
+    bytes data = bytes.from_str 'a'
+    if [argc gt 1] [
+        bytes.free data
+        return 0
+    ] else [
+        bytes.free data
+    ]
+    = bytes.at data, 0
+]

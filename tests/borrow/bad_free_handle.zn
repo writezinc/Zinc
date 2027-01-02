@@ -1,0 +1,9 @@
+# expect: cannot release
+# sbc:handle
+extern fn fopen [str path, str mode] ptr char
+
+fn main [] int [
+    ptr char file = fopen '/dev/null', 'r'
+    sys.free file
+    = 0
+]

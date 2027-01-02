@@ -1,0 +1,44 @@
+use '../compiler/src/backend/scg/plan.zn' as scg
+
+fn main [] int [
+    if [scg.scg_plan_seal_llvm null] [ = 20 ]
+    if [scg.scg_plan_append null, 'x', 'int', '', 0, '', false, 'reason'] [ = 21 ]
+    if [scg.scg_plan_add_data null, 'global', 'x', 'int', '1', 0] [ = 22 ]
+    ptr scg.ScgPlan plan = scg.scg_plan_new []
+    if [not plan] [ = 1 ]
+    str name = str.slice 'first', 0, 5
+    str code = str.slice 'return|int|42|||', 0, 16
+    if [not scg.scg_plan_append plan, name, 'int', '', 0, code, true, 'supported'] [ = 2 ]
+    sys.free name
+    sys.free code
+    if [not scg.scg_plan_append plan, 'second', 'float', 'args', 1, 'body', false, 'return type'] [ = 3 ]
+    if [plan.count ne 2 or not plan.first or not plan.last] [ = 4 ]
+    if [not str.eq plan.first.name, 'first' or not str.eq plan.first.code, 'return|int|42|||'] [ = 5 ]
+    if [not plan.first.candidate or plan.last.candidate or plan.first.next ne plan.last or plan.last.next] [ = 6 ]
+    if [scg.scg_plan_append plan, 'bad', 'int', '', [0 sub 1], 'body', false, 'reason'] [ = 7 ]
+    if [plan.count ne 2] [ = 8 ]
+    str text = str.slice 'hello', 0, 5
+    if [not scg.scg_plan_add_data plan, 'string', '0', '', text, 0] [ = 9 ]
+    sys.free text
+    if [not scg.scg_plan_add_data plan, 'global', 'answer', 'int', '42', 0] [ = 10 ]
+    if [plan.decl_count ne 2 or not str.eq plan.first_decl.value, 'hello'] [ = 11 ]
+    if [plan.first_decl.next ne plan.last_decl or not str.eq plan.last_decl.name, 'answer'] [ = 12 ]
+    if [scg.scg_plan_add_data plan, 'struct', 'bad', '', '', [0 sub 1]] [ = 13 ]
+    if [plan.decl_count ne 2] [ = 14 ]
+    if [not scg.scg_plan_seal_llvm plan] [ = 15 ]
+    if [not plan.sealed or plan.first.owner ne 1 or plan.last.owner ne 1 or not str.eq plan.first.reason, 'supported'] [ = 16 ]
+    if [scg.scg_plan_seal_llvm plan] [ = 17 ]
+    if [scg.scg_plan_append plan, 'late', 'int', '', 0, 'body', true, 'reason'] [ = 18 ]
+    if [scg.scg_plan_add_data plan, 'global', 'late', 'int', '1', 0] [ = 19 ]
+    scg.scg_plan_close plan
+    ptr scg.ScgPlan mixed = scg.scg_plan_new []
+    if [not mixed] [ = 23 ]
+    if [not scg.scg_plan_append mixed, 'fast', 'int', '', 0, 'body', true, 'supported'] [ = 24 ]
+    if [not scg.scg_plan_append mixed, 'slow', 'float', '', 0, 'body', false, 'return type'] [ = 25 ]
+    if [not scg.scg_plan_seal_mixed mixed] [ = 26 ]
+    if [mixed.first.owner ne 2 or mixed.last.owner ne 1 or not mixed.sealed] [ = 27 ]
+    if [scg.scg_plan_seal_mixed mixed] [ = 28 ]
+    scg.scg_plan_close mixed
+    scg.scg_plan_close null
+    = 0
+]

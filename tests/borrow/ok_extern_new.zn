@@ -1,0 +1,62 @@
+# sbc:new
+extern fn calloc [int count, int size] ptr char
+# sbc:new
+extern fn strdup [str text] str
+# sbc:borrow
+extern fn strlen [ptr char s] long
+struct Box [
+    # sbc:own
+    str text
+    # sbc:own
+    ptr char bytes
+]
+# sbc:own
+str g_name = null
+
+fn scratch [int size] ptr char [
+    ptr char buffer = calloc size, 1
+    buffer[0] = 97 as char
+    = buffer
+]
+fn fill [ptr Box box, str source] int [
+    sys.free box.text
+    box.text = strdup source
+    sys.free box.bytes
+    box.bytes = scratch 16
+    = 0
+]
+fn main [] int [
+    str word = str.concat 'he', 'y'
+    str copy = strdup word
+    sys.free word
+    io.print copy
+    sys.free copy
+
+    int i = 0
+    while [i lt 3] [
+        ptr char buffer = scratch 8
+        int n = strlen buffer
+        io.print int.str n
+        sys.free buffer
+        i = i add 1
+    ]
+
+    ptr int cells = [calloc 4, 4] as ptr int
+    cells[3] = 5
+    io.print int.str cells[3]
+    sys.free cells
+
+    ptr Box box = sys.alloc 1
+    fill box, 'one'
+    fill box, 'two'
+    io.print box.text
+    sys.free box.text
+    sys.free box.bytes
+    sys.free box
+
+    g_name = strdup 'global'
+    io.print g_name
+    sys.free g_name
+    g_name = null
+    = 0
+]

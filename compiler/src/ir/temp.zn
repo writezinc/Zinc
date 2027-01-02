@@ -1,0 +1,488 @@
+# temp [ ... ] blocks. Strings made inside one come from an arena that the
+# runtime releases when the block ends (see runtime/zinc_runtime.ll). Such a
+# string can only be reached afterwards through a store or a return that leaves
+# the block, so those are the places where the program asks the runtime to copy
+# it out. Nothing is rejected and nothing needs annotating.
+#
+# The parser brackets each block's body with `temp_open` and `temp_close`
+# records. temp_finish_function turns them into depths, adds the copies and
+# removes them before the function is validated.
+
+# How many blocks a destination is outside of: this many means all of them,
+# which puts the copy on the heap. Globals and pointer targets use it.
+fn temp_all_levels [] str [ = '2147483647' ]
+
+fn temp_begin [] int [
+    str ignored = ir_call 'int', 'zinc_temp_begin', '', 0
+    = 0
+]
+
+fn temp_leave [int blocks] int [
+    int i = 0
+    while [i lt blocks] [
+        str ignored = ir_call 'int', 'zinc_temp_end', '', 0
+        i = i add 1
+    ]
+    = 0
+]
+
+fn temp_keep [str typ, str value, str levels] str [
+    str args = ir_args_add '', 0, typ, value
+    args = ir_args_add args, 1, 'int', levels
+    = ir_call typ, 'zinc_temp_keep', args, 2
+]
+
+# Only strings come from a block's arena. A pointer can hold one through a cast.
+fn temp_is_string [str typ] int [
+    = str.eq typ, 'str' or str.starts typ, 'ptr '
+]
+
+fn temp_holds_strings [str typ] int [
+    if [temp_is_string typ] [ = 1 ]
+    if [str.starts typ, 'arr '] [
+        str elem = array_elem_type typ
+        = temp_holds_strings elem
+    ]
+    if [not is_struct_type typ] [ = 0 ]
+    int index = 0
+    str field = struct_field_name typ, index
+    while [not str.eq field, ''] [
+        str field_type = struct_field_type typ, field
+        if [temp_holds_strings field_type] [ = 1 ]
+        index = index add 1
+        field = struct_field_name typ, index
+    ]
+    = 0
+]
+
+# Copies out every string held by the struct or array stored at addr.
+fn temp_keep_at [str addr, str typ, str levels] int [
+    if [temp_is_string typ] [
+        str value = ir_load typ, addr
+        str kept = temp_keep typ, value, levels
+        = ir_store typ, kept, addr
+    ]
+    if [str.starts typ, 'arr '] [
+        str elem = array_elem_type typ
+        if [not temp_holds_strings elem] [ = 0 ]
+        str count_text = array_count_text typ
+        int count = native_decimal count_text
+        # A long array is walked by the runtime, not spelled out here.
+        if [count gt 256] [
+            str first = ir_array_addr typ, addr, '0'
+            str second = ir_array_addr typ, addr, '1'
+            = temp_keep_many first, first, second, elem, count_text, levels
+        ]
+        int i = 0
+        while [i lt count] [
+            str elem_addr = ir_array_addr typ, addr, int.str i
+            temp_keep_at elem_addr, elem, levels
+            i = i add 1
+        ]
+        = 0
+    ]
+    int index = 0
+    str field = struct_field_name typ, index
+    while [not str.eq field, ''] [
+        str field_type = struct_field_type typ, field
+        if [temp_holds_strings field_type] [
+            str field_index = struct_field_index typ, field
+            str field_addr = ir_field_addr typ, addr, field_index
+            temp_keep_at field_addr, field_type, levels
+        ]
+        index = index add 1
+        field = struct_field_name typ, index
+    ]
+    = 0
+]
+
+# Copies out the strings at `leaf` in every element of an array. The first two
+# elements give the runtime the distance between one element and the next.
+fn temp_keep_many [str leaf, str first, str second, str typ, str count, str levels] int [
+    if [temp_is_string typ] [
+        str args = ir_args_add '', 0, 'ptr char', leaf
+        args = ir_args_add args, 1, 'ptr char', first
+        args = ir_args_add args, 2, 'ptr char', second
+        args = ir_args_add args, 3, 'int', count
+        args = ir_args_add args, 4, 'int', levels
+        str ignored = ir_call 'int', 'zinc_temp_keep_many', args, 5
+        = 0
+    ]
+    if [str.starts typ, 'arr '] [
+        str elem = array_elem_type typ
+        int inner = native_decimal [array_count_text typ]
+        if [inner gt 256] [
+            = fail 'cannot move a long array of long string arrays out of a temp block in one assignment; copy its elements one by one'
+        ]
+        int i = 0
+        while [i lt inner] [
+            str elem_addr = ir_array_addr typ, leaf, int.str i
+            temp_keep_many elem_addr, first, second, elem, count, levels
+            i = i add 1
+        ]
+        = 0
+    ]
+    int index = 0
+    str field = struct_field_name typ, index
+    while [not str.eq field, ''] [
+        str field_type = struct_field_type typ, field
+        if [temp_holds_strings field_type] [
+            str field_index = struct_field_index typ, field
+            str field_addr = ir_field_addr typ, leaf, field_index
+            temp_keep_many field_addr, first, second, field_type, count, levels
+        ]
+        index = index add 1
+        field = struct_field_name typ, index
+    ]
+    = 0
+]
+
+# The value of `= value` inside `blocks` temp blocks, moved out of all of them.
+fn temp_return_value [str typ, str value, int blocks] str [
+    if [not temp_holds_strings typ] [ = value ]
+    str levels = int.str blocks
+    if [temp_is_string typ] [ = temp_keep typ, value, levels ]
+    str slot = ir_stack_alloc typ
+    ir_store typ, value, slot
+    temp_keep_at slot, typ, levels
+    = ir_load typ, slot
+]
+
+fn temp_value_number [str name] int [
+    if [not str.starts name, '$v'] [ = 0 sub 1 ]
+    int length = str.len name
+    str digits = str.slice name, 2, length
+    = native_decimal digits
+]
+
+fn temp_defines_value [str op] int [
+    = str.eq op, 'stack_alloc' or str.eq op, 'load' or str.eq op, 'array_addr' or str.eq op, 'field_addr' or str.eq op, 'pointer_addr' or str.eq op, 'call' or str.eq op, 'phi' or str.eq op, 'alloc' or str.eq op, 'realloc'
+]
+
+# Literals, nulls, fresh sys.alloc memory and whatever a global already holds
+# can never belong to a block.
+fn temp_never_held [str value, ptr str ops, ptr str cs, ptr int defs, int last] int [
+    if [str.starts value, '$s:' or str.eq value, 'null' or str.eq value, '$zero'] [ = 1 ]
+    int number = temp_value_number value
+    if [number lt 0 or number gt last] [ = 0 ]
+    int at = defs[number] sub 1
+    if [at lt 0] [ = 0 ]
+    str op = ops[at]
+    if [str.eq op, 'alloc' or str.eq op, 'realloc'] [ = 1 ]
+    if [str.eq op, 'load' and str.starts cs[at], '$g:'] [ = 1 ]
+    = 0
+]
+
+# How many temp blocks a store at depth `depth` reaches out of.
+fn temp_levels_out [str addr, int depth, ptr str ops, ptr str cs, ptr int defs, ptr int depths, int last] str [
+    str at = addr
+    while [true] [
+        int number = temp_value_number at
+        if [number lt 0 or number gt last] [ break ]
+        int def = defs[number] sub 1
+        if [def lt 0] [ break ]
+        str op = ops[def]
+        if [str.eq op, 'stack_alloc'] [
+            int out = depth sub depths[def]
+            if [out lt 0] [ out = 0 ]
+            = int.str out
+        ]
+        # A field or element of a local is part of that local.
+        if [str.eq op, 'field_addr' or str.eq op, 'array_addr'] [
+            at = cs[def]
+            continue
+        ]
+        break
+    ]
+    = temp_all_levels []
+]
+
+# Automatic temp blocks. The parser only marks where each loop body starts, with the
+# labels that leave it, and where it ends. temp_wrap_loops decides afterwards.
+fn auto_temp_begin [str again, str done] int [
+    if [not g_auto_temp] [ = 0 ]
+    ir_record 'auto_begin', again, done, '', '', ''
+    = 0
+]
+
+fn auto_temp_end [] int [
+    if [not g_auto_temp] [ = 0 ]
+    ir_record 'auto_end', '', '', '', '', ''
+    = 0
+]
+
+fn temp_call_may_make_strings [str name] bool [
+    # What a function pointer leads to is not known here.
+    if [str.eq name, 'zinc.fn.call'] [ = true ]
+    if [str.eq name, 'str.concat' or str.eq name, 'str.slice' or str.eq name, 'str.trim' or str.eq name, 'str.chr'] [ = true ]
+    if [str.eq name, 'int.str' or str.eq name, 'long.str' or str.eq name, 'float.str' or str.eq name, 'bytes.to_str'] [ = true ]
+    if [str.eq name, 'io.read_line' or str.eq name, 'io.read_text' or str.eq name, 'fs.read_text'] [ = true ]
+    if [str.eq name, 'fs.cwd' or str.eq name, 'fs.list' or str.starts name, 'path.'] [ = true ]
+    # A C function never allocates from a block.
+    if [not str.eq [map_get g_extern_abis, name], ''] [ = false ]
+    # Builtins have no entry here, and the ones that make strings are above.
+    if [str.eq [fn_index_get 1, name], ''] [ = false ]
+    = not str.eq [map_get g_string_free, name], '1'
+]
+
+# Remembers whether the function just finished can make a string. Calls to
+# functions not compiled yet are assumed to.
+fn temp_note_function [] int [
+    int i = 0
+    while [i lt g_ir_count] [
+        if [str.eq g_ir_ops[i], 'call' and not str.eq g_ir_cs[i], g_ir_function_name] [
+            if [temp_call_may_make_strings g_ir_cs[i]] [ = 0 ]
+        ]
+        i = i add 1
+    ]
+    g_string_free = map_put g_string_free, g_ir_function_name, '1'
+    = 0
+]
+
+# Turns the marks of each loop that can make strings into a temp block: one that
+# begins with the body and ends on every way out of it.
+fn temp_wrap_loops [] int [
+    int count = g_ir_count
+    ptr str ops = g_ir_ops
+    ptr str as = g_ir_as
+    ptr str bs = g_ir_bs
+    ptr str cs = g_ir_cs
+    ptr str ds = g_ir_ds
+    ptr str es = g_ir_es
+    ptr int lines = g_ir_lines
+
+    # Match the marks and see which bodies need a block.
+    ptr int open = sys.alloc [count add 1]
+    ptr int wrap = sys.alloc [count add 1]
+    int depth = 0
+    int i = 0
+    while [i lt count] [
+        wrap[i] = 0
+        str op = ops[i]
+        if [str.eq op, 'auto_begin'] [
+            open[depth] = i
+            depth = depth add 1
+        ]
+        if [str.eq op, 'auto_end'] [ depth = depth sub 1 ]
+        if [str.eq op, 'call'] [
+            if [temp_call_may_make_strings cs[i]] [
+                int j = 0
+                while [j lt depth] [
+                    int at = open[j]
+                    wrap[at] = 1
+                    j = j add 1
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+
+    g_ir_capacity = 0
+    g_ir_count = 0
+    ir_storage_ensure count
+    # The loops around the current record that became blocks.
+    depth = 0
+    int blocks = 0
+    ptr int inside = sys.alloc [count add 1]
+    i = 0
+    while [i lt count] [
+        str op = ops[i]
+        g_terminated = 0
+        g_ir_line_now = lines[i]
+        if [str.eq op, 'auto_begin'] [
+            inside[depth] = 0
+            if [wrap[i]] [
+                inside[depth] = i add 1
+                blocks = blocks add 1
+                temp_begin []
+                ir_record 'temp_open', '', '', '', '', ''
+            ]
+            depth = depth add 1
+        ] else [
+        if [str.eq op, 'auto_end'] [
+            depth = depth sub 1
+            if [inside[depth]] [
+                blocks = blocks sub 1
+                ir_record 'temp_close', '', '', '', '', ''
+            ]
+        ] else [
+        if [blocks and str.eq op, 'return'] [
+            str value = temp_return_value as[i], bs[i], blocks
+            temp_leave blocks
+            ir_record op, as[i], value, cs[i], ds[i], es[i]
+        ] else [
+        if [blocks and str.eq op, 'branch'] [
+            temp_leave [temp_loops_left as[i], depth, inside, as, bs]
+            ir_record op, as[i], bs[i], cs[i], ds[i], es[i]
+        ] else [
+        if [blocks and str.eq op, 'cbranch'] [
+            # A way out on one side only gets a block of its own for the ends.
+            int yes_out = temp_loops_left bs[i], depth, inside, as, bs
+            int no_out = temp_loops_left cs[i], depth, inside, as, bs
+            str yes = bs[i]
+            str no = cs[i]
+            if [yes_out] [ yes = ir_new_label 'temp.leave' ]
+            if [no_out] [ no = ir_new_label 'temp.leave' ]
+            ir_record op, as[i], yes, no, ds[i], es[i]
+            if [yes_out] [
+                ir_record 'label', yes, '', '', '', ''
+                temp_leave yes_out
+                ir_record 'branch', bs[i], '', '', '', ''
+            ]
+            if [no_out] [
+                ir_record 'label', no, '', '', '', ''
+                temp_leave no_out
+                ir_record 'branch', cs[i], '', '', '', ''
+            ]
+        ]
+        else [ ir_record op, as[i], bs[i], cs[i], ds[i], es[i] ]
+        ]]]]
+        i = i add 1
+    ]
+
+    sys.free ops
+    sys.free as
+    sys.free bs
+    sys.free cs
+    sys.free ds
+    sys.free es
+    sys.free lines
+    g_ir_line_now = 0
+    sys.free open
+    sys.free wrap
+    sys.free inside
+    = 0
+]
+
+# How many blocks a jump to `label` leaves: those of the loop it belongs to and
+# of every loop inside that one.
+fn temp_loops_left [str label, int depth, ptr int inside, ptr str as, ptr str bs] int [
+    int blocks = 0
+    int i = depth sub 1
+    while [i ge 0] [
+        if [inside[i]] [
+            int at = inside[i] sub 1
+            blocks = blocks add 1
+            if [str.eq label, as[at] or str.eq label, bs[at]] [ = blocks ]
+        ]
+        i = i sub 1
+    ]
+    = 0
+]
+
+# Runs on the finished function, before it is validated.
+fn temp_finish_function [] int [
+    if [not g_uses_temp] [ = 0 ]
+    if [str.eq g_target_name, 'native'] [ = native_reject 'temp blocks are not supported yet' ]
+    if [g_scg_defer] [ = fatal 'temp blocks are not supported with SCG emission yet' ]
+
+    int terminated = g_terminated
+    if [g_auto_temp] [
+        temp_wrap_loops []
+        temp_note_function []
+    ]
+
+    # Take the records and write them back with the copies in place.
+    int count = g_ir_count
+    ptr str ops = g_ir_ops
+    ptr str as = g_ir_as
+    ptr str bs = g_ir_bs
+    ptr str cs = g_ir_cs
+    ptr str ds = g_ir_ds
+    ptr str es = g_ir_es
+    ptr int lines = g_ir_lines
+    g_ir_capacity = 0
+    g_ir_count = 0
+    ir_storage_ensure count
+
+    int last = g_temp
+    int values = last add 1
+    ptr int defs = sys.alloc values
+    ptr int depths = sys.alloc [count add 1]
+    ptr int moved = sys.alloc [count add 1]
+    int i = 0
+    while [i lt values] [
+        defs[i] = 0
+        i = i add 1
+    ]
+    int depth = 0
+    i = 0
+    while [i lt count] [
+        str op = ops[i]
+        if [str.eq op, 'temp_open'] [ depth = depth add 1 ]
+        if [str.eq op, 'temp_close'] [ depth = depth sub 1 ]
+        depths[i] = depth
+        moved[i] = 0
+        if [temp_defines_value op] [
+            int number = temp_value_number as[i]
+            if [number ge 0 and number le last] [ defs[number] = i add 1 ]
+        ]
+        i = i add 1
+    ]
+
+    i = 0
+    while [i lt count] [
+        str op = ops[i]
+        str levels = '0'
+        if [str.eq op, 'store' and temp_holds_strings as[i]] [
+            levels = temp_levels_out cs[i], depths[i], ops, cs, defs, depths, last
+            if [temp_never_held bs[i], ops, cs, defs, last] [ levels = '0' ]
+        ]
+        if [not str.eq op, 'temp_open' and not str.eq op, 'temp_close'] [
+            if [str.eq levels, '0'] [
+                # An unchanged record moves over: its strings are not copied.
+                int at = g_ir_count
+                ir_storage_ensure [at add 1]
+                g_ir_ops[at] = ops[i]
+                g_ir_as[at] = as[i]
+                g_ir_bs[at] = bs[i]
+                g_ir_cs[at] = cs[i]
+                g_ir_ds[at] = ds[i]
+                g_ir_es[at] = es[i]
+                g_ir_lines[at] = lines[i]
+                g_ir_count = at add 1
+                moved[i] = 1
+            ]
+            else [
+                # These records go into the middle of a live block.
+                g_terminated = 0
+                g_ir_line_now = lines[i]
+                str typ = as[i]
+                str addr = cs[i]
+                if [temp_is_string typ] [
+                    str kept = temp_keep typ, bs[i], levels
+                    ir_store typ, kept, addr
+                ]
+                else [
+                    ir_store typ, bs[i], addr
+                    temp_keep_at addr, typ, levels
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+
+    i = 0
+    while [i lt count] [
+        if [moved[i] eq 0] [
+            sys.free ops[i]
+            sys.free as[i]
+            sys.free bs[i]
+            sys.free cs[i]
+            sys.free ds[i]
+            sys.free es[i]
+        ]
+        i = i add 1
+    ]
+    sys.free ops
+    sys.free as
+    sys.free bs
+    sys.free cs
+    sys.free ds
+    sys.free es
+    sys.free defs
+    sys.free depths
+    sys.free moved
+    g_terminated = terminated
+    = 0
+]

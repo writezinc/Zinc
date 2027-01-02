@@ -1,0 +1,26 @@
+
+
+# keep [ this comment
+fn add_two [int a,int b] int [
+      = a add b   
+]
+
+
+
+fn pick [int op] int [
+    if [op eq 1] [ = 10 ]
+    else [ if [op eq 2] [ = 20 ]
+    else [ = 30 ] ]
+]
+
+fn main [] int [
+str s = 'a,b [ \' x'
+  str multi = 'line one,
+   keep ,this'
+  if [add_two 1 ,2 ne 3] [
+  = 1  # note,x
+]
+else [
+= pick 2
+    ]
+]

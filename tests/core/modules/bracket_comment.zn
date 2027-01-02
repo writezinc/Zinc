@@ -1,0 +1,7 @@
+# An unbalanced [ in a comment must not hide later exports.
+pub str open = '[[['
+
+pub fn after_bracket_comment [int x] int [
+    # closing ] in a body comment
+    = x add 1
+]

@@ -1,0 +1,12 @@
+# expect: foreign code cannot make a struct with owned fields
+struct Box [
+    # sbc:own
+    str text
+]
+# sbc:new
+extern fn calloc [int count, int size] ptr Box
+fn main [] int [
+    ptr Box box = calloc 1, 8
+    sys.free box
+    = 0
+]

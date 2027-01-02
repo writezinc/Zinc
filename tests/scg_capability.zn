@@ -1,0 +1,61 @@
+use '../compiler/src/backend/scg/capability.zn' as scg
+
+fn main [] int [
+    str simple = 'label|entry||||\narith_int|$v1|add|2|3|\narith_int|$v2|neg|$v1||\nreturn|int|$v2|||\n'
+    if [not scg.native_eligible 'compute', 'int', '', 0, simple] [ = 1 ]
+    if [not scg.native_eligible 'constant', 'int', '', 0, 'return|int|42|||\n'] [ = 2 ]
+    if [scg.native_eligible 'main', 'int', '', 0, simple] [ = 3 ]
+    if [scg.native_eligible 'compute', 'int', '', 1, simple] [ = 4 ]
+    if [scg.native_eligible 'compute', 'float', '', 0, simple] [ = 5 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, 'call|$v1|int|str.len|0|\nreturn|int|$v1|||\n'] [ = 6 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, 'return|int|$g:global|||\n'] [ = 7 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, 'return|int|$v1|||\n'] [ = 8 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, 'arith_int|$v1|div|2|0|\nreturn|int|$v1|||\n'] [ = 9 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, 'return|int|1|||\nreturn|int|2|||\n'] [ = 10 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, 'return|int|1||\n'] [ = 11 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, ''] [ = 12 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, 'return|int|-1|||\n'] [ = 13 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, 'return|int|2147483648|||\n'] [ = 14 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, 'arith_int|$v-1|add|1|2|\nreturn|int|$v-1|||\n'] [ = 15 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, 'arith_int|$v1|add|1|2|\narith_int|$v1|add|1|2|\nreturn|int|$v1|||\n'] [ = 16 ]
+    if [scg.native_eligible 'compute', 'int', '', 0, 'label|entry||||\nlabel|other||||\nreturn|int|1|||\n'] [ = 17 ]
+    str params = '0@type=int\n0@name=left\n1@type=int\n1@name=right\n'
+    str sum = 'label|entry||||\narith_int|$v1|add|$p:left|$p:right|\nreturn|int|$v1|||\n'
+    if [not scg.native_eligible 'sum', 'int', params, 2, sum] [ = 18 ]
+    if [scg.native_eligible 'sum', 'int', '0@type=float\n0@name=left\n', 1, sum] [ = 19 ]
+    if [scg.native_eligible 'sum', 'int', params, 7, sum] [ = 20 ]
+    if [scg.native_eligible 'sum', 'int', '0@type=int\n0@name=left\n1@type=int\n1@name=left\n', 2, sum] [ = 21 ]
+    if [scg.native_eligible 'sum', 'int', params, 2, 'return|int|$p:missing|||\n'] [ = 22 ]
+    if [not scg.native_eligible 'call_one', 'int', params, 2, 'call|$v1|int|callback|2|int~$p:left;int~$p:right;\nreturn|int|$v1|||\n'] [ = 23 ]
+    if [scg.native_eligible 'call_one', 'int', '', 0, 'call|$v1|int|callback|1|float~1;\nreturn|int|$v1|||\n'] [ = 24 ]
+    if [scg.native_eligible 'call_one', 'int', '', 0, 'call|$v1|int|call_one|0|\nreturn|int|$v1|||\n'] [ = 25 ]
+    if [not scg.native_eligible 'call_one', 'int', '', 0, 'call|$v1|int|callback|0|\ncall|$v2|int|callback|0|\nreturn|int|$v2|||\n'] [ = 26 ]
+    str local = 'stack_alloc|$v1|int|||\nstore|int|$p:left|$v1||\nload|$v2|int|$v1||\ncall|$v3|int|callback|1|int~$v2;\nreturn|int|$v3|||\n'
+    if [not scg.native_eligible 'call_one', 'int', '0@type=int\n0@name=left\n', 1, local] [ = 27 ]
+    if [scg.native_eligible 'call_one', 'int', '', 0, 'stack_alloc|$v1|int|||\nload|$v2|int|$v1||\nreturn|int|$v2|||\n'] [ = 28 ]
+    if [scg.native_eligible 'call_one', 'int', '', 0, 'stack_alloc|$v1|int|||\nstore|int|1|$v1||\nload|$v2|int|$v1||\nstore|int|2|$v1||\nreturn|int|$v2|||\n'] [ = 29 ]
+    str choice = 'compare_int|$v1|lt|$p:left|10|\ncbranch|$v1|yes|no||\nlabel|yes||||\nreturn|int|11|||\nlabel|no||||\nreturn|int|27|||\n'
+    if [not scg.native_eligible 'choice', 'int', '0@type=int\n0@name=left\n', 1, choice] [ = 30 ]
+    if [scg.native_eligible 'choice', 'int', '', 0, 'cbranch|1|yes|no||\nlabel|yes||||\nreturn|int|1|||\nlabel|yes||||\nreturn|int|2|||\n'] [ = 31 ]
+    if [scg.native_eligible 'choice', 'int', '', 0, 'cbranch|1|yes|no||\nlabel|yes||||\nreturn|int|1|||\n'] [ = 32 ]
+    if [scg.native_eligible 'choice', 'int', '', 0, 'cbranch|1|yes|no||\nlabel|yes||||\ncall|$v1|int|foo|0|\nreturn|int|$v1|||\nlabel|no||||\nreturn|int|2|||\n'] [ = 33 ]
+    str reason = scg.native_rejection_reason 'compute', 'float', '', 0, simple
+    if [not str.eq reason, 'return type is outside the integer ABI'] [ = 34 ]
+    sys.free reason
+    reason = scg.native_rejection_reason 'compute', 'int', '', 0, 'float_op|$v1||||\n'
+    if [not str.eq reason, 'unsupported IR operation: float_op'] [ = 35 ]
+    sys.free reason
+    reason = scg.native_rejection_reason 'main', 'int', '', 0, simple
+    if [not str.eq reason, 'entry point is not emitted as a relocatable function'] [ = 36 ]
+    sys.free reason
+    reason = scg.native_rejection_reason 'compute', 'int', '', 7, simple
+    if [not str.eq reason, 'parameter count exceeds the six-register subset'] [ = 37 ]
+    sys.free reason
+    reason = scg.native_rejection_reason 'compute', 'int', '0@type=float\n0@name=x\n', 1, simple
+    if [not str.eq reason, 'parameter type is outside the integer ABI'] [ = 38 ]
+    sys.free reason
+    reason = scg.native_rejection_reason 'compute', 'int', '', 0, 'return|int|-1|||\n'
+    if [not str.eq reason, 'operand or control-flow shape is outside the native subset'] [ = 39 ]
+    sys.free reason
+    = 0
+]

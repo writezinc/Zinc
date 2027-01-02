@@ -1,0 +1,11 @@
+fn main [] int [
+    ptr int p = sys.alloc 1
+    ptr int q = sys.realloc p, 8
+    if [not q] [
+        sys.free p
+        = 1
+    ]
+    q[7] = 1
+    sys.free q
+    = 0
+]

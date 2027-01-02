@@ -1,0 +1,432 @@
+# Calls to extern C functions use the declared C ABI: 'long' arguments are sign-extended
+# to i64 and 'long' results truncated back to a Zinc int.
+fn backend_lower_extern_call [str out, str ret_type, str name, str count_text, str args] int [
+    str abi = map_get g_extern_abis, name
+    str cname = map_get g_extern_cnames, name
+    int arrow = 0
+    while [str.at abi, arrow ne 62] [ arrow = arrow add 1 ]
+    str params = str.slice abi, 0, arrow
+    str result = str.slice abi, [arrow add 1], str.len abi
+    str call_args = ''
+    int count = 0
+    str current = int.str count
+    while [not str.eq current, count_text] [
+        str value = backend_operand [ir_arg_value args, count]
+        str want = extern_abi_at params, count
+        if [count gt 0] [ call_args = str.concat call_args, ', ' ]
+        if [str.eq want, 'i64' and not str.eq [ir_arg_type args, count], 'long'] [
+            str wide = backend_new_temp 0
+            str ext = str.concat wide, ' = sext i32 '
+            ext = str.concat ext, value
+            backend_emit_line str.concat '  ', [str.concat ext, ' to i64']
+            value = wide
+        ]
+        call_args = str.concat call_args, want
+        call_args = str.concat call_args, ' '
+        call_args = str.concat call_args, value
+        count = count add 1
+        current = int.str count
+    ]
+    str target = backend_operand out
+    bool narrow_result = str.eq result, 'i64' and not str.eq ret_type, 'long'
+    if [narrow_result] [ target = backend_new_temp 0 ]
+    str text = str.concat target, ' = call '
+    text = str.concat text, result
+    text = str.concat text, ' @'
+    text = str.concat text, cname
+    text = str.concat text, '('
+    text = str.concat text, call_args
+    text = str.concat text, ')'
+    backend_emit_line str.concat '  ', text
+    if [narrow_result] [
+        str narrow = str.concat [backend_operand out], ' = trunc i64 '
+        narrow = str.concat narrow, target
+        backend_emit_line str.concat '  ', [str.concat narrow, ' to i32']
+    ]
+    = 0
+]
+
+# One declare per extern function plus a link marker the driver turns into -l flags.
+fn backend_extern_declarations [int unused] str [
+    str out = ''
+    str declared = ''
+    int n = str.len g_extern_names
+    int start = 0
+    int i = 0
+    while [i lt n] [
+        if [str.at g_extern_names, i eq 10] [
+            str name = str.slice g_extern_names, start, i
+            str cname = map_get g_extern_cnames, name
+            if [not backend_runtime_declares cname and not list_has_line declared, cname] [
+                declared = str.concat declared, cname
+                declared = str.concat declared, str.chr 10
+                str abi = map_get g_extern_abis, name
+                int arrow = 0
+                while [str.at abi, arrow ne 62] [ arrow = arrow add 1 ]
+                str params = str.slice abi, 0, arrow
+                str result = str.slice abi, [arrow add 1], str.len abi
+                str line = str.concat 'declare ', result
+                line = str.concat line, ' @'
+                line = str.concat line, cname
+                line = str.concat line, '('
+                int k = 0
+                while [k lt str.len params] [
+                    if [str.at params, k eq 44] [ line = str.concat line, ', ' ]
+                    else [ line = str.concat line, str.slice params, k, [k add 1] ]
+                    k = k add 1
+                ]
+                line = str.concat line, ')'
+                # C lets sqrt set an error number, which keeps LLVM from using the
+                # instruction and from taking several at once. Zinc has no such number.
+                if [str.eq cname, 'sqrt' and str.eq abi, 'double>double'] [
+                    line = str.concat line, ' nounwind willreturn memory(none)'
+                ]
+                out = str.concat out, line
+                out = str.concat out, str.chr 10
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    int ln = str.len g_link_libs
+    start = 0
+    i = 0
+    while [i lt ln] [
+        if [str.at g_link_libs, i eq 10] [
+            out = str.concat out, '; zinc-link: '
+            out = str.concat out, str.slice g_link_libs, start, i
+            out = str.concat out, str.chr 10
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    = out
+]
+
+fn backend_runtime_declares [str cname] int [
+    if [str.eq cname, 'malloc' or str.eq cname, 'realloc' or str.eq cname, 'free' or str.eq cname, 'puts' or str.eq cname, 'getenv'] [ = 1 ]
+    if [g_debug and str.eq cname, 'fflush'] [ = 1 ]
+    = 0
+]
+
+# The instruction for each long and f32 operation.
+fn backend_wide_instruction [str name] str [
+    if [str.eq name, 'zinc.long.add'] [ = 'add i64' ]
+    if [str.eq name, 'zinc.long.sub'] [ = 'sub i64' ]
+    if [str.eq name, 'zinc.long.mul'] [ = 'mul i64' ]
+    if [str.eq name, 'zinc.long.div'] [ = 'sdiv i64' ]
+    if [str.eq name, 'zinc.long.mod'] [ = 'srem i64' ]
+    if [str.eq name, 'zinc.long.band'] [ = 'and i64' ]
+    if [str.eq name, 'zinc.long.bor'] [ = 'or i64' ]
+    if [str.eq name, 'zinc.long.bxor'] [ = 'xor i64' ]
+    if [str.eq name, 'zinc.long.shl'] [ = 'shl i64' ]
+    if [str.eq name, 'zinc.long.shr'] [ = 'ashr i64' ]
+    if [str.eq name, 'zinc.long.ushr'] [ = 'lshr i64' ]
+    if [str.eq name, 'zinc.long.eq'] [ = 'icmp eq i64' ]
+    if [str.eq name, 'zinc.long.ne'] [ = 'icmp ne i64' ]
+    if [str.eq name, 'zinc.long.gt'] [ = 'icmp sgt i64' ]
+    if [str.eq name, 'zinc.long.lt'] [ = 'icmp slt i64' ]
+    if [str.eq name, 'zinc.long.ge'] [ = 'icmp sge i64' ]
+    if [str.eq name, 'zinc.long.le'] [ = 'icmp sle i64' ]
+    if [str.eq name, 'zinc.f32.add'] [ = 'fadd float' ]
+    if [str.eq name, 'zinc.f32.sub'] [ = 'fsub float' ]
+    if [str.eq name, 'zinc.f32.mul'] [ = 'fmul float' ]
+    if [str.eq name, 'zinc.f32.div'] [ = 'fdiv float' ]
+    if [str.eq name, 'zinc.f32.mod'] [ = 'frem float' ]
+    if [str.eq name, 'zinc.f32.neg'] [ = 'fneg float' ]
+    if [str.eq name, 'zinc.f32.eq'] [ = 'fcmp oeq float' ]
+    if [str.eq name, 'zinc.f32.ne'] [ = 'fcmp une float' ]
+    if [str.eq name, 'zinc.f32.gt'] [ = 'fcmp ogt float' ]
+    if [str.eq name, 'zinc.f32.lt'] [ = 'fcmp olt float' ]
+    if [str.eq name, 'zinc.f32.ge'] [ = 'fcmp oge float' ]
+    if [str.eq name, 'zinc.f32.le'] [ = 'fcmp ole float' ]
+    if [str.eq name, 'zinc.long.from_int'] [ = 'sext i32' ]
+    if [str.eq name, 'zinc.long.to_int'] [ = 'trunc i64' ]
+    if [str.eq name, 'zinc.long.from_float'] [ = 'fptosi double' ]
+    if [str.eq name, 'zinc.long.to_float'] [ = 'sitofp i64' ]
+    if [str.eq name, 'zinc.long.from_f32'] [ = 'fptosi float' ]
+    if [str.eq name, 'zinc.f32.from_long'] [ = 'sitofp i64' ]
+    if [str.eq name, 'zinc.f32.from_int'] [ = 'sitofp i32' ]
+    if [str.eq name, 'zinc.f32.to_int'] [ = 'fptosi float' ]
+    if [str.eq name, 'zinc.f32.from_float'] [ = 'fptrunc double' ]
+    if [str.eq name, 'zinc.f32.to_float'] [ = 'fpext float' ]
+    if [str.eq name, 'zinc.long.from_bits_float'] [ = 'bitcast double' ]
+    if [str.eq name, 'zinc.long.to_bits_float'] [ = 'bitcast i64' ]
+    if [str.eq name, 'zinc.f32.to_bits'] [ = 'bitcast float' ]
+    if [str.eq name, 'zinc.f32.from_bits'] [ = 'bitcast i32' ]
+    = ''
+]
+
+fn backend_lower_wide [str out, str ret_type, str name, str count_text, str args] int [
+    str instruction = backend_wide_instruction name
+    str text = str.concat [backend_operand out], ' = '
+    text = str.concat text, instruction
+    text = str.concat text, ' '
+    text = str.concat text, backend_operand [ir_arg_value args, 0]
+    if [str.eq count_text, '2'] [
+        text = str.concat text, ', '
+        text = str.concat text, backend_operand [ir_arg_value args, 1]
+    ]
+    # A conversion also says what it converts to.
+    if [str.starts name, 'zinc.long.from' or str.starts name, 'zinc.long.to' or str.starts name, 'zinc.f32.from' or str.starts name, 'zinc.f32.to'] [
+        text = str.concat text, ' to '
+        text = str.concat text, backend_type ret_type
+    ]
+    = backend_emit_line str.concat '  ', text
+]
+
+# The first argument is the function to call.
+fn backend_lower_indirect_call [str out, str ret_type, str count_text, str args] int [
+    str text = str.concat [backend_operand out], ' = call '
+    text = str.concat text, backend_abi_type ret_type
+    text = str.concat text, ' '
+    text = str.concat text, backend_operand [ir_arg_value args, 0]
+    text = str.concat text, '('
+    int count = 1
+    while [not str.eq [int.str count], count_text] [
+        if [count gt 1] [ text = str.concat text, ', ' ]
+        str typ = ir_arg_type args, count
+        text = str.concat text, backend_abi_type typ
+        text = str.concat text, ' '
+        text = str.concat text, backend_operand [ir_arg_value args, count]
+        count = count add 1
+    ]
+    = backend_emit_line [str.concat '  ', [str.concat text, ')']]
+]
+
+fn backend_lower_call [str out, str ret_type, str name, str count_text, str args] int [
+    if [is_wide_intrinsic name] [ = backend_lower_wide out, ret_type, name, count_text, args ]
+    if [str.eq name, 'zinc.fn.call'] [ = backend_lower_indirect_call out, ret_type, count_text, args ]
+    if [not str.eq [map_get g_extern_abis, name], ''] [ = backend_lower_extern_call out, ret_type, name, count_text, args ]
+    str text = backend_operand out
+    text = str.concat text, ' = call '
+    text = str.concat text, backend_zero_extend ret_type
+    text = str.concat text, backend_abi_type ret_type
+    text = str.concat text, ' @'
+    text = str.concat text, backend_symbol_name name
+    text = str.concat text, '('
+    int count = 0
+    str current = int.str count
+    while [not str.eq current, count_text] [
+        if [count gt 0] [ text = str.concat text, ', ' ]
+        str typ = ir_arg_type args, count
+        str value = ir_arg_value args, count
+        text = str.concat text, backend_abi_type typ
+        text = str.concat text, ' '
+        text = str.concat text, backend_zero_extend typ
+        text = str.concat text, backend_operand value
+        count = count add 1
+        current = int.str count
+    ]
+    text = str.concat text, ')'
+    # int.str is worth inlining only where it repeats. A release build offers it
+    # to clang, and each copy there costs build time.
+    if [g_ir_for_clang and g_llvm_loop_depth eq 0 and str.eq name, 'int.str'] [
+        text = str.concat text, ' noinline'
+    ]
+    backend_emit_line str.concat '  ', text
+    = 0
+]
+
+fn backend_lower_phi [str out, str typ, str count_text, str payload] int [
+    str text = backend_operand out
+    text = str.concat text, ' = phi '
+    text = str.concat text, backend_abi_type typ
+    text = str.concat text, ' '
+    int count = 0
+    str current = int.str count
+    while [not str.eq current, count_text] [
+        if [count gt 0] [ text = str.concat text, ', ' ]
+        str pair = ir_list_item payload, count
+        str value = ir_pair_left pair
+        str pred = ir_pair_right pair
+        text = str.concat text, '[ '
+        text = str.concat text, backend_operand value
+        text = str.concat text, ', %'
+        text = str.concat text, pred
+        text = str.concat text, ' ]'
+        count = count add 1
+        current = int.str count
+    ]
+    backend_emit_line str.concat '  ', text
+    = 0
+]
+
+fn backend_alloc_element_size [str target_type] str [
+    str elem = pointee_type target_type
+    str sizeptr = backend_new_temp 0
+    str text = str.concat sizeptr, ' = getelementptr '
+    text = str.concat text, backend_storage_type elem
+    text = str.concat text, ', ptr null, i32 1'
+    backend_emit_line str.concat '  ', text
+    str bytes = backend_new_temp 0
+    str cast = str.concat bytes, ' = ptrtoint ptr '
+    cast = str.concat cast, sizeptr
+    cast = str.concat cast, ' to i64'
+    backend_emit_line str.concat '  ', cast
+    = bytes
+]
+
+fn backend_lower_alloc [str out, str target_type, str count] int [
+    str bytes = backend_alloc_element_size target_type
+    str text = backend_operand out
+    text = str.concat text, ' = call ptr @zinc.checked.alloc(i32 '
+    text = str.concat text, backend_operand count
+    text = str.concat text, ', i64 '
+    text = str.concat text, bytes
+    text = str.concat text, ')'
+    backend_emit_line str.concat '  ', text
+    = 0
+]
+
+fn backend_lower_realloc [str out, str target_type, str old, str count] int [
+    str bytes = backend_alloc_element_size target_type
+    str text = backend_operand out
+    text = str.concat text, ' = call ptr @zinc.checked.realloc(ptr '
+    text = str.concat text, backend_operand old
+    text = str.concat text, ', i32 '
+    text = str.concat text, backend_operand count
+    text = str.concat text, ', i64 '
+    text = str.concat text, bytes
+    text = str.concat text, ')'
+    backend_emit_line str.concat '  ', text
+    = 0
+]
+
+fn backend_lower_decoded [str op, str a, str b, str c, str d, str e] int [
+    if [str.eq op, 'label'] [
+        # Loops are while statements, whose labels open and close them in order.
+        if [str.starts a, 'while.cond.'] [ g_llvm_loop_depth = g_llvm_loop_depth add 1 ]
+        if [str.starts a, 'while.end.'] [ g_llvm_loop_depth = g_llvm_loop_depth sub 1 ]
+        backend_emit_line str.concat a, ':'
+        = 0
+    ]
+    if [str.eq op, 'branch'] [
+        str text = str.concat '  br label %', a
+        backend_emit_line text
+        = 0
+    ]
+    if [str.eq op, 'cbranch'] [
+        str text2 = str.concat '  br i1 ', backend_operand a
+        text2 = str.concat text2, ', label %'
+        text2 = str.concat text2, b
+        text2 = str.concat text2, ', label %'
+        text2 = str.concat text2, c
+        backend_emit_line text2
+        = 0
+    ]
+    if [str.eq op, 'unreachable'] [
+        backend_emit_line '  unreachable'
+        = 0
+    ]
+    if [str.eq op, 'stack_alloc'] [ = backend_lower_alloca a, b ]
+    if [str.eq op, 'load'] [ = backend_lower_load a, b, c ]
+    if [str.eq op, 'store'] [ = backend_lower_store a, b, c ]
+    if [str.eq op, 'array_addr'] [ = backend_lower_array_addr a, b, c, d ]
+    if [str.eq op, 'pointer_addr'] [ = backend_lower_pointer_addr a, b, c, d ]
+    if [str.eq op, 'field_addr'] [ = backend_lower_field_addr a, b, c, d ]
+    if [str.eq op, 'truthy_pointer'] [ = backend_lower_truthy_pointer a, b ]
+    if [str.eq op, 'truthy_float'] [ = backend_lower_truthy_float a, b ]
+    if [str.eq op, 'truthy_int'] [ = backend_lower_truthy_int a, b ]
+    if [str.eq op, 'not_bool'] [ = backend_lower_not_bool a, b ]
+    if [str.eq op, 'bool_to_int' or str.eq op, 'int_to_float' or str.eq op, 'bool_to_float' or str.eq op, 'float_to_int'] [
+        = backend_lower_cast op, a, b
+    ]
+    if [str.eq op, 'logic'] [ = backend_lower_logic a, b, c, d ]
+    if [str.eq op, 'compare_int' or str.eq op, 'compare_bool' or str.eq op, 'compare_pointer' or str.eq op, 'compare_float'] [
+        = backend_lower_compare op, a, b, c, d
+    ]
+    if [str.eq op, 'arith_int' or str.eq op, 'arith_float'] [ = backend_lower_arith op, a, b, c, d ]
+    if [str.eq op, 'call'] [ = backend_lower_call a, b, c, d, e ]
+    if [str.eq op, 'phi'] [ = backend_lower_phi a, b, c, e ]
+    if [str.eq op, 'return'] [
+        if [g_profile] [ backend_emit_line '  call void @zinc.prof.leave()' ]
+        str text3 = str.concat '  ret ', backend_abi_type a
+        text3 = str.concat text3, ' '
+        text3 = str.concat text3, backend_operand b
+        backend_emit_line text3
+        = 0
+    ]
+    if [str.eq op, 'alloc'] [ = backend_lower_alloc a, b, c ]
+    if [str.eq op, 'realloc'] [ = backend_lower_realloc a, b, c, d ]
+    if [str.eq op, 'free'] [
+        # The string being freed may belong to a temp block.
+        str release = '  call void @free(ptr '
+        if [g_uses_temp] [ release = '  call void @zinc_free(ptr ' ]
+        str text4 = str.concat release, backend_operand a
+        text4 = str.concat text4, ')'
+        backend_emit_line text4
+        = 0
+    ]
+    if [str.eq op, 'print_line'] [
+        str printable = backend_operand a
+        if [not str.starts a, '$s:'] [
+            # puts requires a valid string even when the Zinc value is null.
+            str missing = backend_new_temp 0
+            str test = str.concat missing, ' = icmp eq ptr '
+            test = str.concat test, printable
+            test = str.concat test, ', null'
+            backend_emit_line str.concat '  ', test
+            str safe = backend_new_temp 0
+            str choose = str.concat safe, ' = select i1 '
+            choose = str.concat choose, missing
+            choose = str.concat choose, ', ptr @.zinc.empty, ptr '
+            choose = str.concat choose, printable
+            backend_emit_line str.concat '  ', choose
+            printable = safe
+        ]
+        str text5 = str.concat '  call i32 @puts(ptr ', printable
+        text5 = str.concat text5, ')'
+        backend_emit_line text5
+        = 0
+    ]
+    = 0
+]
+
+fn backend_lower_record [bytes raw, int start, int stop, ptr str fields] int [
+    ir_split_span raw, start, stop, fields
+    str op = fields[0]
+    str a = fields[1]
+    str b = fields[2]
+    str c = fields[3]
+    str d = fields[4]
+    str e = fields[5]
+    int line = 0
+    if [g_debug] [
+        line = ir_parse_count_text [ir_span_field raw, start, stop, 6]
+        # Without a line, the slots and the saving of the parameters count as
+        # the prologue, which a breakpoint on the function stops after.
+        g_llvm_dbg_line = line
+        if [str.eq op, 'stack_alloc' or [str.eq op, 'store' and str.starts b, '$p:']] [ g_llvm_dbg_line = 0 ]
+    ]
+    backend_lower_decoded op, a, b, c, d, e
+    if [g_debug and str.eq op, 'stack_alloc'] [ llvm_debug_declare a, b, line ]
+    sys.free op
+    sys.free a
+    sys.free b
+    sys.free c
+    sys.free d
+    sys.free e
+    = 0
+]
+
+# Zinc stack_alloc records are fixed-size local slots. Emit them once in
+# entry, before any branch. LLVM otherwise grows the stack on every trip
+# through a loop. Initializers and heap allocations stay at their use sites.
+fn backend_lower_records [str optimized, bool slots] int [
+    bytes raw = bytes.from_str optimized
+    if [not raw] [ = fatal 'could not allocate IR scan buffer' ]
+    int n = bytes.len raw
+    int i = 0
+    ptr str fields = sys.alloc 6
+    while [i lt n and g_fatal_error eq 0] [
+        int start = i
+        while [i lt n and bytes.at raw, i ne 10] [ i = i add 1 ]
+        bool slot = ir_span_starts raw, start, i, 'stack_alloc|'
+        if [slot eq slots] [ backend_lower_record raw, start, i, fields ]
+        if [i lt n] [ i = i add 1 ]
+    ]
+    sys.free fields
+    bytes.free raw
+    = 0
+]

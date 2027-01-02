@@ -1,0 +1,3 @@
+pub fn value [] int [ = 42 ]
+
+fn main [] int [ = 0 ]

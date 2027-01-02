@@ -1,0 +1,167 @@
+# Correctly rounded decimal -> binary64 conversion for float literals.
+#
+# The literal is the exact fraction N / D with D a power of ten. Both are little-endian
+# arrays of 15-bit limbs. Scaling by two until N / D is in [1/2, 1) gives the exponent,
+# long division gives the 53 significand bits, and the remainder decides the rounding.
+
+fn wasm_big_new [int limbs, int value] ptr int [
+    ptr int big = sys.alloc limbs
+    if [not big] [
+        fatal 'could not allocate float literal'
+        = null
+    ]
+    int i = 0
+    while [i lt limbs] [
+        big[i] = 0
+        i = i add 1
+    ]
+    big[0] = value
+    = big
+]
+
+fn wasm_big_mul_add [ptr int big, int limbs, int factor, int carry_in] int [
+    int carry = carry_in
+    int i = 0
+    while [i lt limbs] [
+        int value = big[i] mul factor add carry
+        big[i] = value mod 32768
+        carry = value div 32768
+        i = i add 1
+    ]
+    = 0
+]
+
+fn wasm_big_compare [ptr int a, ptr int b, int limbs] int [
+    int i = limbs sub 1
+    while [i ge 0] [
+        if [a[i] gt b[i]] [ = 1 ]
+        if [a[i] lt b[i]] [ = 0 sub 1 ]
+        i = i sub 1
+    ]
+    = 0
+]
+
+fn wasm_big_sub [ptr int a, ptr int b, int limbs] int [
+    int borrow = 0
+    int i = 0
+    while [i lt limbs] [
+        int value = a[i] sub b[i] sub borrow
+        borrow = 0
+        if [value lt 0] [
+            value = value add 32768
+            borrow = 1
+        ]
+        a[i] = value
+        i = i add 1
+    ]
+    = 0
+]
+
+fn wasm_big_is_zero [ptr int big, int limbs] int [
+    int i = 0
+    while [i lt limbs] [
+        if [big[i] ne 0] [ = 0 ]
+        i = i add 1
+    ]
+    = 1
+]
+
+# Append the eight little-endian bytes of the double nearest to a decimal literal.
+fn wb_f64_literal [int h, str text] int [
+    int n = str.len text
+    int at = 0
+    int sign = 0
+    if [n gt 0 and str.at text, 0 eq 45] [
+        sign = 128
+        at = 1
+    ]
+    # Four decimal digits need fewer than fifteen bits; the rest is headroom for scaling.
+    int limbs = n div 4 add 4
+    ptr int num = wasm_big_new limbs, 0
+    ptr int den = wasm_big_new limbs, 1
+    if [not num or not den] [ = 0 ]
+    int seen_dot = 0
+    while [at lt n] [
+        int c = str.at text, at
+        if [c eq 46 and seen_dot eq 0] [ seen_dot = 1 ]
+        else [
+            if [c lt 48 or c gt 57] [
+                sys.free num
+                sys.free den
+                = fatal 'wasm backend: invalid float literal'
+            ]
+            wasm_big_mul_add num, limbs, 10, [c sub 48]
+            if [seen_dot] [ wasm_big_mul_add den, limbs, 10, 0 ]
+        ]
+        at = at add 1
+    ]
+
+    # Significand as 21 + 16 + 16 bits.
+    int m2 = 0
+    int m1 = 0
+    int m0 = 0
+    int biased = 0
+    if [wasm_big_is_zero num, limbs eq 0] [
+        int exponent = 0
+        while [wasm_big_compare num, den, limbs ge 0] [
+            wasm_big_mul_add den, limbs, 2, 0
+            exponent = exponent add 1
+        ]
+        while [1] [
+            wasm_big_mul_add num, limbs, 2, 0
+            if [wasm_big_compare num, den, limbs ge 0] [ break ]
+            exponent = exponent sub 1
+        ]
+        # num was doubled once past [1/2, 1), so num / den is now in [1, 2).
+        biased = exponent add 1022
+        int bits = 53
+        if [biased lt 1] [
+            bits = 52 add biased
+            biased = 0
+        ]
+        int odd = 0
+        int k = 0
+        while [k lt bits] [
+            odd = 0
+            if [wasm_big_compare num, den, limbs ge 0] [
+                wasm_big_sub num, den, limbs
+                odd = 1
+            ]
+            m0 = m0 mul 2 add odd
+            m1 = m1 mul 2 add m0 div 65536
+            m0 = m0 mod 65536
+            m2 = m2 mul 2 add m1 div 65536
+            m1 = m1 mod 65536
+            wasm_big_mul_add num, limbs, 2, 0
+            k = k add 1
+        ]
+        # num / den is twice the discarded fraction: round to nearest, ties to even.
+        int side = wasm_big_compare num, den, limbs
+        if [bits ge 0 and [side gt 0 or [side eq 0 and odd]]] [
+            m0 = m0 add 1
+            m1 = m1 add m0 div 65536
+            m0 = m0 mod 65536
+            m2 = m2 add m1 div 65536
+            m1 = m1 mod 65536
+        ]
+    ]
+    sys.free num
+    sys.free den
+    # A normal significand carries its leading one into the exponent field, and so does
+    # one that rounded up to the next power of two or from subnormal to normal.
+    int top = m2
+    if [biased gt 0] [ top = [biased sub 1] mul 1048576 add m2 ]
+    if [biased ge 2047 or top ge 2146435072] [
+        top = 2146435072
+        m1 = 0
+        m0 = 0
+    ]
+    wb_byte h, [m0 mod 256]
+    wb_byte h, [m0 div 256]
+    wb_byte h, [m1 mod 256]
+    wb_byte h, [m1 div 256]
+    wb_byte h, [top mod 256]
+    wb_byte h, [top div 256 mod 256]
+    wb_byte h, [top div 65536 mod 256]
+    = wb_byte h, [top div 16777216 add sign]
+]

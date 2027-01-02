@@ -1,0 +1,9 @@
+use './modules/selective.zn' as math only [add as sum]
+use './modules/selective.zn' as math only [value as base_value, Point as Coord]
+
+fn main [] int [
+    math.Coord p = math.Coord [math.sum [7]]
+    if [p.x ne 12] [ = 1 ]
+    if [math.base_value ne 5] [ = 2 ]
+    = 0
+]

@@ -1,0 +1,469 @@
+# A map: geometry read from its ten lumps, plus a grid for finding nearby walls.
+use './wad.zn' as wad
+use './gfx.zn' as gfx
+use './num.zn' as num
+
+pub struct Sector [
+    pub float floor
+    pub float ceil
+    pub int fpic
+    pub int cpic
+    pub int light
+    pub int special
+    pub int tag
+    pub int mover
+    pub int secret
+    pub int seen
+    pub float x0
+    pub float y0
+    pub float x1
+    pub float y1
+    pub int heard
+    pub int walls
+    pub int first
+]
+
+pub struct Side [
+    pub float xoff
+    pub float yoff
+    pub int top
+    pub int bottom
+    pub int mid
+    pub int sector
+]
+
+pub struct Line [
+    pub float x1
+    pub float y1
+    pub float x2
+    pub float y2
+    pub float dx
+    pub float dy
+    pub int flags
+    pub int special
+    pub int tag
+    pub int side0
+    pub int side1
+    pub int front
+    pub int back
+    pub int mapped
+    pub int stamp
+]
+
+pub struct Seg [
+    pub float x1
+    pub float y1
+    pub float x2
+    pub float y2
+    pub float len
+    pub float offset
+    pub int line
+    pub int side
+    pub int front
+    pub int back
+]
+
+pub struct Sub [
+    pub int count
+    pub int first
+    pub int sector
+]
+
+pub struct Node [
+    pub float x
+    pub float y
+    pub float dx
+    pub float dy
+    pub arr float 8 box
+    pub arr int 2 child
+]
+
+pub struct Spot [
+    pub float x
+    pub float y
+    pub float angle
+    pub int kind
+    pub int flags
+]
+
+# sbc:own
+pub ptr Sector sectors = null
+# sbc:own
+pub ptr Side sides = null
+# sbc:own
+pub ptr Line lines = null
+# sbc:own
+pub ptr Seg segs = null
+# sbc:own
+pub ptr Sub subs = null
+# sbc:own
+pub ptr Node nodes = null
+# sbc:own
+pub ptr Spot spots = null
+pub int sector_count = 0
+pub int side_count = 0
+pub int line_count = 0
+pub int seg_count = 0
+pub int sub_count = 0
+pub int node_count = 0
+pub int spot_count = 0
+
+# Lines by 128-unit cell: grid_head[cell] starts a chain through grid_next.
+# sbc:own
+pub ptr int grid_head = null
+# sbc:own
+pub ptr int grid_next = null
+# sbc:own
+pub ptr int grid_line = null
+pub int grid_w = 0
+pub int grid_h = 0
+pub float grid_x = 0.0
+pub float grid_y = 0.0
+int grid_used = 0
+int grid_room = 0
+
+# The lines around sector s: sector_lines[sectors[s].first] and the next `walls` entries.
+# sbc:own
+pub ptr int sector_lines = null
+
+pub int marker = 0
+
+fn release [] int [
+    if [not sectors] [ = 0 ]
+    sys.free sectors
+    sectors = null
+    sys.free sides
+    sides = null
+    sys.free lines
+    lines = null
+    sys.free segs
+    segs = null
+    sys.free subs
+    subs = null
+    sys.free nodes
+    nodes = null
+    sys.free spots
+    spots = null
+    sys.free sector_lines
+    sector_lines = null
+    sys.free grid_head
+    grid_head = null
+    sys.free grid_next
+    grid_next = null
+    sys.free grid_line
+    grid_line = null
+    sectors = null
+    = 0
+]
+
+# Which side of a line a point is on: 0 right (front), 1 left (back).
+pub fn line_side [int l, float x, float y] int [
+    if [[y sub lines[l].y1] mul lines[l].dx lt lines[l].dy mul [x sub lines[l].x1]] [ = 0 ]
+    = 1
+]
+
+pub fn node_side [int n, float x, float y] int [
+    if [[y sub nodes[n].y] mul nodes[n].dx lt nodes[n].dy mul [x sub nodes[n].x]] [ = 0 ]
+    = 1
+]
+
+pub fn sector_at [float x, float y] int [
+    if [node_count eq 0] [ = subs[0].sector ]
+    int n = node_count sub 1
+    while [n lt 32768] [
+        int s = node_side n, x, y
+        n = nodes[n].child[s]
+    ]
+    = subs[n band 32767].sector
+]
+
+fn grid_add [int cell, int line] int [
+    if [grid_used ge grid_room] [
+        grid_room = grid_room mul 2
+        grid_next = sys.realloc grid_next, grid_room
+        grid_line = sys.realloc grid_line, grid_room
+    ]
+    grid_line[grid_used] = line
+    grid_next[grid_used] = grid_head[cell]
+    grid_head[cell] = grid_used
+    grid_used = grid_used add 1
+    = 0
+]
+
+fn build_grid [] int [
+    float x0 = 1000000.0
+    float y0 = 1000000.0
+    float x1 = 0.0 sub 1000000.0
+    float y1 = 0.0 sub 1000000.0
+    int i = 0
+    while [i lt line_count] [
+        x0 = num.min x0, [num.min lines[i].x1, lines[i].x2]
+        y0 = num.min y0, [num.min lines[i].y1, lines[i].y2]
+        x1 = num.max x1, [num.max lines[i].x1, lines[i].x2]
+        y1 = num.max y1, [num.max lines[i].y1, lines[i].y2]
+        i = i add 1
+    ]
+    grid_x = x0 sub 8.0
+    grid_y = y0 sub 8.0
+    grid_w = num.floor_int [[x1 sub grid_x] div 128.0] add 1
+    grid_h = num.floor_int [[y1 sub grid_y] div 128.0] add 1
+    grid_head = sys.alloc [grid_w mul grid_h]
+    i = 0
+    while [i lt grid_w mul grid_h] [
+        grid_head[i] = 0 sub 1
+        i = i add 1
+    ]
+    grid_room = line_count mul 4 add 64
+    grid_next = sys.alloc grid_room
+    grid_line = sys.alloc grid_room
+    grid_used = 0
+    i = 0
+    while [i lt line_count] [
+        int cx0 = num.floor_int [[[num.min lines[i].x1, lines[i].x2] sub grid_x] div 128.0]
+        int cy0 = num.floor_int [[[num.min lines[i].y1, lines[i].y2] sub grid_y] div 128.0]
+        int cx1 = num.floor_int [[[num.max lines[i].x1, lines[i].x2] sub grid_x] div 128.0]
+        int cy1 = num.floor_int [[[num.max lines[i].y1, lines[i].y2] sub grid_y] div 128.0]
+        int cy = cy0
+        while [cy le cy1] [
+            int cx = cx0
+            while [cx le cx1] [
+                float bx = grid_x add cx mul 128.0
+                float by = grid_y add cy mul 128.0
+                if [box_crosses i, bx, by, [bx add 128.0], [by add 128.0]] [ grid_add [cy mul grid_w add cx], i ]
+                cx = cx add 1
+            ]
+            cy = cy add 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Does the infinite line through l pass through the box?
+pub fn box_crosses [int l, float x0, float y0, float x1, float y1] int [
+    float dx = lines[l].dx
+    float dy = lines[l].dy
+    float ox = lines[l].x1
+    float oy = lines[l].y1
+    float a = [y0 sub oy] mul dx sub dy mul [x0 sub ox]
+    float b = [y1 sub oy] mul dx sub dy mul [x0 sub ox]
+    float c = [y0 sub oy] mul dx sub dy mul [x1 sub ox]
+    float d = [y1 sub oy] mul dx sub dy mul [x1 sub ox]
+    if [a gt 0.0 and b gt 0.0 and c gt 0.0 and d gt 0.0] [ = 0 ]
+    if [a lt 0.0 and b lt 0.0 and c lt 0.0 and d lt 0.0] [ = 0 ]
+    = 1
+]
+
+fn clamp_id [int id, int count] int [
+    if [id lt 0 or id ge count] [ = 0 ]
+    = id
+]
+
+# Load a map by its marker name. Returns 0 if it is absent or incomplete.
+pub fn load [str name] int [
+    int m = wad.find name
+    if [m lt 0 or m add 8 ge wad.count] [ = 0 ]
+    int l_things = m add 1
+    int l_lines = m add 2
+    int l_sides = m add 3
+    int l_verts = m add 4
+    int l_segs = m add 5
+    int l_subs = m add 6
+    int l_nodes = m add 7
+    int l_sectors = m add 8
+    if [wad.lump1 l_things ne wad.text1 'THINGS' or wad.lump1 l_sectors ne wad.text1 'SECTORS'] [ = 0 ]
+    release []
+    marker = m
+    sector_count = [wad.size l_sectors] div 26
+    side_count = [wad.size l_sides] div 30
+    line_count = [wad.size l_lines] div 14
+    seg_count = [wad.size l_segs] div 12
+    sub_count = [wad.size l_subs] div 4
+    node_count = [wad.size l_nodes] div 28
+    spot_count = [wad.size l_things] div 10
+    int verts = [wad.size l_verts] div 4
+    if [sector_count eq 0 or side_count eq 0 or line_count eq 0 or seg_count eq 0 or sub_count eq 0 or verts eq 0] [ = 0 ]
+
+    sectors = sys.alloc sector_count
+    int i = 0
+    while [i lt sector_count] [
+        int at = i mul 26
+        sectors[i].floor = wad.i16 l_sectors, at
+        sectors[i].ceil = wad.i16 l_sectors, [at add 2]
+        sectors[i].fpic = gfx.flat_at l_sectors, [at add 4]
+        sectors[i].cpic = gfx.flat_at l_sectors, [at add 12]
+        sectors[i].light = wad.i16 l_sectors, [at add 20]
+        sectors[i].special = wad.i16 l_sectors, [at add 22]
+        sectors[i].tag = wad.i16 l_sectors, [at add 24]
+        sectors[i].mover = 0
+        sectors[i].seen = 0
+        sectors[i].heard = 0
+        sectors[i].walls = 0
+        sectors[i].secret = 0
+        sectors[i].x0 = 1000000.0
+        sectors[i].y0 = 1000000.0
+        sectors[i].x1 = 0.0 sub 1000000.0
+        sectors[i].y1 = 0.0 sub 1000000.0
+        i = i add 1
+    ]
+    sides = sys.alloc side_count
+    i = 0
+    while [i lt side_count] [
+        int at = i mul 30
+        sides[i].xoff = wad.i16 l_sides, at
+        sides[i].yoff = wad.i16 l_sides, [at add 2]
+        sides[i].top = gfx.tex_at l_sides, [at add 4]
+        sides[i].bottom = gfx.tex_at l_sides, [at add 12]
+        sides[i].mid = gfx.tex_at l_sides, [at add 20]
+        sides[i].sector = clamp_id [wad.u16 l_sides, [at add 28]], sector_count
+        i = i add 1
+    ]
+    lines = sys.alloc line_count
+    i = 0
+    while [i lt line_count] [
+        int at = i mul 14
+        int a = clamp_id [wad.u16 l_lines, at], verts
+        int b = clamp_id [wad.u16 l_lines, [at add 2]], verts
+        lines[i].x1 = wad.i16 l_verts, [a mul 4]
+        lines[i].y1 = wad.i16 l_verts, [a mul 4 add 2]
+        lines[i].x2 = wad.i16 l_verts, [b mul 4]
+        lines[i].y2 = wad.i16 l_verts, [b mul 4 add 2]
+        lines[i].dx = lines[i].x2 sub lines[i].x1
+        lines[i].dy = lines[i].y2 sub lines[i].y1
+        lines[i].flags = wad.u16 l_lines, [at add 4]
+        lines[i].special = wad.u16 l_lines, [at add 6]
+        lines[i].tag = wad.i16 l_lines, [at add 8]
+        int s0 = clamp_id [wad.u16 l_lines, [at add 10]], side_count
+        int s1 = wad.u16 l_lines, [at add 12]
+        if [s1 ge side_count] [ s1 = 0 sub 1 ]
+        lines[i].side0 = s0
+        lines[i].side1 = s1
+        lines[i].front = sides[s0].sector
+        lines[i].back = 0 sub 1
+        if [s1 ge 0] [ lines[i].back = sides[s1].sector ]
+        lines[i].mapped = 0
+        lines[i].stamp = 0
+        grow_box lines[i].front, i
+        if [s1 ge 0 and lines[i].back ne lines[i].front] [ grow_box lines[i].back, i ]
+        i = i add 1
+    ]
+    segs = sys.alloc seg_count
+    i = 0
+    while [i lt seg_count] [
+        int at = i mul 12
+        int a = clamp_id [wad.u16 l_segs, at], verts
+        int b = clamp_id [wad.u16 l_segs, [at add 2]], verts
+        segs[i].x1 = wad.i16 l_verts, [a mul 4]
+        segs[i].y1 = wad.i16 l_verts, [a mul 4 add 2]
+        segs[i].x2 = wad.i16 l_verts, [b mul 4]
+        segs[i].y2 = wad.i16 l_verts, [b mul 4 add 2]
+        float dx = segs[i].x2 sub segs[i].x1
+        float dy = segs[i].y2 sub segs[i].y1
+        segs[i].len = num.sqrt [dx mul dx add dy mul dy]
+        int l = clamp_id [wad.u16 l_segs, [at add 6]], line_count
+        int reversed = [wad.u16 l_segs, [at add 8]] band 1
+        segs[i].offset = wad.i16 l_segs, [at add 10]
+        segs[i].line = l
+        segs[i].side = lines[l].side0
+        segs[i].front = lines[l].front
+        segs[i].back = lines[l].back
+        if [reversed eq 1 and lines[l].side1 ge 0] [
+            segs[i].side = lines[l].side1
+            segs[i].front = lines[l].back
+            segs[i].back = lines[l].front
+        ]
+        i = i add 1
+    ]
+    subs = sys.alloc sub_count
+    i = 0
+    while [i lt sub_count] [
+        int n = wad.u16 l_subs, [i mul 4]
+        int first = clamp_id [wad.u16 l_subs, [i mul 4 add 2]], seg_count
+        if [first add n gt seg_count] [ n = seg_count sub first ]
+        subs[i].count = n
+        subs[i].first = first
+        subs[i].sector = segs[first].front
+        i = i add 1
+    ]
+    nodes = sys.alloc [node_count add 1]
+    i = 0
+    while [i lt node_count] [
+        int at = i mul 28
+        nodes[i].x = wad.i16 l_nodes, at
+        nodes[i].y = wad.i16 l_nodes, [at add 2]
+        nodes[i].dx = wad.i16 l_nodes, [at add 4]
+        nodes[i].dy = wad.i16 l_nodes, [at add 6]
+        int k = 0
+        while [k lt 8] [
+            nodes[i].box[k] = wad.i16 l_nodes, [at add 8 add k mul 2]
+            k = k add 1
+        ]
+        k = 0
+        while [k lt 2] [
+            int c = wad.u16 l_nodes, [at add 24 add k mul 2]
+            # Children always come earlier, which also rules out loops in damaged maps.
+            if [c ge 32768] [ if [c sub 32768 ge sub_count] [ c = 32768 ] ]
+            else [ if [c ge i] [ c = 32768 ] ]
+            nodes[i].child[k] = c
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    spots = sys.alloc [spot_count add 1]
+    i = 0
+    while [i lt spot_count] [
+        int at = i mul 10
+        spots[i].x = wad.i16 l_things, at
+        spots[i].y = wad.i16 l_things, [at add 2]
+        float degrees = wad.i16 l_things, [at add 4]
+        spots[i].angle = degrees mul num.pi div 180.0
+        spots[i].kind = wad.i16 l_things, [at add 6]
+        spots[i].flags = wad.i16 l_things, [at add 8]
+        i = i add 1
+    ]
+    build_grid []
+    list_walls []
+    = 1
+]
+
+fn list_walls [] int [
+    int total = 0
+    int i = 0
+    while [i lt sector_count] [
+        sectors[i].first = total
+        total = total add sectors[i].walls
+        sectors[i].walls = 0
+        i = i add 1
+    ]
+    sector_lines = sys.alloc [total add 1]
+    i = 0
+    while [i lt line_count] [
+        put_wall lines[i].front, i
+        if [lines[i].back ge 0 and lines[i].back ne lines[i].front] [ put_wall lines[i].back, i ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn put_wall [int s, int l] int [
+    sector_lines[sectors[s].first add sectors[s].walls] = l
+    sectors[s].walls = sectors[s].walls add 1
+    = 0
+]
+
+fn grow_box [int s, int l] int [
+    sectors[s].walls = sectors[s].walls add 1
+    sectors[s].x0 = num.min sectors[s].x0, [num.min lines[l].x1, lines[l].x2]
+    sectors[s].y0 = num.min sectors[s].y0, [num.min lines[l].y1, lines[l].y2]
+    sectors[s].x1 = num.max sectors[s].x1, [num.max lines[l].x1, lines[l].x2]
+    sectors[s].y1 = num.max sectors[s].y1, [num.max lines[l].y1, lines[l].y2]
+    = 0
+]
+
+# The sector on the other side of a line, or -1.
+pub fn beyond [int l, int s] int [
+    if [lines[l].back lt 0] [ = 0 sub 1 ]
+    if [lines[l].front eq s] [ = lines[l].back ]
+    if [lines[l].back eq s] [ = lines[l].front ]
+    = 0 sub 1
+]

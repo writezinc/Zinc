@@ -1,0 +1,9 @@
+# expect: cannot release 'p': it was stored
+ptr int g = null
+fn read [] int [ = g[0] ]
+fn main [] int [
+    ptr int p = sys.alloc 1
+    g = p
+    sys.free p
+    = read []
+]

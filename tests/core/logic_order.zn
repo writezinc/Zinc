@@ -1,0 +1,110 @@
+# `and` and `or` stop as soon as the answer is known.
+struct Pair [
+    int left
+    ptr Pair next
+]
+
+int g_asked = 0
+
+fn ask [int bit, bool answer] bool [
+    g_asked = g_asked add bit
+    = answer
+]
+
+fn asked [] int [
+    int was = g_asked
+    g_asked = 0
+    = was
+]
+
+fn first_is [ptr int values, int count, int wanted] bool [
+    = values ne null and count gt 0 and values[0] eq wanted
+]
+
+fn divides [int number, int by] bool [
+    = by ne 0 and number mod by eq 0
+]
+
+fn length_two [ptr Pair item] bool [
+    = item ne null and item.next ne null and item.next.next eq null
+]
+
+fn word_count [str text] int [
+    int i = 0
+    int words = 0
+    int size = str.len text
+    while [i lt size] [
+        while [i lt size and str.at text, i eq 32] [ i = i add 1 ]
+        if [i lt size] [ words = words add 1 ]
+        while [i lt size and str.at text, i ne 32] [ i = i add 1 ]
+    ]
+    = words
+]
+
+fn main [] int [
+    if [ask 1, false and ask 2, true] [ = 1 ]
+    if [asked [] ne 1] [ = 2 ]
+    if [not [ask 1, true or ask 2, true]] [ = 3 ]
+    if [asked [] ne 1] [ = 4 ]
+    if [not [ask 1, true and ask 2, true]] [ = 5 ]
+    if [asked [] ne 3] [ = 6 ]
+    if [ask 1, false or ask 2, false] [ = 7 ]
+    if [asked [] ne 3] [ = 8 ]
+
+    # A chain stops for good, and `and` binds tighter than `or`.
+    if [ask 1, true and ask 2, false and ask 4, true and ask 8, true] [ = 9 ]
+    if [asked [] ne 3] [ = 10 ]
+    if [not [ask 1, false or ask 2, true or ask 4, true]] [ = 11 ]
+    if [asked [] ne 3] [ = 12 ]
+    if [not [ask 1, false and ask 2, true or ask 4, true and ask 8, true]] [ = 13 ]
+    if [asked [] ne 13] [ = 14 ]
+    if [[ask 1, true or ask 2, true] and [ask 4, false or ask 8, false]] [ = 15 ]
+    if [asked [] ne 13] [ = 16 ]
+    if [not [ask 1, false] and not [ask 2, false or ask 4, true]] [ = 17 ]
+    if [asked [] ne 7] [ = 18 ]
+
+    # The right side may need what the left side made sure of.
+    ptr int none = null
+    ptr int some = sys.alloc 1
+    some[0] = 7
+    if [first_is none, 1, 7] [ = 19 ]
+    if [first_is some, 0, 7] [ = 20 ]
+    if [not first_is some, 1, 7] [ = 21 ]
+    if [none eq null or none[0] eq 7] [ none = some ]
+    if [none[0] ne 7] [ = 22 ]
+    sys.free some
+    if [divides 6, 0 or divides 7, 3 or not divides 6, 3] [ = 23 ]
+    ptr Pair one = sys.alloc 2
+    one[0].next = null
+    one[1].next = null
+    if [length_two null or length_two one] [ = 24 ]
+    ptr Pair two = sys.alloc 1
+    two.next = one
+    if [not length_two two] [ = 25 ]
+    sys.free one
+    sys.free two
+    if [word_count '  one two  three ' ne 3 or word_count '' ne 0] [ = 26 ]
+
+    # Cheap sides, mixed kinds, values and other places than an `if`.
+    int a = 3
+    float f = 0.5
+    str empty = null
+    bool all = a gt 2 and f lt 1.0 and a and f and not empty
+    if [not all] [ = 27 ]
+    bool mixed = a lt 2 or ask 1, true and a eq 3 or ask 2, true
+    if [not mixed or asked [] ne 1] [ = 28 ]
+    int number = [a eq 3 and ask 1, true]
+    if [number ne 1 or asked [] ne 1] [ = 29 ]
+    int picked = match a [
+        is 3 [ match [ask 1, false or a eq 3] [ is true [ 5 ] else [ 6 ] ] ]
+        else [ 7 ]
+    ]
+    if [picked ne 5 or asked [] ne 1] [ = 30 ]
+    int rounds = 0
+    while [ask 0, true and rounds lt 5 and [rounds ne 3 or ask 1, true]] [ rounds = rounds add 1 ]
+    if [rounds ne 5 or asked [] ne 1] [ = 31 ]
+    if [a eq 3 and 6 div [a sub 1] eq 3 and ask 1, true eq true] [ rounds = 0 ]
+    if [rounds or asked [] ne 1] [ = 32 ]
+    io.print 'logic order: passed'
+    = 0
+]

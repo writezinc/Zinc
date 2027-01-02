@@ -1,0 +1,10 @@
+fn main [] int [
+    ptr int p = sys.alloc 1
+    sys.free p
+    p = sys.alloc 1
+    p[0] = 3
+    sys.free p
+    p = null
+    sys.free p
+    = 0
+]

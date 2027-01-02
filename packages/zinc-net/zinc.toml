@@ -1,0 +1,8 @@
+[package]
+name = "zinc-net"
+version = "0.1.0"
+kind = "library"
+entry = "src/lib.zn"
+
+[dependencies]
+zinc-json = { path = "../zinc-json", version = "^0.1.0" }

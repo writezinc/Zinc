@@ -1,0 +1,4 @@
+fn main [] int [
+    io.print 'call ptr @zinc_net_call('
+    = 0
+]

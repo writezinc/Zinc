@@ -1,0 +1,54 @@
+# Insertion in the middle of a list and append through a function, which are
+# allowed because what is put down owns nothing it could already be under.
+struct Node [
+    # sbc:own
+    str name
+    # sbc:own
+    ptr Node next
+]
+fn mk [] ptr Node [
+    ptr Node n = sys.alloc 1
+    n.name = str.slice 'abc', 0, 3
+    = n
+]
+fn append [ptr Node head, ptr Node item] int [
+    ptr Node at = head
+    while [at.next] [ at = at.next ]
+    at.next = item
+    = 0
+]
+fn insert_after [ptr Node at, ptr Node item] int [
+    item.next = at.next
+    at.next = item
+    = 0
+]
+fn drop [ptr Node item] int [
+    while [item] [
+        ptr Node next = item.next
+        sys.free item.name
+        sys.free item
+        item = next
+    ]
+    = 0
+]
+fn main [] int [
+    ptr Node head = mk []
+    append head, mk []
+    append head, mk []
+    ptr Node at = head.next
+    ptr Node fresh = mk []
+    if [at] [
+        fresh.next = at.next
+        at.next = fresh
+    ]
+    insert_after head, mk []
+    int n = 0
+    ptr Node walk = head
+    while [walk] [
+        n = n add str.len walk.name
+        walk = walk.next
+    ]
+    io.print int.str n
+    drop head
+    = 0
+]

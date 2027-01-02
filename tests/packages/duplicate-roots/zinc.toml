@@ -1,0 +1,8 @@
+[package]
+name = "duplicate-roots"
+version = "1.0.0"
+entry = "src/main.zn"
+
+[dependencies]
+client-left = { path = "../client-left" }
+client-right = { path = "../client-right" }

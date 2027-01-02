@@ -1,0 +1,7 @@
+use io
+fn main [] int [
+    int a = 1
+    int c = a add 2 99 a
+    io.print c
+    = 0
+]

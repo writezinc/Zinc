@@ -1,0 +1,6 @@
+fn main [] int [
+    str line = io.read_line []
+    if [not str.eq line, 'hello from stdin'] [ = 1 ]
+    io.print 'WASI input: [line]'
+    = 0
+]

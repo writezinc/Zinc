@@ -1,0 +1,23 @@
+use 'leaf' as leaf
+
+pub struct Point [
+    pub int x
+]
+
+pub int origin = 5
+
+int private_origin = 11
+
+struct PrivatePoint [
+    int secret
+]
+
+fn private_scale [] int [
+    = 2
+]
+
+pub fn add [int a, int b] int [
+    = a add b add leaf.bonus []
+]
+
+fn main [] int [ = 0 ]

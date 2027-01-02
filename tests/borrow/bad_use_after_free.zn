@@ -1,0 +1,7 @@
+# expect: 'q' may already have been released
+fn main [] int [
+    ptr int p = sys.alloc 1
+    ptr int q = p
+    sys.free p
+    = q[0]
+]

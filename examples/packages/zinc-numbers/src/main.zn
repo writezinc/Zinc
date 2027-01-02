@@ -1,0 +1,18 @@
+pub fn abs [int value] int [
+    if [value lt 0] [ = 0 sub value ]
+    = value
+]
+
+pub fn max [int left, int right] int [
+    if [left gt right] [ = left ]
+    = right
+]
+
+pub fn clamp [int value, int lower, int upper] int [
+    if [lower gt upper] [ = value ]
+    if [value lt lower] [ = lower ]
+    if [value gt upper] [ = upper ]
+    = value
+]
+
+fn main [] int [ = 0 ]

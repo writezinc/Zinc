@@ -1,0 +1,13 @@
+fn main [] int [
+    str s = str.concat 'a', 'b'
+    int i = 0
+    while [i lt 5] [
+        str next = str.concat s, 'c'
+        sys.free s
+        s = next
+        i = i add 1
+    ]
+    io.print s
+    sys.free s
+    = 0
+]

@@ -1,0 +1,152 @@
+# Function pointers. The type `fn [int, str] int` is kept as `fn(int,str)int`,
+# `&name` is a function's address, and `value.call a, b` calls through one.
+
+fn is_fn_type [str typ] bool [ = str.starts typ, 'fn(' ]
+
+# Where the parameter list of a function type ends.
+fn fn_type_close [str typ] int [
+    int depth = 0
+    int i = 3
+    int n = str.len typ
+    while [i lt n] [
+        int c = str.at typ, i
+        if [c eq 40] [ depth = depth add 1 ]
+        if [c eq 41] [
+            if [depth eq 0] [ = i ]
+            depth = depth sub 1
+        ]
+        i = i add 1
+    ]
+    = n
+]
+
+fn fn_type_ret [str typ] str [
+    = str.slice typ, [[fn_type_close typ] add 1], [str.len typ]
+]
+
+# The parameter types of a function type, each followed by a semicolon.
+fn fn_type_params [str typ] str [
+    int close = fn_type_close typ
+    str out = ''
+    int depth = 0
+    int start = 3
+    int i = 3
+    while [i le close] [
+        int c = 41
+        if [i lt close] [ c = str.at typ, i ]
+        if [i lt close and c eq 40] [ depth = depth add 1 ]
+        if [i lt close and c eq 41] [ depth = depth sub 1 ]
+        if [[i eq close and i gt start] or [i lt close and c eq 44 and depth eq 0]] [
+            out = str.concat out, [str.slice typ, start, i]
+            out = str.concat out, ';'
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    = out
+]
+
+# The function `&name` or `&module.name` means, or ''. The tokens are only
+# consumed when it is one.
+fn take_function_name [] str [
+    if [not str.eq g_kind, 'id'] [ = '' ]
+    str source = g_text
+    if [not str.eq [local_type source], ''] [ = '' ]
+    str scoped = module_scope source
+    str module_path = map_get g_module_aliases, scoped
+    if [not str.eq module_path, ''] [
+        next_tok 0
+        if [not str.eq g_kind, 'dot'] [
+            fatal_prev 'expected a function after &'
+            = ''
+        ]
+        next_tok 0
+        if [not str.eq g_kind, 'id'] [
+            fatal 'expected a function name'
+            = ''
+        ]
+        str member = g_text
+        str key = str.concat [str.concat module_path, '#'], [module_alias_source_name scoped, member]
+        str module_fn = fn_index_get 4, key
+        if [not str.eq [map_get g_module_explicit_exports, module_path], ''] [ module_fn = fn_index_get 5, key ]
+        if [not module_alias_allows scoped, member] [ module_fn = '' ]
+        if [str.eq module_fn, ''] [ fail 'unknown function in module' ]
+        next_tok 0
+        = module_fn
+    ]
+    str name = module_function_symbol g_tok_file, source
+    if [str.eq [fn_index_get 1, name], ''] [ name = fn_index_get 6, source ]
+    if [str.eq name, '' or str.eq name, '@ambiguous@' or str.eq [fn_index_get 1, name], ''] [ = '' ]
+    next_tok 0
+    = name
+]
+
+# The value of `&name` for a function.
+fn function_address [str name] str [
+    if [not str.eq [map_get g_extern_abis, name], ''] [ fail_prev 'the address of a C function cannot be taken; wrap it in a Zinc function' ]
+    g_uses_wide = true
+    str typ = 'fn('
+    int count = ir_parse_count_text [fn_index_get 2, name]
+    int i = 0
+    while [i lt count] [
+        if [i gt 0] [ typ = str.concat typ, ',' ]
+        typ = str.concat typ, [fn_index_get 3, [fn_param_key name, i]]
+        i = i add 1
+    ]
+    typ = str.concat typ, ')'
+    g_expr_type = str.concat typ, [fn_index_get 1, name]
+    g_expr_addr = ''
+    = str.concat '$f:', name
+]
+
+# `value.call a, b`, with `.call` already read.
+fn emit_indirect_call [str target, str typ] str [
+    str params = fn_type_params typ
+    int expected = 0
+    int i = 0
+    while [i lt str.len params] [
+        if [str.at params, i eq 59] [ expected = expected add 1 ]
+        i = i add 1
+    ]
+    str args = ir_args_add '', 0, typ, target
+    int index = 0
+    if [expected eq 0] [
+        if [str.eq g_kind, 'lb'] [
+            next_tok 0
+            expect_kind 'rb'
+        ]
+        else [ fail_prev 'zero-argument call requires []' ]
+    ]
+    else [
+        while [starts_expr 0] [
+            str a = parse_expr 6
+            str at = g_expr_type
+            str aa = g_expr_addr
+            if [index lt expected] [
+                str pt = ir_list_item params, index
+                a = checked_cast a, at, pt
+                at = pt
+            ]
+            a = materialize_array_value a, at, aa
+            args = ir_args_add args, [index add 1], at, a
+            index = index add 1
+            if [str.eq g_kind, 'comma'] [ next_tok 0 ]
+            else [ break ]
+        ]
+    ]
+    if [index ne expected] [
+        str msg = str.concat 'argument count mismatch: expected ', int.str expected
+        msg = str.concat msg, ', got '
+        fail_prev [str.concat msg, int.str index]
+    ]
+    str ret = fn_type_ret typ
+    str out = ir_call ret, 'zinc.fn.call', args, [index add 1]
+    g_expr_type = ret
+    g_expr_addr = ''
+    if [is_aggregate_type ret] [
+        str addr = ir_stack_alloc ret
+        store_typed_value addr, ret, out
+        g_expr_addr = addr
+    ]
+    = out
+]

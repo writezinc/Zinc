@@ -1,0 +1,12 @@
+# expect: cannot release 'p': it was stored
+ptr int g = null
+fn remember [ptr int p] int [
+    g = p
+    = 0
+]
+fn main [] int [
+    ptr int p = sys.alloc 1
+    remember p
+    sys.free p
+    = g[0]
+]

@@ -1,0 +1,5 @@
+use './cycle_b.zn'
+
+fn cycle_a [] int [
+    = 1
+]

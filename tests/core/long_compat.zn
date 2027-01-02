@@ -1,0 +1,15 @@
+use io
+extern fn labs [long x] long
+fn main [] int [
+    long big = 5000000000
+    long kept = labs [0 sub big]
+    io.print kept
+    int long = 7
+    long = long add 1
+    io.print long
+    long wide = [labs -3] add big
+    io.print wide
+    int cut = [labs -9] sub 1
+    io.print cut
+    = 0
+]

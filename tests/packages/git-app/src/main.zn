@@ -1,0 +1,6 @@
+use 'git-helper' as helper
+
+fn main [] int [
+    if [helper.value [] ne 42] [ = 1 ]
+    = 0
+]

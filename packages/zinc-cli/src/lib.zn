@@ -1,0 +1,291 @@
+# Command-line parser: long/short flags, options with values, positionals and help text.
+struct Spec [
+    int kind
+    str long
+    str short
+    str help
+    str meta
+    bool seen
+    str value
+]
+
+pub struct Parser [
+    str name
+    str about
+    # sbc:own
+    ptr Spec specs
+    int count
+    # sbc:own
+    ptr str names
+    # sbc:own
+    ptr str name_help
+    int name_count
+    # sbc:own
+    ptr str args
+    int arg_count
+    str error
+]
+
+int MAX_SPECS = 64
+int MAX_ARGS = 256
+
+pub fn new_parser [str name, str about] ptr Parser [
+    ptr Parser p = sys.alloc 1
+    if [not p] [ = null ]
+    ptr Spec specs = sys.alloc MAX_SPECS
+    ptr str names = sys.alloc MAX_SPECS
+    ptr str name_help = sys.alloc MAX_SPECS
+    ptr str args = sys.alloc MAX_ARGS
+    if [not specs or not names or not name_help or not args] [
+        if [specs] [ sys.free specs ]
+        if [names] [ sys.free names ]
+        if [name_help] [ sys.free name_help ]
+        if [args] [ sys.free args ]
+        sys.free p
+        = null
+    ]
+    p[0] = Parser [name, about, specs, 0, names, name_help, 0, args, 0, '']
+    = p
+]
+
+pub fn close [ptr Parser p] int [
+    if [p] [
+        sys.free p[0].specs
+        sys.free p[0].names
+        sys.free p[0].name_help
+        sys.free p[0].args
+        sys.free p
+    ]
+    = 0
+]
+
+fn add_spec [ptr Parser p, int kind, str long, str short, str help, str meta, str fallback] bool [
+    if [not p or p[0].count ge MAX_SPECS or str.len long eq 0] [ = false ]
+    if [str.len short gt 1] [ = false ]
+    if [find_long p, long ge 0] [ = false ]
+    if [str.len short eq 1 and find_short p, short ge 0] [ = false ]
+    ptr Spec specs = p[0].specs
+    specs[p[0].count] = Spec [kind, long, short, help, meta, false, fallback]
+    p[0].count = p[0].count add 1
+    = true
+]
+
+# Boolean switch: --long or -s. Returns false for duplicates or a full parser.
+pub fn flag [ptr Parser p, str long, str short, str help] bool [
+    = add_spec p, 1, long, short, help, '', ''
+]
+
+# Option taking a value: --long VALUE, --long=VALUE or -s VALUE.
+pub fn option [ptr Parser p, str long, str short, str meta, str help, str fallback] bool [
+    = add_spec p, 2, long, short, help, meta, fallback
+]
+
+# Required positional argument, shown in usage. Extra positionals are allowed.
+pub fn positional [ptr Parser p, str name, str help] bool [
+    if [not p or p[0].name_count ge MAX_SPECS] [ = false ]
+    ptr str names = p[0].names
+    ptr str name_help = p[0].name_help
+    names[p[0].name_count] = name
+    name_help[p[0].name_count] = help
+    p[0].name_count = p[0].name_count add 1
+    = true
+]
+
+fn find_long [ptr Parser p, str long] int [
+    ptr Spec specs = p[0].specs
+    int i = 0
+    while [i lt p[0].count] [
+        if [str.eq specs[i].long, long] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn find_short [ptr Parser p, str short] int [
+    ptr Spec specs = p[0].specs
+    int i = 0
+    while [i lt p[0].count] [
+        if [str.eq specs[i].short, short] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn fail [ptr Parser p, str message] bool [
+    p[0].error = message
+    = false
+]
+
+fn push_arg [ptr Parser p, str value] bool [
+    if [p[0].arg_count ge MAX_ARGS] [ = fail p, 'too many arguments' ]
+    ptr str args = p[0].args
+    args[p[0].arg_count] = value
+    p[0].arg_count = p[0].arg_count add 1
+    = true
+]
+
+fn index_of [str value, int c] int [
+    int n = str.len value
+    int i = 0
+    while [i lt n] [
+        if [str.at value, i eq c] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+# Parses argv[1..argc), skipping the program name. On failure returns false and sets `error`.
+pub fn parse_args [ptr Parser p, int argc, ptr str argv] bool [
+    if [not p] [ = false ]
+    ptr Spec specs = p[0].specs
+    bool options_done = false
+    int i = 1
+    while [i lt argc] [
+        str a = argv[i]
+        int n = str.len a
+        if [options_done or n lt 2 or str.at a, 0 ne 45] [
+            if [not push_arg p, a] [ = false ]
+            i = i add 1
+            continue
+        ]
+        if [str.eq a, '--'] [
+            options_done = true
+            i = i add 1
+            continue
+        ]
+        int index = 0 sub 1
+        str inline = ''
+        bool has_inline = false
+        str shown = a
+        if [str.starts a, '--'] [
+            str body = str.slice a, 2, n
+            int eq_at = index_of body, 61
+            if [eq_at ge 0] [
+                inline = str.slice body, [eq_at add 1], str.len body
+                has_inline = true
+                body = str.slice body, 0, eq_at
+                shown = str.concat '--', body
+            ]
+            index = find_long p, body
+        ]
+        else [
+            if [n ne 2] [ = fail p, str.concat 'combined short flags are not supported: ', a ]
+            index = find_short p, str.slice a, 1, 2
+        ]
+        if [index lt 0] [ = fail p, str.concat 'unknown option: ', shown ]
+        if [specs[index].seen] [ = fail p, str.concat 'option given more than once: ', shown ]
+        specs[index].seen = true
+        if [specs[index].kind eq 1] [
+            if [has_inline] [ = fail p, str.concat 'flag does not take a value: ', shown ]
+        ]
+        else [
+            if [has_inline] [ specs[index].value = inline ]
+            else [
+                if [i add 1 ge argc] [ = fail p, str.concat 'missing value for ', shown ]
+                i = i add 1
+                specs[index].value = argv[i]
+            ]
+        ]
+        i = i add 1
+    ]
+    if [p[0].arg_count lt p[0].name_count] [
+        ptr str names = p[0].names
+        = fail p, str.concat 'missing argument: ', names[p[0].arg_count]
+    ]
+    = true
+]
+
+# True when a flag or option appeared on the command line.
+pub fn has [ptr Parser p, str long] bool [
+    int index = find_long p, long
+    if [index lt 0] [ = false ]
+    ptr Spec specs = p[0].specs
+    = specs[index].seen
+]
+
+# Option value, or its default when absent. Unknown names return ''.
+pub fn value [ptr Parser p, str long] str [
+    int index = find_long p, long
+    if [index lt 0] [ = '' ]
+    ptr Spec specs = p[0].specs
+    = specs[index].value
+]
+
+pub fn arg_count [ptr Parser p] int [ = p[0].arg_count ]
+
+pub fn arg [ptr Parser p, int index] str [
+    if [index lt 0 or index ge p[0].arg_count] [ = '' ]
+    ptr str args = p[0].args
+    = args[index]
+]
+
+pub fn error [ptr Parser p] str [ = p[0].error ]
+
+fn pad [str text, int width] str [
+    while [str.len text lt width] [ text = str.concat text, ' ' ]
+    = text
+]
+
+fn spec_label [Spec s] str [
+    str label = '    '
+    if [str.len s.short eq 1] [ label = str.concat '-', str.concat s.short, ', ' ]
+    label = str.concat label, str.concat '--', s.long
+    if [s.kind eq 2] [ label = str.concat label, str.concat ' ', s.meta ]
+    = label
+]
+
+# Usage and option summary. A --help flag is not added automatically.
+pub fn help [ptr Parser p] str [
+    ptr Spec specs = p[0].specs
+    ptr str names = p[0].names
+    ptr str name_help = p[0].name_help
+    str out = str.concat 'usage: ', p[0].name
+    if [p[0].count gt 0] [ out = str.concat out, ' [options]' ]
+    int i = 0
+    while [i lt p[0].name_count] [
+        out = str.concat out, str.concat ' <', str.concat names[i], '>'
+        i = i add 1
+    ]
+    out = str.concat out, '\n'
+    if [str.len p[0].about gt 0] [ out = str.concat out, str.concat '\n', str.concat p[0].about, '\n' ]
+    int width = 0
+    i = 0
+    while [i lt p[0].count] [
+        str label = spec_label specs[i]
+        int w = str.len label
+        if [w gt width] [ width = w ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt p[0].name_count] [
+        int w = str.len names[i]
+        if [w gt width] [ width = w ]
+        i = i add 1
+    ]
+    width = width add 2
+    if [p[0].name_count gt 0] [
+        out = str.concat out, '\narguments:\n'
+        i = 0
+        while [i lt p[0].name_count] [
+            str label = pad names[i], width
+            str line = str.concat label, name_help[i]
+            out = str.concat out, str.concat '  ', str.concat line, '\n'
+            i = i add 1
+        ]
+    ]
+    if [p[0].count gt 0] [
+        out = str.concat out, '\noptions:\n'
+        i = 0
+        while [i lt p[0].count] [
+            str label = spec_label specs[i]
+            label = pad label, width
+            str line = str.concat '  ', str.concat label, specs[i].help
+            if [specs[i].kind eq 2 and str.len specs[i].value gt 0 and not specs[i].seen] [
+                line = str.concat line, str.concat ' (default: ', str.concat specs[i].value, ')'
+            ]
+            out = str.concat out, str.concat line, '\n'
+            i = i add 1
+        ]
+    ]
+    = out
+]

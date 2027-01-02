@@ -1,0 +1,14 @@
+# expect: 'p' may already have been released
+fn main [] int [
+    ptr int p = sys.alloc 1
+    ptr int q = p
+    int i = 0
+    while [i lt 3] [
+        if [i eq 1] [
+            sys.free q
+            break
+        ]
+        i = i add 1
+    ]
+    = p[0]
+]

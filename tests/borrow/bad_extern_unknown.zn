@@ -1,0 +1,7 @@
+# expect: cannot tell what puts does
+extern fn puts [ptr char s] int
+fn main [] int [
+    str s = str.concat 'a', 'b'
+    puts s as ptr char
+    = 0
+]

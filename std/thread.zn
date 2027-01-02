@@ -1,0 +1,56 @@
+# Threads. Each one runs a function with one argument.
+#
+#   use 'std/thread' [ptr Job] as workers
+#
+#   fn work [ptr Job job] int [ ... = 0 ]
+#
+#   ptr workers.Thread t = workers.start &work, job
+#   int result = workers.join t
+#
+# Threads share globals and the heap: guard what more than one of them changes
+# with std/sync, or pass it through std/channel.
+
+generic module [T]
+
+link 'zinc_thread'
+
+extern fn zinc_thread_start [fn [ptr Start] int run, ptr Start arg] ptr int
+extern fn zinc_thread_join [ptr int thread] int
+extern fn zinc_temp_thread_exit [] int
+
+struct Start [
+    fn [T] int work
+    T arg
+]
+
+pub struct Thread [
+    ptr int handle
+    ptr Start start
+]
+
+fn run [ptr Start start] int [
+    fn [T] int work = start.work
+    T arg = start.arg
+    int result = work.call arg
+    zinc_temp_thread_exit []
+    = result
+]
+
+pub fn start [fn [T] int work, T arg] ptr Thread [
+    ptr Start s = sys.alloc 1
+    s.work = work
+    s.arg = arg
+    ptr Thread t = sys.alloc 1
+    t.start = s
+    t.handle = zinc_thread_start &run, s
+    if [t.handle eq null] [ sys.panic 'thread: cannot start a thread' ]
+    = t
+]
+
+# Waits for the thread to finish and gives what its function returned.
+pub fn join [ptr Thread t] int [
+    int result = zinc_thread_join t.handle
+    sys.free t.start
+    sys.free t
+    = result
+]

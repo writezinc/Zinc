@@ -1,0 +1,15 @@
+# expect: may already have been released
+use io
+fn shout [str word] int [
+    sys.free word
+    word = str.concat 'x', '!'
+    io.print word
+    sys.free word
+    = 0
+]
+fn main [] int [
+    str s = str.concat 'a', 'b'
+    shout s
+    io.print s
+    = 0
+]

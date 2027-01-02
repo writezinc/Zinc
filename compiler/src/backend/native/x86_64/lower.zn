@@ -1,0 +1,2273 @@
+int g_native_main_seen = 0
+int g_native_code_len = 0
+int g_native_code_capacity = 0
+int g_native_next_slot = 0
+struct NativeFastCall [
+    str target
+    int offset
+    int next_offset
+    ptr NativeFastCall next
+]
+bool g_native_fast_calls = false
+ptr NativeFastCall g_native_fast_first = null
+# Named parameters and scratch slots are local to one function. Keep slot
+# numbers as integers and own the keys, since decoded IR fields are freed.
+struct NativeSlot [
+    str key
+    int slot
+    ptr NativeSlot next
+]
+struct NativeBucket [
+    ptr NativeSlot first
+]
+ptr NativeBucket g_native_slots = null
+str g_native_labels = ''
+ptr NativeFastCall g_native_patches = null
+str g_native_call_patches = ''
+str g_native_functions = ''
+str g_native_output = ''
+bytes g_native_code = null
+bytes g_native_data = null
+int g_native_data_len = 0
+int g_native_data_capacity = 0
+
+str g_native_global_offsets = ''
+ptr NativeFastCall g_native_refs = null
+str g_native_data_pointer_patches = ''
+int g_native_entry_offset = 0
+bool g_native_object_mode = false
+
+# Set when the native backend, not the source, is the reason for an error.
+bool g_native_rejected = false
+
+fn native_reject [str message] int [
+    g_native_rejected = true
+    str full = str.concat 'native x86-64 backend: ', message
+    fatal full
+    = 0
+]
+
+fn native_is_pointer_like [str typ] int [
+    if [str.eq typ, 'str' or str.eq typ, 'bytes' or str.starts typ, 'ptr '] [ = 1 ]
+    = 0
+]
+
+fn native_is_integer_like [str typ] int [
+    if [str.eq typ, 'int' or str.eq typ, 'char'] [ = 1 ]
+    = 0
+]
+
+fn native_pointee_type [str typ] str [
+    if [str.starts typ, 'ptr '] [ = str.slice typ, 4, str.len typ ]
+    = typ
+]
+
+fn native_module_begin [int unused] int [
+    native_fast_clear_calls []
+    g_native_fast_calls = false
+    g_native_main_seen = 0
+    g_native_code_len = 0
+    g_native_next_slot = 0
+    g_native_labels = ''
+    g_native_call_patches = ''
+    g_native_functions = ''
+    g_native_code_capacity = 1024
+    g_native_code = bytes.alloc g_native_code_capacity
+    g_native_data_capacity = 256
+    g_native_data = bytes.alloc g_native_data_capacity
+    if [not g_native_code or not g_native_data] [ = native_reject 'could not allocate module buffers' ]
+    g_native_data_len = 0
+    g_native_global_offsets = ''
+    g_native_refs = null
+    g_native_data_pointer_patches = ''
+    g_native_entry_offset = 0
+    native_reset_constants []
+    g_native_object_mode = false
+    = 0
+]
+
+fn native_decimal [str text] int [
+    int value = 0
+    int i = 0
+    while [i lt str.len text] [
+        int digit = str.at text, i sub 48
+        if [digit lt 0 or digit gt 9] [ = native_reject 'expected a non-negative integer' ]
+        value = value mul 10 add digit
+        i = i add 1
+    ]
+    = value
+]
+
+fn native_ensure_code_capacity [int wanted] int [
+    while [g_native_code_capacity lt wanted] [
+        if [g_native_code_capacity gt 1073741823] [ = native_reject 'code exceeds native buffer limit' ]
+        bytes growth = bytes.alloc g_native_code_capacity
+        if [not growth] [ = native_reject 'could not grow machine-code buffer' ]
+        bytes expanded = bytes.concat g_native_code, growth
+        bytes.free growth
+        if [not expanded] [ = native_reject 'could not grow machine-code buffer' ]
+        bytes.free g_native_code
+        g_native_code = expanded
+        g_native_code_capacity = g_native_code_capacity mul 2
+    ]
+    = 1
+]
+
+fn native_byte [bytes code, int value] int [
+    int wanted = g_native_code_len add 1
+    if [native_ensure_code_capacity wanted eq 0] [ = 0 ]
+    bytes.set g_native_code, g_native_code_len, value
+    g_native_code_len = g_native_code_len add 1
+    = 1
+]
+
+fn native_i32 [bytes code, int value] int [
+    int current = value
+    int i = 0
+    while [i lt 4] [
+        int byte = current mod 256
+        if [byte lt 0] [ byte = byte add 256 ]
+        native_byte code, byte
+        current = current sub byte
+        current = current div 256
+        i = i add 1
+    ]
+    = 1
+]
+
+fn native_data_byte [int value] int [
+    if [g_native_data_len ge g_native_data_capacity] [
+        if [g_native_data_capacity gt 1073741823] [ = native_reject 'data exceeds native buffer limit' ]
+        bytes growth = bytes.alloc g_native_data_capacity
+        if [not growth] [ = native_reject 'could not grow native data buffer' ]
+        bytes expanded = bytes.concat g_native_data, growth
+        bytes.free growth
+        if [not expanded] [ = native_reject 'could not grow native data buffer' ]
+        bytes.free g_native_data
+        g_native_data = expanded
+        g_native_data_capacity = g_native_data_capacity mul 2
+    ]
+    bytes.set g_native_data, g_native_data_len, value
+    g_native_data_len = g_native_data_len add 1
+    = 1
+]
+
+fn native_data_i32 [int value] int [
+    int current = value
+    int i = 0
+    while [i lt 4] [
+        int byte = current mod 256
+        if [byte lt 0] [ byte = byte add 256 ]
+        native_data_byte byte
+        current = current sub byte
+        current = current div 256
+        i = i add 1
+    ]
+    = 1
+]
+
+fn native_data_i64 [int value] int [
+    int current = value
+    int i = 0
+    while [i lt 8] [
+        int byte = current mod 256
+        if [byte lt 0] [ byte = byte add 256 ]
+        native_data_byte byte
+        current = current sub byte
+        current = current div 256
+        i = i add 1
+    ]
+    = 1
+]
+
+fn native_data_i64_at [int offset, int value] int [
+    if [offset lt 0 or offset gt [g_native_data_len sub 8]] [ = native_reject 'data relocation outside buffer' ]
+    int current = value
+    int i = 0
+    while [i lt 8] [
+        int byte = current mod 256
+        if [byte lt 0] [ byte = byte add 256 ]
+        int at = offset add i
+        bytes.set g_native_data, at, byte
+        current = current sub byte
+        current = current div 256
+        i = i add 1
+    ]
+    = 1
+]
+
+fn native_add_data_pointer_patch [str target, int offset] int [
+    str record = str.concat target, '|'
+    record = str.concat record, int.str offset
+    record = str.concat record, str.chr 10
+    g_native_data_pointer_patches = str.concat g_native_data_pointer_patches, record
+    = 1
+]
+
+fn native_data_offset [str key] str [
+    str string_offset = fn_index_get 9, key
+    if [not str.eq string_offset, ''] [ = string_offset ]
+    = map_get g_native_global_offsets, key
+]
+
+fn native_register_string [int id, str text] int [
+    str key = int.str id
+    str existing = fn_index_get 9, key
+    if [not str.eq existing, ''] [ = 1 ]
+    fn_index_put 9, key, int.str g_native_data_len
+    int i = 0
+    while [i lt str.len text] [
+        int byte = str.at text, i
+        native_data_byte byte
+        i = i add 1
+    ]
+    native_data_byte 0
+    = 1
+]
+
+fn native_add_data_patch [str key, int patch, int next] int [
+    ptr NativeFastCall ref = sys.alloc 1
+    if [not ref] [ = native_reject 'cannot allocate data reference' ]
+    ref[0] = NativeFastCall [key, patch, next, g_native_refs]
+    g_native_refs = ref
+    = 1
+]
+
+fn native_patch_data [int unused] int [
+    int base = native_elf_data_offset g_native_code_len, g_native_data_len
+    if [not base] [ = native_reject 'ELF image exceeds native address range' ]
+    int relative = base sub native_elf_code_offset g_native_data_len
+    while [g_native_refs] [
+        ptr NativeFastCall ref = g_native_refs
+        str offset = native_data_offset ref.target
+        if [str.eq offset, '' and not g_scg_mixed] [ = native_reject str.concat 'missing data target: ', ref.target ]
+        # LLVM defines the globals of a mixed SCG program.
+        if [str.eq offset, ''] [ native_reloc ref.offset, 2, [0 sub 4], ref.target ]
+        else [
+            int pos = native_decimal offset
+            if [g_native_cc] [ native_cc_data ref.offset, pos, false ]
+            else [ native_i32_at g_native_code, ref.offset, [relative add pos sub ref.next_offset] ]
+        ]
+        g_native_refs = ref.next
+        sys.free ref.target
+        sys.free ref
+        sys.free offset
+    ]
+    int i = 0
+    int pointer_n = str.len g_native_data_pointer_patches
+    while [i lt pointer_n] [
+        int start2 = i
+        while [i lt pointer_n and str.at g_native_data_pointer_patches, i ne 10] [ i = i add 1 ]
+        str record2 = str.slice g_native_data_pointer_patches, start2, i
+        str target = native_patch_field record2, 0
+        str offset_text2 = native_patch_field record2, 1
+        str target_text = native_data_offset target
+        if [str.eq target_text, ''] [ = native_reject 'native data pointer target is missing' ]
+        int pointer_offset = native_decimal offset_text2
+        int target_offset = native_decimal target_text
+        int address = 4194304 add base add target_offset
+        if [g_native_cc] [ native_cc_data pointer_offset, target_offset, true ]
+        else [ native_data_i64_at pointer_offset, address ]
+        if [i lt pointer_n] [ i = i add 1 ]
+    ]
+    = 1
+]
+
+# Index SSA temporaries by their numeric IDs. Keep the small set of named
+# parameter and runtime scratch slots separate. Zero denotes an absent slot.
+struct NativeTemp [
+    int slot
+    bool indirect
+]
+ptr NativeTemp g_native_temps = null
+int g_native_temp_capacity = 0
+
+fn native_clear_slots [] int [
+    if [not g_native_slots] [ = 0 ]
+    int i = 0
+    while [i lt 128] [
+        ptr NativeSlot item = g_native_slots[i].first
+        while [item] [
+            ptr NativeSlot next = item.next
+            sys.free item.key
+            sys.free item
+            item = next
+        ]
+        i = i add 1
+    ]
+    sys.free g_native_slots
+    g_native_slots = null
+    = 0
+]
+
+fn native_bind_slot [str key, int slot] int [
+    if [not g_native_slots] [
+        g_native_slots = sys.alloc 128
+        if [not g_native_slots] [ = native_reject 'cannot allocate named slot index' ]
+        int i = 0
+        while [i lt 128] [
+            g_native_slots[i].first = null
+            i = i add 1
+        ]
+    ]
+    int bucket = [fn_index_hash key, 0] band 127
+    ptr NativeSlot item = g_native_slots[bucket].first
+    while [item] [
+        if [str.eq item.key, key] [
+            item.slot = slot
+            = 1
+        ]
+        item = item.next
+    ]
+    ptr NativeSlot entry = sys.alloc 1
+    if [not entry] [ = native_reject 'cannot allocate named slot' ]
+    str copy = ir_copy_text key
+    if [not copy] [
+        sys.free entry
+        = native_reject 'cannot copy named slot key'
+    ]
+    entry[0] = NativeSlot [copy, slot, g_native_slots[bucket].first]
+    g_native_slots[bucket].first = entry
+    = 1
+]
+
+fn native_find_slot [str value] int [
+    int id = ir_temp_id value
+    if [id gt 0] [
+        if [id ge g_native_temp_capacity] [ = 0 sub 1 ]
+        = g_native_temps[id].slot sub 1
+    ]
+    if [not g_native_slots] [ = 0 sub 1 ]
+    int bucket = [fn_index_hash value, 0] band 127
+    ptr NativeSlot item = g_native_slots[bucket].first
+    while [item] [
+        if [str.eq item.key, value] [ = item.slot ]
+        item = item.next
+    ]
+    = 0 sub 1
+]
+
+fn native_slot_get [str value] int [
+    int slot = native_find_slot value
+    if [slot lt 0] [ = native_reject str.concat 'missing stack slot: ', value ]
+    = slot
+]
+
+fn native_indirect_has [str value] int [
+    if [str.starts value, '$g:'] [ = 1 ]
+    int id = ir_temp_id value
+    if [id le 0 or id ge g_native_temp_capacity] [ = 0 ]
+    = g_native_temps[id].indirect
+]
+
+fn native_mark_indirect [str value] int [
+    int id = ir_temp_id value
+    if [id le 0 or id ge g_native_temp_capacity] [ = native_reject 'missing address temporary' ]
+    g_native_temps[id].indirect = true
+    = 1
+]
+
+fn native_slot_put [str value] int [
+    int slot = g_native_next_slot
+    native_reserve_frame 8
+    int id = ir_temp_id value
+    if [id gt 0] [
+        if [id ge g_native_temp_capacity] [
+            int next = g_native_temp_capacity
+            if [next lt 32] [ next = 32 ]
+            while [next le id] [
+                if [next gt 1073741823] [ = native_reject 'too many temporaries' ]
+                next = next mul 2
+            ]
+            ptr NativeTemp grown = sys.realloc g_native_temps, next
+            if [not grown] [ = native_reject 'could not allocate temporary index' ]
+            g_native_temps = grown
+            while [g_native_temp_capacity lt next] [
+                g_native_temps[g_native_temp_capacity] = NativeTemp [0, false]
+                g_native_temp_capacity = g_native_temp_capacity add 1
+            ]
+        ]
+        g_native_temps[id].slot = slot add 1
+    ] else [
+        native_bind_slot value, slot
+    ]
+    = slot
+]
+fn native_slot_offset [int slot] int [ = slot mul 8 ]
+
+fn native_label_put [bytes code, str name] int [
+    str offset = int.str g_native_code_len
+    str previous = g_native_labels
+    g_native_labels = map_put previous, name, offset
+    if [str.len previous] [ sys.free previous ]
+    if [process.env 'ZINC_NATIVE_TRACE'] [ io.print 'native label [name] => [offset]' ]
+    sys.free offset
+    native_patch_label code, name
+    = 1
+]
+
+fn native_patch_field [str line, int wanted] str [
+    int n = str.len line
+    int i = 0
+    int field = 0
+    int start = 0
+    while [i lt n] [
+        if [str.at line, i eq 124] [
+            if [field eq wanted] [ = str.slice line, start, i ]
+            field = field add 1
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    if [field eq wanted] [ = str.slice line, start, n ]
+    = ''
+]
+
+# Small inline runtime sequences use the same ABI argument registers as calls.
+fn native_emit_bytes [bytes code, str sequence] int [
+    int i = 0
+    int n = str.len sequence
+    int value = 0
+    while [i lt n] [
+        int ch = str.at sequence, i
+        if [ch eq 124] [
+            native_byte code, value
+            value = 0
+        ] else [
+            if [ch lt 48 or ch gt 57] [ = native_reject 'invalid instruction byte' ]
+            value = value mul 10 add [ch sub 48]
+            if [value gt 255] [ = native_reject 'instruction byte out of range' ]
+        ]
+        i = i add 1
+    ]
+    = native_byte code, value
+]
+
+fn native_i32_at [bytes code, int offset, int value] int [
+    if [offset lt 0 or offset gt [g_native_code_len sub 4]] [ = native_reject 'code relocation outside buffer' ]
+    int current = value
+    int i = 0
+    while [i lt 4] [
+        int byte = current mod 256
+        if [byte lt 0] [ byte = byte add 256 ]
+        int at = offset add i
+        bytes.set g_native_code, at, byte
+        current = current sub byte
+        current = current div 256
+        i = i add 1
+    ]
+    = 1
+]
+
+# Only keep unresolved forward branches. Parsing every previous patch as
+# text at each label made large functions expensive to compile.
+fn native_patch_label [bytes code, str name] int [
+    ptr NativeFastCall item = g_native_patches
+    ptr NativeFastCall previous = null
+    while [item] [
+        ptr NativeFastCall next = item.next
+        if [str.eq item.target, name] [
+            if [process.env 'ZINC_NATIVE_TRACE'] [
+                int patch = item.offset
+                int after = item.next_offset
+                io.print 'native patch [name]: [patch] / [after] => [g_native_code_len]'
+            ]
+            native_i32_at code, item.offset, [g_native_code_len sub item.next_offset]
+            if [previous] [ previous.next = next ] else [ g_native_patches = next ]
+            sys.free item.target
+            sys.free item
+        ] else [ previous = item ]
+        item = next
+    ]
+    = 1
+]
+
+fn native_add_patch [str name, int patch, int next] int [
+    if [process.env 'ZINC_NATIVE_TRACE'] [ io.print 'native defer [name]: [patch] / [next]' ]
+    ptr NativeFastCall item = sys.alloc 1
+    if [not item] [ = native_reject 'cannot allocate branch patch' ]
+    str target = str.slice name, 0, str.len name
+    if [not target] [
+        sys.free item
+        = native_reject 'cannot allocate branch target'
+    ]
+    item[0] = NativeFastCall [target, patch, next, g_native_patches]
+    g_native_patches = item
+    = 1
+]
+
+fn native_label_get [str name] int [
+    str text = map_get g_native_labels, name
+    int target = 0 sub 1
+    if [str.len text] [ target = native_decimal text ]
+    sys.free text
+    = target
+]
+
+fn native_function_put [str name, int offset] int [
+    if [g_native_fast_calls] [
+        str text = int.str offset
+        fn_index_put 8, name, text
+        sys.free text
+        = not g_fatal_error
+    ]
+    g_native_functions = map_put g_native_functions, name, int.str offset
+    native_patch_calls g_native_code, name, offset
+    = 1
+]
+
+fn native_function_get [str name] int [
+    if [g_native_fast_calls] [
+        str value = fn_index_get 8, name
+        if [str.eq value, ''] [ sys.free value
+            = 0 sub 1 ]
+        int offset = native_decimal value
+        sys.free value
+        = offset
+    ]
+    str text = map_get g_native_functions, name
+    if [str.eq text, ''] [ = 0 sub 1 ]
+    = native_decimal text
+]
+
+fn native_add_call_patch [str name, int patch, int next] int [
+    if [g_native_fast_calls] [
+        ptr NativeFastCall call = sys.alloc 1
+        if [not call] [ = native_reject 'cannot allocate call patch' ]
+        str target = str.slice name, 0, str.len name
+        if [not target] [ sys.free call
+            = native_reject 'cannot allocate call target' ]
+        call[0] = NativeFastCall [target, patch, next, g_native_fast_first]
+        g_native_fast_first = call
+        = 1
+    ]
+    if [process.env 'ZINC_NATIVE_TRACE'] [ io.print 'native defer call [name]: [patch] / [next]' ]
+    str record = str.concat name, '|'
+    record = str.concat record, int.str patch
+    record = str.concat record, '|'
+    record = str.concat record, int.str next
+    record = str.concat record, str.chr 10
+    g_native_call_patches = str.concat g_native_call_patches, record
+    = 1
+]
+
+fn native_patch_calls [bytes code, str name, int target] int [
+    int i = 0
+    int n = str.len g_native_call_patches
+    while [i lt n] [
+        int start = i
+        while [i lt n and str.at g_native_call_patches, i ne 10] [ i = i add 1 ]
+        str record = str.slice g_native_call_patches, start, i
+        str patch_name = native_patch_field record, 0
+        if [str.eq patch_name, name] [
+            str patch_text = native_patch_field record, 1
+            str next_text = native_patch_field record, 2
+            int patch = native_decimal patch_text
+            int next = native_decimal next_text
+            int displacement = target sub next
+            if [process.env 'ZINC_NATIVE_TRACE'] [ io.print 'native patch call [name]: [patch] / [next] => [target]' ]
+            native_i32_at code, patch, displacement
+        ]
+        if [i lt n] [ i = i add 1 ]
+    ]
+    = 1
+]
+
+fn native_verify_call_patches [int unused] int [
+    if [g_native_fast_calls] [
+        ptr NativeFastCall call = g_native_fast_first
+        while [call and not g_fatal_error] [
+            int target = native_function_get call.target
+            if [target lt 0] [ native_reject str.concat 'unavailable function: ', call.target ]
+            else [ native_i32_at g_native_code, call.offset, [target sub call.next_offset] ]
+            call = call.next
+        ]
+        native_fast_clear_calls []
+        = not g_fatal_error
+    ]
+    int i = 0
+    int n = str.len g_native_call_patches
+    while [i lt n] [
+        int start = i
+        while [i lt n and str.at g_native_call_patches, i ne 10] [ i = i add 1 ]
+        str record = str.slice g_native_call_patches, start, i
+        str name = native_patch_field record, 0
+        int target = native_function_get name
+        if [target lt 0] [ = native_reject str.concat 'unavailable function: ', name ]
+        if [i lt n] [ i = i add 1 ]
+    ]
+    = 1
+]
+
+fn native_fast_clear_calls [] int [
+    ptr NativeFastCall call = g_native_fast_first
+    while [call] [
+        ptr NativeFastCall next = call.next
+        sys.free call.target
+        sys.free call
+        call = next
+    ]
+    g_native_fast_first = null
+    = 0
+]
+
+fn native_branch_back [bytes code, str name] int [
+    int target = native_label_get name
+    int next = g_native_code_len add 5
+    native_byte code, 233
+    if [target lt 0] [
+        int patch = g_native_code_len
+        native_i32 code, 0
+        native_add_patch name, patch, next
+    ] else [
+        int displacement = target sub next
+        native_i32 code, displacement
+    ]
+    = 1
+]
+
+fn native_cbranch_back [bytes code, str cond, str yes, str no] int [
+    int yes_target = native_label_get yes
+    int no_target = native_label_get no
+    native_load code, cond, 0
+    native_byte code, 133
+    native_byte code, 192
+    int yes_next = g_native_code_len add 6
+    native_byte code, 15
+    native_byte code, 133
+    if [yes_target lt 0] [
+        int patch = g_native_code_len
+        native_i32 code, 0
+        native_add_patch yes, patch, yes_next
+    ] else [
+        int yes_displacement = yes_target sub yes_next
+        native_i32 code, yes_displacement
+    ]
+    int no_next = g_native_code_len add 5
+    native_byte code, 233
+    if [no_target lt 0] [
+        int patch = g_native_code_len
+        native_i32 code, 0
+        native_add_patch no, patch, no_next
+    ] else [
+        int no_displacement = no_target sub no_next
+        native_i32 code, no_displacement
+    ]
+    = 1
+]
+
+# RSP addressing requires a SIB byte. Encode [rsp] and [rsp+disp8]
+# directly for the first sixteen slots, then fall back to disp32.
+fn native_stack_operand [bytes code, int reg, int offset] int [
+    int mode = 4 add [reg mul 8]
+    if [offset gt 127] [ mode = mode add 128 ]
+    else [ if [offset] [ mode = mode add 64 ] ]
+    native_byte code, mode
+    native_byte code, 36
+    if [offset gt 127] [ = native_i32 code, offset ]
+    if [offset] [ = native_byte code, offset ]
+    = 1
+]
+
+fn native_load [bytes code, str value, int ecx] int [
+    if [g_native_eax and not ecx and str.eq g_native_eax, value] [
+        sys.free g_native_eax
+        g_native_eax = null
+        = 1
+    ]
+    if [g_native_r10 and str.eq g_native_r10, value] [
+        native_emit_bytes code, '68|137'
+        native_byte code, [208 add ecx]
+        sys.free g_native_r10
+        g_native_r10 = null
+        = 1
+    ]
+    if [g_native_r11 and str.eq g_native_r11, value] [
+        native_emit_bytes code, '68|137'
+        native_byte code, [216 add ecx]
+        sys.free g_native_r11
+        g_native_r11 = null
+        = 1
+    ]
+    int slot = native_find_slot value
+    if [slot ge 0] [
+        native_byte code, 139
+        = native_stack_operand code, ecx, native_slot_offset slot
+    ]
+    if [ecx] [ native_byte code, 185 ]
+    else [ native_byte code, 184 ]
+    if [not ir_is_int_constant value] [ = native_reject str.concat 'invalid integer operand: ', value ]
+    int immediate = ir_parse_int_constant value
+    native_i32 code, immediate
+    = 1
+]
+
+fn native_load_pointer [bytes code, str value, int rcx] int [
+    if [str.starts value, '$g:'] [
+        str key = str.slice value, 3, str.len value
+        native_byte code, 72
+        native_byte code, 141
+        if [rcx] [ native_byte code, 13 ] else [ native_byte code, 5 ]
+        int patch = g_native_code_len
+        int next = patch add 4
+        native_i32 code, 0
+        native_add_data_patch key, patch, next
+        = 1
+    ]
+    if [str.starts value, '$s:'] [
+        str key = str.slice value, 3, str.len value
+        native_byte code, 72
+        native_byte code, 141
+        if [rcx] [ native_byte code, 13 ] else [ native_byte code, 5 ]
+        int patch = g_native_code_len
+        int next = patch add 4
+        native_i32 code, 0
+        native_add_data_patch key, patch, next
+        = 1
+    ]
+    if [str.eq value, 'null'] [
+        native_byte code, 49
+        if [rcx] [ native_byte code, 201 ] else [ native_byte code, 192 ]
+        = 1
+    ]
+    int slot = native_find_slot value
+    if [slot ge 0] [
+        native_byte code, 72
+        native_byte code, 139
+        = native_stack_operand code, rcx, native_slot_offset slot
+    ]
+    = native_reject str.concat 'unknown pointer operand: ', value
+]
+
+fn native_store_eax [bytes code, str value] int [
+    if [g_native_keep_eax] [
+        g_native_keep_eax = false
+        g_native_eax = ir_copy_text value
+        if [g_native_eax] [ = 1 ]
+    ]
+    int slot = native_find_slot value
+    if [slot lt 0] [ slot = native_slot_put value ]
+    native_byte code, 137
+    = native_stack_operand code, 0, native_slot_offset slot
+]
+
+fn native_store_rax [bytes code, str value] int [
+    int slot = native_find_slot value
+    if [slot lt 0] [ slot = native_slot_put value ]
+    native_byte code, 72
+    native_byte code, 137
+    = native_stack_operand code, 0, native_slot_offset slot
+]
+
+# RDI = string, RAX = length, or zero for null. Compare 16 aligned bytes
+# at a time so a load never crosses into an unmapped page. The first block
+# drops matches before the string. Clobbers RCX, RDX, XMM0 and XMM1.
+fn native_emit_strlen [bytes code] int [
+    native_emit_bytes code, '49|192|72|133|255|116|68|72|137|250|72|131|226|240|137|249|131|225|15|102|15|239|192|102|15|111|10|102|15'
+    native_emit_bytes code, '116|200|102|15|215|193|211|232|133|192|117|31|72'
+    = native_emit_bytes code, '131|194|16|102|15|111|10|102|15|116|200|102|15|215|193|133|192|116|236|15|188|192|72|1|208|72|41|248|235|3|15|188|192'
+]
+
+# RDI = string, ESI = index, EAX = byte or zero when out of range. Stop at
+# the block holding the index. Also clobbers R8 and R9.
+fn native_emit_str_at [bytes code] int [
+    native_emit_bytes code, '49|192|72|133|255|116|93|133|246|120|89|137|246|76|141|4|55|72|137|250|72|131|226|240|137|249|131|225|15'
+    native_emit_bytes code, '102|15|239|192|102|15|111|10|102|15|116|200|102|68|15|215|201|65|211|233|65|211|225|69|133|201|117'
+    = native_emit_bytes code, '27|72|131|194|16|76|57|194|119|30|102|15|111|10|102|15|116|200|102|68|15|215|201|69|133|201|116|229|69|15|188|201|73|1|209|77|57|193|118|4|65|15|182|0'
+]
+
+fn native_emit_string_length [bytes code, str pointer_slot, str length_slot] int [
+    native_load_pointer code, pointer_slot, 0
+    native_emit_bytes code, '72|137|199'
+    native_emit_strlen code
+    = native_store_rax code, length_slot
+]
+
+fn native_lower_dynamic_concat [bytes code, str out] int [
+    str left_slot = str.concat '$native-concat-left:', out
+    str right_slot = str.concat '$native-concat-right:', out
+    str left_len_slot = str.concat '$native-concat-left-len:', out
+    str right_len_slot = str.concat '$native-concat-right-len:', out
+    native_slot_put left_slot
+    native_slot_put right_slot
+    native_slot_put left_len_slot
+    native_slot_put right_len_slot
+    native_load_pointer code, '$native-call-arg:0', 0
+    native_store_rax code, left_slot
+    native_load_pointer code, '$native-call-arg:1', 0
+    native_store_rax code, right_slot
+    native_emit_string_length code, left_slot, left_len_slot
+    native_emit_string_length code, right_slot, right_len_slot
+
+    int left_len = native_slot_get left_len_slot
+    int right_len = native_slot_get right_len_slot
+    native_emit_bytes code, '72|139|132|36'
+    native_i32 code, native_slot_offset left_len
+    native_emit_bytes code, '72|3|132|36'
+    native_i32 code, native_slot_offset right_len
+    int failed = native_string_allocation code, out
+    native_emit_bytes code, '72|137|199|72|139|180|36'
+    native_i32 code, native_slot_offset native_slot_get left_slot
+    native_emit_bytes code, '72|139|140|36'
+    native_i32 code, native_slot_offset left_len
+    native_emit_bytes code, '243|164|72|139|180|36'
+    native_i32 code, native_slot_offset native_slot_get right_slot
+    native_emit_bytes code, '72|139|140|36'
+    native_i32 code, native_slot_offset right_len
+    native_emit_bytes code, '243|164|198|7|0'
+    = native_here code, failed
+]
+
+fn native_lower_dynamic_slice [bytes code, str out] int [
+    str source_slot = str.concat '$native-slice-source:', out
+    str start_slot = str.concat '$native-slice-start:', out
+    str end_slot = str.concat '$native-slice-end:', out
+    str length_slot = str.concat '$native-slice-length:', out
+    native_slot_put source_slot
+    native_slot_put start_slot
+    native_slot_put end_slot
+    native_slot_put length_slot
+    native_load_pointer code, '$native-call-arg:0', 0
+    native_store_rax code, source_slot
+    native_load code, '$native-call-arg:1', 0
+    native_store_eax code, start_slot
+    native_load code, '$native-call-arg:2', 0
+    native_store_eax code, end_slot
+    native_emit_string_length code, source_slot, length_slot
+
+    int start_offset = native_slot_offset native_slot_get start_slot
+    int end_offset = native_slot_offset native_slot_get end_slot
+    int length_offset = native_slot_offset native_slot_get length_slot
+    # Clamp start to [0, length].
+    native_load code, start_slot, 0
+    native_emit_bytes code, '49|201|133|192|15|73|200|59|140|36'
+    native_i32 code, length_offset
+    native_emit_bytes code, '15|79|140|36'
+    native_i32 code, length_offset
+    native_emit_bytes code, '137|200'
+    native_store_eax code, start_slot
+    # Clamp end to [start, length].
+    native_load code, end_slot, 0
+    native_emit_bytes code, '139|140|36'
+    native_i32 code, start_offset
+    native_emit_bytes code, '57|200|15|76|193|59|132|36'
+    native_i32 code, length_offset
+    native_emit_bytes code, '15|79|132|36'
+    native_i32 code, length_offset
+    native_store_eax code, end_slot
+
+    # mmap one extra byte so even an empty result is a valid C string.
+    native_load code, end_slot, 0
+    native_emit_bytes code, '43|132|36'
+    native_i32 code, start_offset
+    int failed = native_string_allocation code, out
+    native_emit_bytes code, '72|137|199|72|139|180|36'
+    native_i32 code, native_slot_offset native_slot_get source_slot
+    native_emit_bytes code, '139|132|36'
+    native_i32 code, start_offset
+    native_emit_bytes code, '72|152|72|1|198|139|132|36'
+    native_i32 code, end_offset
+    native_emit_bytes code, '43|132|36'
+    native_i32 code, start_offset
+    native_emit_bytes code, '137|193|243|164|198|7|0'
+    = native_here code, failed
+]
+
+# EAX holds the byte count. A negative sum means bytes.concat exceeded
+# INT_MAX. Return null before copying either source in that case.
+fn native_bytes_allocation [bytes code, str out] int [
+    native_emit_bytes code, '137|198|49|192'
+    int overflow = native_forward_jump code, '133|246|15|136'
+    native_map_payload code
+    int failed = native_forward_jump code, '72|133|192|15|132'
+    # Bytes values point at a 64-bit payload length, not a mapping size.
+    # Anonymous Linux pages already contain zeroes, including untouched pages.
+    native_emit_bytes code, '72|131|232|8|72|131|40|8'
+    native_here code, overflow
+    native_here code, failed
+    = native_store_rax code, out
+]
+
+fn native_lower_bytes_alloc [bytes code, str out] int [
+    native_load code, '$native-call-arg:0', 0
+    # bytes.alloc clamps a negative argument to zero.
+    native_emit_bytes code, '49|201|133|192|15|72|193'
+    = native_bytes_allocation code, out
+]
+
+fn native_lower_bytes_len [bytes code, str out] int [
+    native_emit_bytes code, '49|192|72|133|255|116|2|139|7'
+    native_store_eax code, out
+    = 1
+]
+
+# Both linked and standalone buffers have a length in [0, INT_MAX].
+# An unsigned index comparison rejects negative inputs as well. Clear
+# the high half of RSI before using it as an address component.
+fn native_lower_bytes_at [bytes code, str out] int [
+    native_emit_bytes code, '49|192|72|133|255|116|11|59|55|115|7|137|246|15|182|68|55|8'
+    = native_store_eax code, out
+]
+
+fn native_lower_bytes_set [bytes code, str out] int [
+    native_emit_bytes code, '49|192|72|133|255|116|12|59|55|115|8|137|246|136|84|55|8|255|192'
+    = native_store_eax code, out
+]
+
+fn native_lower_bytes_free [bytes code, str out] int [
+    if [g_native_windows] [
+        native_emit_bytes code, '72|137|248'
+        win_free code, true
+        = native_store_eax code, out
+    ]
+    native_emit_bytes code, '72|133|255|15|132'
+    int null_patch = g_native_code_len
+    native_i32 code, 0
+    native_emit_bytes code, '72|139|55|72|131|198|8|184|11|0|0|0|15|5|184|1|0|0|0'
+    native_byte code, 233
+    int done_patch = g_native_code_len
+    native_i32 code, 0
+    int null_label = g_native_code_len
+    native_emit_bytes code, '49|192'
+    int done = g_native_code_len
+    int null_next = null_patch add 4
+    int null_disp = null_label sub null_next
+    native_i32_at code, null_patch, null_disp
+    int done_next = done_patch add 4
+    int done_disp = done sub done_next
+    native_i32_at code, done_patch, done_disp
+    native_store_eax code, out
+    = 1
+]
+
+fn native_emit_bytes_length [bytes code, str pointer_slot, str length_slot] int [
+    native_load_pointer code, pointer_slot, 0
+    native_emit_bytes code, '72|133|192|15|132'
+    int null_patch = g_native_code_len
+    native_i32 code, 0
+    native_emit_bytes code, '139|0'
+    native_store_eax code, length_slot
+    native_byte code, 233
+    int done_patch = g_native_code_len
+    native_i32 code, 0
+    int null_label = g_native_code_len
+    native_emit_bytes code, '49|192'
+    native_store_eax code, length_slot
+    int done = g_native_code_len
+    int null_next = null_patch add 4
+    int null_disp = null_label sub null_next
+    native_i32_at code, null_patch, null_disp
+    int done_next = done_patch add 4
+    int done_disp = done sub done_next
+    native_i32_at code, done_patch, done_disp
+    = 1
+]
+
+fn native_lower_dynamic_bytes_slice [bytes code, str out] int [
+    str source_slot = str.concat '$native-bytes-slice-source:', out
+    str start_slot = str.concat '$native-bytes-slice-start:', out
+    str end_slot = str.concat '$native-bytes-slice-end:', out
+    str length_slot = str.concat '$native-bytes-slice-length:', out
+    native_slot_put source_slot
+    native_slot_put start_slot
+    native_slot_put end_slot
+    native_slot_put length_slot
+    native_load_pointer code, '$native-call-arg:0', 0
+    native_store_rax code, source_slot
+    native_load code, '$native-call-arg:1', 0
+    native_store_eax code, start_slot
+    native_load code, '$native-call-arg:2', 0
+    native_store_eax code, end_slot
+    native_emit_bytes_length code, source_slot, length_slot
+
+    int start_offset = native_slot_offset native_slot_get start_slot
+    int end_offset = native_slot_offset native_slot_get end_slot
+    int length_offset = native_slot_offset native_slot_get length_slot
+    native_load code, start_slot, 0
+    native_emit_bytes code, '49|201|133|192|15|73|200|59|140|36'
+    native_i32 code, length_offset
+    native_emit_bytes code, '15|79|140|36'
+    native_i32 code, length_offset
+    native_emit_bytes code, '137|200'
+    native_store_eax code, start_slot
+    native_load code, end_slot, 0
+    native_emit_bytes code, '139|140|36'
+    native_i32 code, start_offset
+    native_emit_bytes code, '57|200|15|76|193|59|132|36'
+    native_i32 code, length_offset
+    native_emit_bytes code, '15|79|132|36'
+    native_i32 code, length_offset
+    native_store_eax code, end_slot
+    native_load code, end_slot, 0
+    native_emit_bytes code, '43|132|36'
+    native_i32 code, start_offset
+    native_store_eax code, length_slot
+
+    native_load code, length_slot, 0
+    native_bytes_allocation code, out
+    int failed = native_forward_jump code, '72|133|192|15|132'
+    native_emit_bytes code, '72|141|120|8|72|139|180|36'
+    native_i32 code, native_slot_offset native_slot_get source_slot
+    native_emit_bytes code, '72|131|198|8|139|132|36'
+    native_i32 code, start_offset
+    native_emit_bytes code, '72|152|72|1|198|139|140|36'
+    native_i32 code, end_offset
+    native_emit_bytes code, '43|140|36'
+    native_i32 code, start_offset
+    native_emit_bytes code, '243|164'
+    = native_here code, failed
+]
+
+fn native_lower_dynamic_bytes_concat [bytes code, str out] int [
+    str left_slot = str.concat '$native-bytes-concat-left:', out
+    str right_slot = str.concat '$native-bytes-concat-right:', out
+    str left_len_slot = str.concat '$native-bytes-concat-left-len:', out
+    str right_len_slot = str.concat '$native-bytes-concat-right-len:', out
+    native_slot_put left_slot
+    native_slot_put right_slot
+    native_slot_put left_len_slot
+    native_slot_put right_len_slot
+    native_load_pointer code, '$native-call-arg:0', 0
+    native_store_rax code, left_slot
+    native_load_pointer code, '$native-call-arg:1', 0
+    native_store_rax code, right_slot
+    native_emit_bytes_length code, left_slot, left_len_slot
+    native_emit_bytes_length code, right_slot, right_len_slot
+    native_load code, left_len_slot, 0
+    native_emit_bytes code, '3|132|36'
+    native_i32 code, native_slot_offset native_slot_get right_len_slot
+    native_bytes_allocation code, out
+    int failed = native_forward_jump code, '72|133|192|15|132'
+    native_emit_bytes code, '72|141|120|8|72|139|180|36'
+    native_i32 code, native_slot_offset native_slot_get left_slot
+    native_emit_bytes code, '72|131|198|8|139|140|36'
+    native_i32 code, native_slot_offset native_slot_get left_len_slot
+    native_emit_bytes code, '243|164|72|139|180|36'
+    native_i32 code, native_slot_offset native_slot_get right_slot
+    native_emit_bytes code, '72|131|198|8|139|140|36'
+    native_i32 code, native_slot_offset native_slot_get right_len_slot
+    native_emit_bytes code, '243|164'
+    = native_here code, failed
+]
+
+fn native_lower_bytes_from_str [bytes code, str out] int [
+    str source_slot = str.concat '$native-bytes-from-str-source:', out
+    str length_slot = str.concat '$native-bytes-from-str-length:', out
+    native_slot_put source_slot
+    native_slot_put length_slot
+    native_load_pointer code, '$native-call-arg:0', 0
+    native_store_rax code, source_slot
+    native_emit_string_length code, source_slot, length_slot
+    native_load code, length_slot, 0
+    native_bytes_allocation code, out
+    int failed = native_forward_jump code, '72|133|192|15|132'
+    native_emit_bytes code, '72|141|120|8|72|139|180|36'
+    native_i32 code, native_slot_offset native_slot_get source_slot
+    native_emit_bytes code, '139|140|36'
+    native_i32 code, native_slot_offset native_slot_get length_slot
+    native_emit_bytes code, '243|164'
+    = native_here code, failed
+]
+
+fn native_lower_bytes_to_str [bytes code, str out] int [
+    str source_slot = str.concat '$native-bytes-to-str-source:', out
+    str length_slot = str.concat '$native-bytes-to-str-length:', out
+    native_slot_put source_slot
+    native_slot_put length_slot
+    native_load_pointer code, '$native-call-arg:0', 0
+    native_store_rax code, source_slot
+    native_emit_bytes_length code, source_slot, length_slot
+    native_load code, length_slot, 0
+    int failed = native_string_allocation code, out
+    native_emit_bytes code, '72|137|199|72|139|180|36'
+    native_i32 code, native_slot_offset native_slot_get source_slot
+    native_emit_bytes code, '72|131|198|8|139|140|36'
+    native_i32 code, native_slot_offset native_slot_get length_slot
+    native_emit_bytes code, '243|164|198|7|0'
+    = native_here code, failed
+]
+
+fn native_lower_bytes_eq [bytes code, str out] int [
+    native_emit_bytes code, '49|192|72|133|255|15|132'
+    int left_null_patch = g_native_code_len
+    native_i32 code, 0
+    native_emit_bytes code, '72|133|246|15|132'
+    int right_null_patch = g_native_code_len
+    native_i32 code, 0
+    native_emit_bytes code, '72|139|15|72|59|14|15|133'
+    int length_mismatch_patch = g_native_code_len
+    native_i32 code, 0
+    native_emit_bytes code, '139|15|72|131|199|8|72|131|198|8|243|166|15|148|192|15|182|192'
+    native_byte code, 233
+    int done_after_compare_patch = g_native_code_len
+    native_i32 code, 0
+    int false_label = g_native_code_len
+    native_emit_bytes code, '49|192'
+    native_byte code, 233
+    int false_done_patch = g_native_code_len
+    native_i32 code, 0
+    int null_label = g_native_code_len
+    native_emit_bytes code, '72|57|247|15|148|192|15|182|192'
+    int done = g_native_code_len
+    native_store_eax code, out
+
+    int left_null_next = left_null_patch add 4
+    int left_null_disp = null_label sub left_null_next
+    native_i32_at code, left_null_patch, left_null_disp
+    int right_null_next = right_null_patch add 4
+    int right_null_disp = null_label sub right_null_next
+    native_i32_at code, right_null_patch, right_null_disp
+    int mismatch_next = length_mismatch_patch add 4
+    int mismatch_disp = false_label sub mismatch_next
+    native_i32_at code, length_mismatch_patch, mismatch_disp
+    int compare_done_next = done_after_compare_patch add 4
+    int compare_done_disp = done sub compare_done_next
+    native_i32_at code, done_after_compare_patch, compare_done_disp
+    int false_done_next = false_done_patch add 4
+    int false_done_disp = done sub false_done_next
+    native_i32_at code, false_done_patch, false_done_disp
+    = 1
+]
+
+fn native_lower_bytes_ptr [bytes code, str out] int [
+    native_emit_bytes code, '49|192|72|133|255|15|132'
+    int null_patch = g_native_code_len
+    native_i32 code, 0
+    native_emit_bytes code, '72|141|71|8'
+    native_byte code, 233
+    int done_patch = g_native_code_len
+    native_i32 code, 0
+    int null_label = g_native_code_len
+    int done = g_native_code_len
+    int null_next = null_patch add 4
+    int null_disp = null_label sub null_next
+    native_i32_at code, null_patch, null_disp
+    int done_next = done_patch add 4
+    int done_disp = done sub done_next
+    native_i32_at code, done_patch, done_disp
+    native_store_rax code, out
+    = 1
+]
+
+fn native_lower_fs_write [bytes code, str out, bool text] int [
+    str bytes_slot = str.concat '$native-fs-write-bytes:', out
+    str length_slot = str.concat '$native-fs-write-length:', out
+    str fd_slot = str.concat '$native-fs-write-fd:', out
+    str progress_slot = str.concat '$native-fs-write-progress:', out
+    native_slot_put bytes_slot
+    native_slot_put length_slot
+    native_slot_put fd_slot
+    native_slot_put progress_slot
+    native_load_pointer code, '$native-call-arg:1', 0
+    native_store_rax code, bytes_slot
+    native_load_pointer code, bytes_slot, 0
+    native_emit_bytes code, '72|133|192|15|132'
+    int null_patch = g_native_code_len
+    native_i32 code, 0
+    if [text] [ native_emit_string_length code, bytes_slot, length_slot ]
+    else [ native_emit_bytes_length code, bytes_slot, length_slot ]
+    native_load_pointer code, '$native-call-arg:0', 0
+    native_emit_bytes code, '191|156|255|255|255|72|137|198|186|65|2|0|0|65|186|182|1|0|0|184|1|1|0|0|15|5|72|133|192|15|136'
+    int open_fail_patch = g_native_code_len
+    native_i32 code, 0
+    native_store_eax code, fd_slot
+    native_emit_bytes code, '49|192'
+    native_store_eax code, progress_slot
+    native_load code, length_slot, 0
+    native_emit_bytes code, '133|192|15|132'
+    int empty_patch = g_native_code_len
+    native_i32 code, 0
+    int loop = g_native_code_len
+    native_load code, fd_slot, 0
+    native_emit_bytes code, '137|199'
+    native_load_pointer code, bytes_slot, 0
+    if [text] [ native_emit_bytes code, '72|137|198' ]
+    else [ native_emit_bytes code, '72|141|112|8' ]
+    native_emit_bytes code, '139|132|36'
+    native_i32 code, native_slot_offset native_slot_get progress_slot
+    native_emit_bytes code, '72|152|72|1|198|139|148|36'
+    native_i32 code, native_slot_offset native_slot_get length_slot
+    native_emit_bytes code, '43|148|36'
+    native_i32 code, native_slot_offset native_slot_get progress_slot
+    native_emit_bytes code, '184|1|0|0|0|15|5|133|192|15|142'
+    int write_fail_patch = g_native_code_len
+    native_i32 code, 0
+    native_emit_bytes code, '139|140|36'
+    native_i32 code, native_slot_offset native_slot_get progress_slot
+    native_emit_bytes code, '1|193|137|200'
+    native_store_eax code, progress_slot
+    native_emit_bytes code, '59|140|36'
+    native_i32 code, native_slot_offset native_slot_get length_slot
+    native_emit_bytes code, '15|140'
+    int loop_patch = g_native_code_len
+    native_i32 code, 0
+    int close_success = g_native_code_len
+    native_load code, fd_slot, 0
+    native_emit_bytes code, '137|199|184|3|0|0|0|15|5|133|192|15|148|192|15|182|192'
+    native_store_eax code, out
+    native_byte code, 233
+    int done_patch = g_native_code_len
+    native_i32 code, 0
+
+    int failed = g_native_code_len
+    native_load code, fd_slot, 0
+    native_emit_bytes code, '137|199|184|3|0|0|0|15|5|49|192'
+    native_store_eax code, out
+    native_byte code, 233
+    int fail_done_patch = g_native_code_len
+    native_i32 code, 0
+
+    int failure = g_native_code_len
+    native_emit_bytes code, '49|192'
+    native_store_eax code, out
+    int done = g_native_code_len
+    int null_next = null_patch add 4
+    int null_disp = failure sub null_next
+    native_i32_at code, null_patch, null_disp
+    int open_next = open_fail_patch add 4
+    int open_disp = failure sub open_next
+    native_i32_at code, open_fail_patch, open_disp
+    int write_next = write_fail_patch add 4
+    int write_disp = failed sub write_next
+    native_i32_at code, write_fail_patch, write_disp
+    int loop_next = loop_patch add 4
+    int loop_disp = loop sub loop_next
+    native_i32_at code, loop_patch, loop_disp
+    int empty_next = empty_patch add 4
+    int empty_disp = close_success sub empty_next
+    native_i32_at code, empty_patch, empty_disp
+    int done_next = done_patch add 4
+    int done_disp = done sub done_next
+    native_i32_at code, done_patch, done_disp
+    int fail_done_next = fail_done_patch add 4
+    int fail_done_disp = done sub fail_done_next
+    native_i32_at code, fail_done_patch, fail_done_disp
+    = 1
+]
+
+fn native_lower_fs_read [bytes code, str out, bool text] int [
+    str fd_slot = str.concat '$native-fs-read-fd:', out
+    str length_slot = str.concat '$native-fs-read-length:', out
+    str output_slot = str.concat '$native-fs-read-output:', out
+    str progress_slot = str.concat '$native-fs-read-progress:', out
+    # Linux x86-64 struct stat occupies 144 bytes.
+    int stat_base = native_reserve_frame 144
+
+    # openat(AT_FDCWD, path, O_RDONLY, 0)
+    native_load_pointer code, '$native-call-arg:0', 0
+    native_emit_bytes code, '191|156|255|255|255|72|137|198|49|210|69|49|210|184|1|1|0|0|15|5|72|133|192|15|136'
+    int open_fail_patch = g_native_code_len
+    native_i32 code, 0
+    native_store_eax code, fd_slot
+
+    # fstat(fd, stack_stat) and read st_size from x86-64 offset 48.
+    native_load code, fd_slot, 0
+    native_emit_bytes code, '137|199|72|141|180|36'
+    native_i32 code, stat_base
+    native_emit_bytes code, '184|5|0|0|0|15|5|72|133|192|15|136'
+    int stat_fail_patch = g_native_code_len
+    native_i32 code, 0
+    native_emit_bytes code, '72|139|132|36'
+    int stat_size_offset = stat_base
+    stat_size_offset = stat_size_offset add 48
+    native_i32 code, stat_size_offset
+    native_emit_bytes code, '72|133|192|15|136'
+    int size_neg_patch = g_native_code_len
+    native_i32 code, 0
+    native_emit_bytes code, '72|61|255|255|255|127|15|135'
+    int size_big_patch = g_native_code_len
+    native_i32 code, 0
+    native_store_eax code, length_slot
+
+    # Text needs a trailing zero and a sys.free-compatible size header.
+    # mmap(NULL, length + 8 (+1 for text), PROT_READ|PROT_WRITE,
+    #      MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    native_load code, length_slot, 0
+    if [text] [ native_emit_bytes code, '72|255|192' ]
+    native_emit_bytes code, '72|131|192|8|72|137|198|49|255|186|3|0|0|0|73|199|194|34|0|0|0|73|199|192|255|255|255|255|69|49|201|184|9|0|0|0|15|5|72|133|192|15|136'
+    int mmap_fail_patch = g_native_code_len
+    native_i32 code, 0
+    native_store_rax code, output_slot
+    native_load_pointer code, output_slot, 0
+    native_emit_bytes code, '72|137|194'
+    native_load code, length_slot, 0
+    if [text] [ native_emit_bytes code, '72|131|192|9' ]
+    native_emit_bytes code, '72|137|2|49|192'
+    native_store_eax code, progress_slot
+    native_load code, length_slot, 0
+    native_emit_bytes code, '133|192|15|132'
+    int empty_patch = g_native_code_len
+    native_i32 code, 0
+
+    int read_loop = g_native_code_len
+    native_load code, fd_slot, 0
+    native_emit_bytes code, '137|199'
+    native_load_pointer code, output_slot, 0
+    native_emit_bytes code, '72|141|112|8|139|132|36'
+    native_i32 code, native_slot_offset native_slot_get progress_slot
+    native_emit_bytes code, '72|152|72|1|198|139|148|36'
+    native_i32 code, native_slot_offset native_slot_get length_slot
+    native_emit_bytes code, '43|148|36'
+    native_i32 code, native_slot_offset native_slot_get progress_slot
+    native_emit_bytes code, '49|192|15|5|133|192|15|142'
+    int read_fail_patch = g_native_code_len
+    native_i32 code, 0
+    native_emit_bytes code, '139|140|36'
+    native_i32 code, native_slot_offset native_slot_get progress_slot
+    native_emit_bytes code, '1|193|137|200'
+    native_store_eax code, progress_slot
+    native_emit_bytes code, '59|140|36'
+    native_i32 code, native_slot_offset native_slot_get length_slot
+    native_emit_bytes code, '15|140'
+    int read_loop_patch = g_native_code_len
+    native_i32 code, 0
+
+    int close_fd = g_native_code_len
+    native_load code, fd_slot, 0
+    native_emit_bytes code, '137|199|184|3|0|0|0|15|5|72|133|192|15|136'
+    int close_fail_patch = g_native_code_len
+    native_i32 code, 0
+    native_load_pointer code, output_slot, 0
+    if [text] [ native_emit_bytes code, '72|131|192|8' ]
+    native_store_rax code, out
+    native_byte code, 233
+    int success_done_patch = g_native_code_len
+    native_i32 code, 0
+
+    int close_and_null = g_native_code_len
+    native_load code, fd_slot, 0
+    native_emit_bytes code, '137|199|184|3|0|0|0|15|5'
+    native_byte code, 233
+    int close_null_done_patch = g_native_code_len
+    native_i32 code, 0
+
+    int cleanup = g_native_code_len
+    native_load_pointer code, output_slot, 0
+    native_emit_bytes code, '72|137|199'
+    native_load code, length_slot, 0
+    if [text] [ native_emit_bytes code, '72|255|192' ]
+    native_emit_bytes code, '131|192|8|137|198|184|11|0|0|0|15|5|49|192'
+    native_store_rax code, out
+    native_byte code, 233
+    int cleanup_done_patch = g_native_code_len
+    native_i32 code, 0
+
+    int fd_fail = g_native_code_len
+    native_load code, fd_slot, 0
+    native_emit_bytes code, '137|199|184|3|0|0|0|15|5|49|192'
+    native_store_rax code, out
+    native_byte code, 233
+    int fd_fail_done_patch = g_native_code_len
+    native_i32 code, 0
+
+    int no_fd = g_native_code_len
+    native_emit_bytes code, '49|192'
+    native_store_rax code, out
+    int done = g_native_code_len
+
+    int open_next = open_fail_patch add 4
+    int open_disp = no_fd sub open_next
+    native_i32_at code, open_fail_patch, open_disp
+    int stat_next = stat_fail_patch add 4
+    int stat_disp = fd_fail sub stat_next
+    native_i32_at code, stat_fail_patch, stat_disp
+    int neg_next = size_neg_patch add 4
+    int neg_disp = fd_fail sub neg_next
+    native_i32_at code, size_neg_patch, neg_disp
+    int big_next = size_big_patch add 4
+    int big_disp = fd_fail sub big_next
+    native_i32_at code, size_big_patch, big_disp
+    int mmap_next = mmap_fail_patch add 4
+    int mmap_disp = fd_fail sub mmap_next
+    native_i32_at code, mmap_fail_patch, mmap_disp
+    int empty_next = empty_patch add 4
+    int empty_disp = close_fd sub empty_next
+    native_i32_at code, empty_patch, empty_disp
+    int read_fail_next = read_fail_patch add 4
+    int read_fail_disp = close_and_null sub read_fail_next
+    native_i32_at code, read_fail_patch, read_fail_disp
+    int loop_next = read_loop_patch add 4
+    int loop_disp = read_loop sub loop_next
+    native_i32_at code, read_loop_patch, loop_disp
+    int close_fail_next = close_fail_patch add 4
+    int close_fail_disp = cleanup sub close_fail_next
+    native_i32_at code, close_fail_patch, close_fail_disp
+    int success_next = success_done_patch add 4
+    int success_disp = done sub success_next
+    native_i32_at code, success_done_patch, success_disp
+    int close_null_next = close_null_done_patch add 4
+    int close_null_disp = cleanup sub close_null_next
+    native_i32_at code, close_null_done_patch, close_null_disp
+    int cleanup_next = cleanup_done_patch add 4
+    int cleanup_disp = done sub cleanup_next
+    native_i32_at code, cleanup_done_patch, cleanup_disp
+    int fd_fail_next = fd_fail_done_patch add 4
+    int fd_fail_disp = done sub fd_fail_next
+    native_i32_at code, fd_fail_done_patch, fd_fail_disp
+    = 1
+]
+
+fn native_lower_fs_exists [bytes code, str out] int [
+    # open(path, O_RDONLY|O_CLOEXEC, 0). Match the readable-file check in
+    # the LLVM runtime, then close the descriptor on success.
+    native_emit_bytes code, '190|0|0|8|0|49|210|184|2|0|0|0|15|5'
+    native_emit_bytes code, '133|192|120|16|137|199|184|3|0|0|0|15|5|184|1|0|0|0|235|2|49|192'
+    = native_store_eax code, out
+]
+
+fn native_lower_fs_remove [bytes code, str out] int [
+    # unlink preserves RDI. Retry as rmdir on EISDIR.
+    native_emit_bytes code, '184|87|0|0|0|15|5|131|248|235|117|7'
+    = native_directory_call code, out, 84
+]
+
+# Group 1 immediate operations use the sign-extended imm8 encoding
+# only for -128..127. Larger constants use the accumulator opcode.
+fn native_acc_immediate [bytes code, int group, int value] int [
+    if [value ge [0 sub 128] and value le 127] [
+        native_byte code, 131
+        native_byte code, [192 add [group mul 8]]
+        = native_byte code, value
+    ]
+    native_byte code, [5 add [group mul 8]]
+    = native_i32 code, value
+]
+
+fn native_arith_immediate [bytes code, str op, int value] int [
+    if [str.eq op, 'add'] [ = native_acc_immediate code, 0, value ]
+    if [str.eq op, 'bor'] [ = native_acc_immediate code, 1, value ]
+    if [str.eq op, 'band'] [ = native_acc_immediate code, 4, value ]
+    if [str.eq op, 'sub'] [ = native_acc_immediate code, 5, value ]
+    if [str.eq op, 'bxor'] [ = native_acc_immediate code, 6, value ]
+    if [str.eq op, 'mul'] [
+        if [value ge [0 sub 128] and value le 127] [
+            native_emit_bytes code, '107|192'
+            = native_byte code, value
+        ]
+        native_emit_bytes code, '105|192'
+        = native_i32 code, value
+    ]
+    if [str.eq op, 'shl' or str.eq op, 'shr' or str.eq op, 'ushr'] [
+        native_byte code, 193
+        if [str.eq op, 'shl'] [ native_byte code, 224 ]
+        else [
+            if [str.eq op, 'ushr'] [ native_byte code, 232 ]
+            else [ native_byte code, 248 ]
+        ]
+        = native_byte code, [value band 31]
+    ]
+    = 0
+]
+
+fn native_lower_arith_int [bytes code, str out, str op, str left, str right] int [
+    if [str.eq op, 'neg' or str.eq op, 'not'] [
+        native_load code, left, 0
+        native_byte code, 247
+        if [str.eq op, 'neg'] [ native_byte code, 216 ]
+        else [ native_byte code, 208 ]
+        native_store_eax code, out
+        = 1
+    ]
+    native_load code, left, 0
+    if [ir_is_int_constant right] [
+        if [native_arith_immediate code, op, ir_parse_int_constant right] [ = native_store_eax code, out ]
+    ]
+    native_load code, right, 1
+    int lowered = 0
+    if [str.eq op, 'add'] [
+        native_byte code, 1
+        native_byte code, 200
+        lowered = 1
+    ]
+    if [str.eq op, 'sub'] [
+        native_byte code, 41
+        native_byte code, 200
+        lowered = 1
+    ]
+    if [str.eq op, 'mul'] [
+        native_byte code, 15
+        native_byte code, 175
+        native_byte code, 193
+        lowered = 1
+    ]
+    if [str.eq op, 'div' or str.eq op, 'mod'] [
+        native_byte code, 153
+        native_byte code, 247
+        native_byte code, 249
+        if [str.eq op, 'mod'] [
+            native_byte code, 137
+            native_byte code, 208
+        ]
+        lowered = 1
+    ]
+    if [str.eq op, 'band' or str.eq op, 'bor' or str.eq op, 'bxor'] [
+        if [str.eq op, 'band'] [ native_byte code, 33 ]
+        if [str.eq op, 'bor'] [ native_byte code, 9 ]
+        if [str.eq op, 'bxor'] [ native_byte code, 49 ]
+        native_byte code, 200
+        lowered = 1
+    ]
+    if [str.eq op, 'shl' or str.eq op, 'shr' or str.eq op, 'ushr'] [
+        native_byte code, 211
+        if [str.eq op, 'shl'] [ native_byte code, 224 ]
+        else [
+            if [str.eq op, 'ushr'] [ native_byte code, 232 ]
+            else [ native_byte code, 248 ]
+        ]
+        lowered = 1
+    ]
+    if [lowered eq 0] [ = native_reject 'integer operation is not lowered yet' ]
+    native_store_eax code, out
+    = 1
+]
+
+fn native_lower_compare_int [bytes code, str out, str op, str left, str right] int [
+    native_load code, left, 0
+    if [ir_is_int_constant right] [
+        native_acc_immediate code, 7, ir_parse_int_constant right
+    ] else [
+        native_load code, right, 1
+        native_byte code, 57
+        native_byte code, 200
+    ]
+    int setcc = 0
+    if [str.eq op, 'eq'] [ setcc = 148 ]
+    else [ if [str.eq op, 'ne'] [ setcc = 149 ]
+    else [ if [str.eq op, 'lt'] [ setcc = 156 ]
+    else [ if [str.eq op, 'le'] [ setcc = 158 ]
+    else [ if [str.eq op, 'gt'] [ setcc = 159 ]
+    else [ if [str.eq op, 'ge'] [ setcc = 157 ]
+    else [ = native_reject 'integer comparison is not lowered yet' ] ] ] ] ] ]
+    native_byte code, 15
+    native_byte code, setcc
+    native_byte code, 192
+    native_byte code, 15
+    native_byte code, 182
+    native_byte code, 192
+    native_store_eax code, out
+    = 1
+]
+
+fn native_lower_logic [bytes code, str out, str op, str left, str right] int [
+    native_load code, left, 0
+    native_load code, right, 1
+    if [str.eq op, 'and'] [
+        native_byte code, 33
+        native_byte code, 200
+    ]
+    else [ if [str.eq op, 'or'] [
+        native_byte code, 9
+        native_byte code, 200
+    ]
+    else [ if [str.eq op, 'xor'] [
+        native_byte code, 49
+        native_byte code, 200
+    ] else [ = native_reject 'integer logic operation is not lowered yet' ] ] ]
+    native_store_eax code, out
+    = 1
+]
+
+fn native_lower_truthy_int [bytes code, str out, str value] int [
+    native_load code, value, 0
+    native_byte code, 131
+    native_byte code, 248
+    native_byte code, 0
+    native_byte code, 15
+    native_byte code, 149
+    native_byte code, 192
+    native_byte code, 15
+    native_byte code, 182
+    native_byte code, 192
+    native_store_eax code, out
+    = 1
+]
+
+fn native_lower_truthy_pointer [bytes code, str out, str value] int [
+    native_load_pointer code, value, 0
+    native_byte code, 72
+    native_byte code, 133
+    native_byte code, 192
+    native_byte code, 15
+    native_byte code, 149
+    native_byte code, 192
+    native_byte code, 15
+    native_byte code, 182
+    native_byte code, 192
+    native_store_eax code, out
+    = 1
+]
+
+fn native_lower_compare_pointer [bytes code, str out, str op, str left, str right] int [
+    native_load_pointer code, left, 0
+    native_load_pointer code, right, 1
+    native_byte code, 72
+    native_byte code, 57
+    native_byte code, 200
+    native_byte code, 15
+    if [str.eq op, 'eq'] [ native_byte code, 148 ]
+    else [ if [str.eq op, 'ne'] [ native_byte code, 149 ]
+    else [ = native_reject 'pointer comparison is not lowered yet' ] ]
+    native_byte code, 192
+    native_byte code, 15
+    native_byte code, 182
+    native_byte code, 192
+    native_store_eax code, out
+    = 1
+]
+
+fn native_lower_not_bool [bytes code, str out, str value] int [
+    native_load code, value, 0
+    native_byte code, 131
+    native_byte code, 240
+    native_byte code, 1
+    native_store_eax code, out
+    = 1
+]
+
+fn native_alloc_element_size [str target_type] int [
+    str elem = native_pointee_type target_type
+    = native_type_size elem
+]
+
+fn native_lower_pointer_addr [bytes code, str out, str elem_type, str pointer, str index] int [
+    int elem_size = native_type_size elem_type
+    if [elem_size eq 0] [ = native_reject 'native pointer element type is not lowered yet' ]
+    native_load_pointer code, pointer, 0
+    native_load code, index, 1
+    # Sign-extend before scaling to keep the full pointer displacement.
+    native_emit_bytes code, '72|99|201'
+    if [elem_size ne 1] [
+        native_emit_bytes code, '72|105|201'
+        native_i32 code, elem_size
+    ]
+    native_byte code, 72
+    native_byte code, 1
+    native_byte code, 200
+    native_store_rax code, out
+    native_mark_indirect out
+    = 1
+]
+
+# Anonymous mappings store their total byte count just before the payload.
+# On failure return null without changing any previous allocation.
+fn native_map_payload [bytes code] int [
+    if [g_native_windows] [ = win_allocate code ]
+    # RSI = payload length. mmap(null, length + 8, RW, PRIVATE|ANONYMOUS, -1, 0)
+    native_emit_bytes code, '72|131|198|8|49|255|186|3|0|0|0|65|186|34|0|0|0'
+    native_emit_bytes code, '73|199|192|255|255|255|255|69|49|201|184|9|0|0|0|15|5'
+    native_emit_bytes code, '72|133|192|121|4|49|192|235|7|72|137|48|72|131|192|8'
+    = 1
+]
+
+fn native_forward_jump [bytes code, str opcode] int [
+    native_emit_bytes code, opcode
+    int patch = g_native_code_len
+    native_i32 code, 0
+    = patch
+]
+
+fn native_here [bytes code, int patch] int [
+    = native_i32_at code, patch, [g_native_code_len sub patch sub 4]
+]
+
+fn native_lower_alloc [bytes code, str out, str target_type, str count] int [
+    int elem_size = native_alloc_element_size target_type
+    if [elem_size le 0] [ = native_reject 'unsupported allocation element type' ]
+    native_load code, count, 0
+    if [g_native_cc and not g_native_windows] [ = native_cc_alloc code, out, elem_size, '' ]
+    # Reject zero and negative counts before the header can mask an error.
+    native_emit_bytes code, '133|192|127|2|49|192'
+    int invalid = native_forward_jump code, '15|132'
+    native_emit_bytes code, '72|105|240'
+    native_i32 code, elem_size
+    native_map_payload code
+    native_here code, invalid
+    = native_store_rax code, out
+]
+
+fn native_lower_realloc [bytes code, str out, str typ, str old, str count] int [
+    if [g_native_cc and not g_native_windows] [
+        native_load code, count, 0
+        = native_cc_alloc code, out, [native_alloc_element_size typ], old
+    ]
+    native_lower_alloc code, out, typ, count
+    int failed = native_forward_jump code, '72|133|192|15|132'
+    native_emit_bytes code, '72|137|199'
+    native_load_pointer code, old, 0
+    int fresh = native_forward_jump code, '72|133|192|15|132'
+    # Copy min(old length, new length), excluding the mapping header.
+    native_emit_bytes code, '72|137|198|72|139|78|248|72|59|79|248|72|15|71|79|248'
+    native_emit_bytes code, '72|131|233|8|243|164'
+    native_lower_free code, old
+    native_here code, fresh
+    = native_here code, failed
+]
+
+fn native_lower_free [bytes code, str value] int [
+    native_load_pointer code, value, 0
+    if [g_native_windows] [ = win_free code, false ]
+    if [g_native_cc] [
+        native_emit_bytes code, '72|137|199'
+        = native_cc_call code, 'free'
+    ]
+    native_emit_bytes code, '72|133|192|15|132'
+    int skip = g_native_code_len
+    native_i32 code, 0
+    native_byte code, 72
+    native_byte code, 131
+    native_byte code, 232
+    native_byte code, 8
+    native_byte code, 72
+    native_byte code, 137
+    native_byte code, 199
+    native_byte code, 72
+    native_byte code, 139
+    native_byte code, 48
+    native_byte code, 184
+    native_i32 code, 11
+    native_byte code, 15
+    native_byte code, 5
+    int next = skip add 4
+    int displacement = g_native_code_len sub next
+    native_i32_at code, skip, displacement
+    = 1
+]
+
+fn native_lower_return [bytes code, str typ, str value] int [
+    if [is_aggregate_type typ] [
+        native_copy_aggregate code, typ, value, '$native-result'
+        native_load_pointer code, '$native-result', 0
+    ] else [ native_load_value code, typ, value ]
+    # leave; ret
+    = native_emit_bytes code, '201|195'
+]
+
+fn native_move_rax_to_arg [bytes code, int index] int [
+    native_byte code, 72
+    native_byte code, 137
+    if [index eq 0] [ native_byte code, 199
+        = 1
+    ]
+    if [index eq 1] [ native_byte code, 198
+        = 1
+    ]
+    if [index eq 2] [ native_byte code, 194
+        = 1
+    ]
+    if [index eq 3] [ native_byte code, 193
+        = 1
+    ]
+    = native_reject 'only six pointer call arguments are supported'
+]
+
+fn native_move_rax_to_high_arg [bytes code, int index] int [
+    native_byte code, 73
+    native_byte code, 137
+    if [index eq 4] [ native_byte code, 192
+        = 1
+    ]
+    if [index eq 5] [ native_byte code, 193
+        = 1
+    ]
+    = native_reject 'expected pointer argument register four or five'
+]
+
+fn native_lower_call [bytes code, str out, str ret_type, str name, str count_text, str args] int [
+    int count = native_decimal count_text
+    str crt = ''
+    str dll = ''
+    if [g_native_windows] [
+        str helper = win_runtime_name name
+        if [str.len helper] [
+            if [not str.len g_win_module] [ = native_reject 'missing Windows runtime module' ]
+            name = module_function_symbol g_win_module, helper
+        ]
+        crt = map_get g_extern_cnames, name
+        if [str.len crt] [ dll = map_get g_win_bindings, name ]
+        if [str.len dll] [
+            str abi = map_get g_extern_abis, name
+            int i = 0
+            while [i lt str.len abi] [
+                int ch = str.at abi, i
+                if [ch eq 54] [ = native_reject 'Windows DLL calls do not support 64-bit integer types' ]
+                i = i add 1
+            ]
+        ]
+        if [str.len crt and not str.len dll and [not str.len g_win_module or not str.eq name, [module_function_symbol g_win_module, crt]]] [
+            # The compiler publishes output through these four file operations.
+            str abi = map_get g_extern_abis, name
+            if [[str.eq crt, 'mkstemp' or str.eq crt, 'unlink'] and str.eq abi, 'ptr>i32' and str.len g_win_module] [
+                str helper_name = 'create_temp'
+                if [str.eq crt, 'unlink'] [ helper_name = 'unlink_file' ]
+                name = module_function_symbol g_win_module, helper_name
+                crt = ''
+            ] else [
+                str symbol = win_file_symbol crt, abi
+                if [not str.len symbol] [ = native_reject str.concat 'unsupported Windows external: ', crt ]
+                crt = symbol
+            ]
+        ]
+        if [[str.starts name, 'io.' and not str.eq name, 'io.read_line'] or str.starts name, 'net.' or str.starts name, 'path.' or str.eq name, 'float.str'] [
+            = native_reject str.concat 'unsupported Windows call: ', name
+        ]
+    ]
+    if [g_native_cc and not g_native_windows] [
+        str symbol = native_cc_symbol name
+        # One runtime serves both sides, so buffered input and output stay in order.
+        if [g_scg_mixed and str.starts symbol, 'zn_'] [ symbol = backend_symbol_name name ]
+        if [not str.eq symbol, ''] [ = native_cc_invoke code, out, ret_type, symbol, name, count, args ]
+    ]
+    # Loading an IR operand only touches RAX. Send register arguments
+    # directly to their destinations. Some standalone inline helpers need
+    # to reload their inputs after a syscall, so retain their scratch slots.
+    bool save_inputs = false
+    if [not g_native_cc or g_native_windows] [
+        save_inputs = str.eq name, 'str.concat' or str.eq name, 'str.slice' or str.eq name, 'str.trim' or str.eq name, 'str.chr' or str.eq name, 'int.str'
+        if [str.eq name, 'bytes.alloc' or str.eq name, 'bytes.slice' or str.eq name, 'bytes.concat' or str.eq name, 'bytes.from_str' or str.eq name, 'bytes.to_str'] [ save_inputs = true ]
+        if [str.starts name, 'fs.' or str.starts name, 'io.'] [ save_inputs = true ]
+    ]
+    int i = 0
+    while [i lt count] [
+        str typ = ir_arg_type args, i
+        str value = ir_arg_value args, i
+        native_load_value code, typ, value
+        # Win64 selects XMM0..3 by argument position, even for mixed
+        # signatures. Stack arguments keep the same raw binary64 bits.
+        if [i lt 4 and str.len dll and str.eq typ, 'float'] [
+            native_emit_bytes code, '102|72|15|110'
+            native_byte code, [192 add [i mul 8]]
+        ]
+        if [save_inputs or i ge 6] [
+            str temporary = str.concat '$native-call-arg:', int.str i
+            native_store_rax code, temporary
+            sys.free temporary
+        ]
+        if [i lt 4] [ native_move_rax_to_arg code, i ]
+        else [ if [i lt 6] [ native_move_rax_to_high_arg code, i ] ]
+        i = i add 1
+    ]
+    if [g_native_windows] [
+        if [str.len crt] [ = win_crt_call code, out, dll, crt, count, ret_type ]
+        if [str.eq name, 'io.read_line'] [ = win_read_line code, out ]
+        if [str.starts name, 'fs.' or str.starts name, 'process.'] [ = win_path_call code, out, name ]
+    ]
+    if [str.eq name, 'str.concat'] [ = native_lower_dynamic_concat code, out ]
+    if [str.eq name, 'str.slice'] [ = native_lower_dynamic_slice code, out ]
+    if [str.eq name, 'str.starts'] [ = native_lower_starts code, out ]
+    if [str.eq name, 'str.trim'] [ = native_lower_trim code, out ]
+    if [str.eq name, 'str.chr'] [ = native_lower_chr code, out ]
+    if [str.eq name, 'int.str'] [ = native_lower_int_str code, out ]
+    if [str.eq name, 'io.read_line'] [ = native_lower_read_line code, out ]
+    if [str.eq name, 'str.len'] [
+        native_emit_strlen code
+        native_store_eax code, out
+        = 1
+    ]
+    if [str.eq name, 'bytes.alloc' and count eq 1] [ = native_lower_bytes_alloc code, out ]
+    if [str.eq name, 'bytes.len' and count eq 1] [ = native_lower_bytes_len code, out ]
+    if [str.eq name, 'bytes.at' and count eq 2] [ = native_lower_bytes_at code, out ]
+    if [str.eq name, 'bytes.set' and count eq 3] [ = native_lower_bytes_set code, out ]
+    if [str.eq name, 'bytes.free' and count eq 1] [ = native_lower_bytes_free code, out ]
+    if [str.eq name, 'bytes.slice' and count eq 3] [ = native_lower_dynamic_bytes_slice code, out ]
+    if [str.eq name, 'bytes.concat' and count eq 2] [ = native_lower_dynamic_bytes_concat code, out ]
+    if [str.eq name, 'bytes.from_str' and count eq 1] [ = native_lower_bytes_from_str code, out ]
+    if [str.eq name, 'bytes.to_str' and count eq 1] [ = native_lower_bytes_to_str code, out ]
+    if [str.eq name, 'bytes.eq' and count eq 2] [ = native_lower_bytes_eq code, out ]
+    if [str.eq name, 'bytes.ptr' and count eq 1] [ = native_lower_bytes_ptr code, out ]
+    if [str.eq name, 'fs.read_bytes'] [ = native_lower_fs_read code, out, false ]
+    if [str.eq name, 'fs.write_bytes'] [ = native_lower_fs_write code, out, false ]
+    if [str.eq name, 'fs.read_text' or str.eq name, 'io.read_text'] [ = native_lower_fs_read code, out, true ]
+    if [str.eq name, 'fs.write_text' or str.eq name, 'io.write_text'] [ = native_lower_fs_write code, out, true ]
+    if [str.eq name, 'fs.copy'] [ = native_lower_fs_copy code, out ]
+    if [str.eq name, 'fs.cwd'] [ = native_lower_cwd code, out ]
+    if [str.eq name, 'fs.chdir'] [ = native_directory_call code, out, 80 ]
+    if [str.eq name, 'fs.mkdir'] [ = native_directory_call code, out, 83 ]
+    if [str.eq name, 'fs.rmdir'] [ = native_directory_call code, out, 84 ]
+    if [str.eq name, 'process.env'] [ = native_lower_env code, out ]
+    if [str.eq name, 'fs.exists' and count eq 1] [ = native_lower_fs_exists code, out ]
+    if [str.eq name, 'fs.remove' and count eq 1] [ = native_lower_fs_remove code, out ]
+    if [str.eq name, 'fs.rename' and count eq 2] [ = native_directory_call code, out, 82 ]
+    if [str.eq name, 'str.at'] [
+        native_emit_str_at code
+        native_store_eax code, out
+        = 1
+    ]
+    if [str.eq name, 'str.eq'] [
+        native_emit_bytes code, '49|192|72|57|247|116|28|72|133|255|116|28|72|133|246|116|23|138|23|58|22|117|17|132|210|116|8|72|255|199|72|255|198|235|238|184|1|0|0|0'
+        native_store_eax code, out
+        = 1
+    ]
+    # A caller-owned result buffer in r10 keeps aggregate returns valid
+    # after the callee leaves and works with recursive calls.
+    if [is_aggregate_type ret_type] [
+        native_frame_address code, out, ret_type
+        native_emit_bytes code, '73|137|194'
+    ]
+    # Push stack arguments right to left. Account for the changing rsp
+    # when reading saved arguments and pad before the last argument.
+    int pushed = 0
+    if [count gt 6 and count mod 2] [
+        native_emit_bytes code, '72|131|236|8'
+        pushed = 8
+    ]
+    i = count
+    while [i gt 6] [
+        i = i sub 1
+        str saved = str.concat '$native-call-arg:', int.str i
+        int offset = native_slot_offset native_slot_get saved
+        native_emit_bytes code, '255|180|36'
+        native_i32 code, [offset add pushed]
+        pushed = pushed add 8
+    ]
+    if [scg_llvm_owned name] [
+        native_cc_call code, scg_symbol name
+        # The ABI only extends a returned bool to its low byte.
+        if [str.eq ret_type, 'bool'] [ native_emit_bytes code, '15|182|192' ]
+    ] else [
+        int target = native_function_get name
+        int next = g_native_code_len add 5
+        native_byte code, 232
+        if [target lt 0] [
+            int patch = g_native_code_len
+            native_i32 code, 0
+            native_add_call_patch name, patch, next
+        ] else [
+            int displacement = target sub next
+            native_i32 code, displacement
+        ]
+    ]
+    if [pushed] [
+        native_emit_bytes code, '72|129|196'
+        native_i32 code, pushed
+    ]
+    native_store_rax code, out
+    = 1
+]
+
+fn native_lower_record [bytes code, str line] int [
+    str op = ir_record_field line, 0
+    str a = ir_record_field line, 1
+    str b = ir_record_field line, 2
+    str c = ir_record_field line, 3
+    str d = ir_record_field line, 4
+    str e = ir_record_field line, 5
+    native_plan_eax code, op, a, b, c
+    int result = native_lower_decoded code, op, a, b, c, d, e
+    g_native_keep_eax = false
+    sys.free op
+    sys.free a
+    sys.free b
+    sys.free c
+    sys.free d
+    sys.free e
+    = result
+]
+
+fn native_lower_decoded [bytes code, str op, str a, str b, str c, str d, str e] int [
+    if [str.eq op, 'stack_alloc'] [
+        if [is_aggregate_type b] [ = native_frame_address code, a, b ]
+        native_slot_put a
+        = 1
+    ]
+    if [str.eq op, 'label'] [
+        g_native_block = ir_copy_text a
+        = native_label_put code, a
+    ]
+    if [str.eq op, 'unreachable'] [ = native_emit_bytes code, '15|11' ]
+    if [str.eq op, 'phi'] [ = 1 ]
+    if [str.eq op, 'branch'] [
+        native_edge_copies code, a
+        = native_branch_back code, a
+    ]
+    if [str.eq op, 'cbranch'] [
+        if [not g_native_phis] [ = native_cbranch_back code, a, b, c ]
+        native_load code, a, 0
+        int otherwise = native_forward_jump code, '133|192|15|132'
+        native_edge_copies code, b
+        native_branch_back code, b
+        native_here code, otherwise
+        native_edge_copies code, c
+        = native_branch_back code, c
+    ]
+    if [str.eq op, 'store'] [ = native_lower_store code, a, b, c ]
+    if [str.eq op, 'load'] [ = native_lower_load code, a, b, c ]
+    if [str.eq op, 'pointer_addr'] [ = native_lower_pointer_addr code, a, b, c, d ]
+    if [str.eq op, 'array_addr'] [ = native_lower_pointer_addr code, a, [array_elem_type b], c, d ]
+    if [str.eq op, 'field_addr'] [ = native_field_address code, a, b, c, d ]
+    if [str.eq op, 'arith_int'] [ = native_lower_arith_int code, a, b, c, d ]
+    if [str.eq op, 'compare_int' or str.eq op, 'compare_bool'] [ = native_lower_compare_int code, a, b, c, d ]
+    if [str.eq op, 'compare_pointer'] [ = native_lower_compare_pointer code, a, b, c, d ]
+    if [str.eq op, 'logic'] [ = native_lower_logic code, a, b, c, d ]
+    if [str.eq op, 'truthy_int'] [ = native_lower_truthy_int code, a, b ]
+    if [str.eq op, 'truthy_pointer'] [ = native_lower_truthy_pointer code, a, b ]
+    if [str.eq op, 'bool_to_int'] [
+        native_load code, b, 0
+        = native_store_eax code, a
+    ]
+    if [str.eq op, 'not_bool'] [ = native_lower_not_bool code, a, b ]
+    if [str.eq op, 'alloc'] [ = native_lower_alloc code, a, b, c ]
+    if [str.eq op, 'realloc'] [ = native_lower_realloc code, a, b, c, d ]
+    if [str.eq op, 'free'] [ = native_lower_free code, a ]
+    if [str.eq op, 'call'] [ = native_lower_call code, a, b, c, d, e ]
+    if [str.eq op, 'print_line'] [ = native_lower_print_line code, a ]
+    if [str.eq op, 'return'] [ = native_lower_return code, a, b ]
+    if [str.eq op, 'int_to_float' or str.eq op, 'bool_to_float' or str.eq op, 'float_to_int' or str.eq op, 'truthy_float' or str.eq op, 'arith_float' or str.eq op, 'compare_float'] [
+        = native_lower_float code, op, a, b, c, d
+    ]
+    = native_reject str.concat 'unsupported IR operation: ', op
+]
+
+# Collect phi inputs before emitting branches, including loop back edges.
+struct NativePhi [
+    str source
+    str target
+    str out
+    str typ
+    str value
+    ptr NativePhi next
+]
+ptr NativePhi g_native_phis = null
+str g_native_block = ''
+
+fn native_collect_phis [str ir, bytes raw] int [
+    int pos = 0
+    int n = str.len ir
+    str block = 'entry'
+    while [pos lt n] [
+        int start = pos
+        while [pos lt n and bytes.at raw, pos ne 10] [ pos = pos add 1 ]
+        str line = source_span raw, start, pos
+        if [str.starts line, 'label|'] [ block = ir_record_field line, 1 ]
+        if [str.starts line, 'phi|'] [
+            str out = ir_record_field line, 1
+            str typ = ir_record_field line, 2
+            int count = native_decimal ir_record_field line, 3
+            str args = ir_record_field line, 5
+            native_slot_put out
+            int i = 0
+            while [i lt count] [
+                ptr NativePhi edge = sys.alloc 1
+                if [not edge] [ = native_reject 'could not allocate phi edge' ]
+                str pred = ir_arg_value args, i
+                str value = ir_arg_type args, i
+                edge[0] = NativePhi [pred, block, out, typ, value, g_native_phis]
+                g_native_phis = edge
+                i = i add 1
+            ]
+        ]
+        sys.free line
+        pos = pos add 1
+    ]
+    = 1
+]
+
+fn native_edge_copies [bytes code, str target] int [
+    # Snapshot all inputs first. A loop may exchange two phi values.
+    int pass = 0
+    while [pass lt 2] [
+        ptr NativePhi edge = g_native_phis
+        while [edge] [
+            if [str.eq edge.source, g_native_block and str.eq edge.target, target] [
+                str temp = str.concat '$incoming:', edge.out
+                if [pass eq 0] [
+                    native_load_value code, edge.typ, edge.value
+                    native_store_rax code, temp
+                ] else [
+                    native_load_pointer code, temp, 0
+                    native_store_rax code, edge.out
+                ]
+            ]
+            edge = edge.next
+        ]
+        pass = pass add 1
+    ]
+    = 1
+]
+
+fn native_lower_function [str name, str ret, str params, int param_count, str ir] int [
+    if [not g_native_code] [ = native_reject 'could not allocate machine-code module buffer' ]
+    g_native_labels = ''
+    g_native_next_slot = 0
+    g_native_block = 'entry'
+    if [str.eq name, 'main' and not g_native_object_mode] [
+        bool valid = param_count eq 0
+        if [param_count eq 2] [
+            valid = str.eq [ir_param_type params, 0], 'int' and str.eq [ir_param_type params, 1], 'ptr str'
+        ]
+        if [not valid or not str.eq ret, 'int'] [ = native_reject 'main must take [] or [int argc, ptr str argv] and return int' ]
+        # Linux entry stack: argc followed by argv. Call main like any other
+        # function, then pass its return value to exit(2).
+        g_native_entry_offset = g_native_code_len
+        g_native_main_seen = 1
+        if [g_native_windows] [ win_start g_native_code, param_count ]
+        if [g_native_dynamic] [ dynamic_start [] ]
+        # Keep envp in the reserved callee-saved r15 for process.env.
+        if [not g_native_cc] [
+            native_emit_bytes g_native_code, '139|60|36|72|141|116|36|8|76|141|124|254|8|232|9|0|0|0'
+            native_emit_bytes g_native_code, '137|199|184|60|0|0|0|15|5'
+        ]
+    ]
+    if [[g_native_runtime and str.starts name, 'zn_'] or [scg_exported name]] [
+        native_runtime_export [scg_symbol name], g_native_code_len
+    ]
+    native_function_put name, g_native_code_len
+    # push rbp; mov rbp,rsp; sub rsp,frame. RBP anchors stack arguments.
+    native_emit_bytes g_native_code, '85|72|137|229|72|129|236'
+    int frame_patch = g_native_code_len
+    native_i32 g_native_code, 0
+    if [is_aggregate_type ret] [
+        native_emit_bytes g_native_code, '76|137|208'
+        native_store_rax g_native_code, '$native-result'
+    ]
+    int p = 0
+    while [p lt param_count] [
+        str pname = ir_param_name params, p
+        str pvalue = ir_param_value pname
+        if [g_native_runtime and str.eq name, 'zn_float_str' and p eq 0] [
+            # The exported formatter accepts its binary64 argument in XMM0.
+            native_emit_bytes g_native_code, '102|72|15|126|192'
+        ] else [ if [p lt 6] [
+            # mov rax, rdi/rsi/rdx/rcx/r8/r9
+            if [p eq 0] [ native_emit_bytes g_native_code, '72|137|248' ]
+            if [p eq 1] [ native_emit_bytes g_native_code, '72|137|240' ]
+            if [p eq 2] [ native_emit_bytes g_native_code, '72|137|208' ]
+            if [p eq 3] [ native_emit_bytes g_native_code, '72|137|200' ]
+            if [p eq 4] [ native_emit_bytes g_native_code, '76|137|192' ]
+            if [p eq 5] [ native_emit_bytes g_native_code, '76|137|200' ]
+        ] else [
+            native_emit_bytes g_native_code, '72|139|133'
+            native_i32 g_native_code, [16 add [[p sub 6] mul 8]]
+        ] ]
+        native_store_rax g_native_code, pvalue
+        p = p add 1
+    ]
+    bytes raw = bytes.from_str ir
+    if [not raw] [ = native_reject 'could not allocate IR scan buffer' ]
+    native_count_mentions raw
+    native_collect_phis ir, raw
+    int i = 0
+    int n = str.len ir
+    while [i lt n and g_fatal_error eq 0] [
+        int start = i
+        while [i lt n and bytes.at raw, i ne 10] [ i = i add 1 ]
+        str line = source_span raw, start, i
+        native_lower_record g_native_code, line
+        sys.free line
+        if [i lt n] [ i = i add 1 ]
+    ]
+    bytes.free raw
+    bytes.free g_native_mentions
+    g_native_mentions = null
+    sys.free g_native_eax
+    g_native_eax = null
+    sys.free g_native_r10
+    sys.free g_native_r11
+    g_native_r10 = null
+    g_native_r11 = null
+    while [g_native_patches] [
+        if [not g_fatal_error] [ native_reject str.concat 'unresolved branch: ', g_native_patches.target ]
+        ptr NativeFastCall pending = g_native_patches
+        g_native_patches = pending.next
+        sys.free pending.target
+        sys.free pending
+    ]
+    if [str.len g_native_labels] [ sys.free g_native_labels ]
+    g_native_labels = ''
+    while [g_native_phis] [
+        ptr NativePhi next = g_native_phis.next
+        sys.free g_native_phis
+        g_native_phis = next
+    ]
+    sys.free g_native_temps
+    g_native_temps = null
+    g_native_temp_capacity = 0
+    native_clear_slots []
+    int frame_size = [[g_native_next_slot mul 8] add 15] band [0 sub 16]
+    if [not g_fatal_error] [ native_i32_at g_native_code, frame_patch, frame_size ]
+    = not g_fatal_error
+]
+
+fn native_write_output [str output] int [
+    if [g_native_windows and [str.len g_link_libs or str.len g_native_link_args]] [ = native_reject 'Windows external linking is not supported' ]
+    if [g_native_runtime and [g_native_main_seen or not g_runtime_exports]] [ = native_reject 'runtime object requires zn_ exports and no main' ]
+    if [not g_native_runtime and not g_scg_mixed and g_native_main_seen eq 0] [ = native_reject 'main function is required' ]
+    if [not g_native_cc and not str.eq g_link_libs, ''] [ = native_reject 'link declarations require native-cc or LLVM' ]
+    if [native_verify_call_patches 0 eq 0] [ = 0 ]
+    if [native_patch_data 0 eq 0 or g_fatal_error] [ = 0 ]
+    bytes final = bytes.slice g_native_code, 0, g_native_code_len
+    bytes data = bytes.slice g_native_data, 0, g_native_data_len
+    if [not final or [g_native_data_len and not data]] [ = native_reject 'could not allocate ELF image buffers' ]
+    # Publish only complete executables. Preserve an existing output even
+    # when writing, marking executable or closing the temporary file fails.
+    str temporary = str.concat output, '.native-XXXXXX'
+    if [not temporary] [ = native_reject 'could not allocate output path' ]
+    int descriptor = mkstemp temporary
+    if [descriptor lt 0] [ = native_reject str.concat 'could not create output: ', output ]
+    int wrote = 0
+    if [close descriptor eq 0] [
+        if [g_native_cc] [ wrote = native_cc_link temporary, final, data ]
+        else [ wrote = native_elf_write_code_data temporary, final, data, g_native_entry_offset ]
+    ]
+    bytes.free final
+    bytes.free data
+    bytes.free g_native_code
+    bytes.free g_native_data
+    g_native_code = null
+    g_native_data = null
+    if [wrote and not g_native_emit_object and not g_native_windows] [
+        str args = str.concat 'u+x\n--\n', temporary
+        wrote = process.exec 'chmod', args eq 0
+    ]
+    if [wrote] [ wrote = fs.rename temporary, output ]
+    if [not wrote] [ unlink temporary ]
+    sys.free temporary
+    if [not wrote] [ = native_reject str.concat 'could not publish executable: ', output ]
+    = 1
+]
+
+fn native_lower_fs_copy [bytes code, str out] int [
+    # Read before opening the destination, including for a same-file copy.
+    str buffer = str.concat '$native-copy:', out
+    native_lower_fs_read code, buffer, false
+    native_load_pointer code, '$native-call-arg:1', 0
+    native_store_rax code, '$native-call-arg:0'
+    native_load_pointer code, buffer, 0
+    native_store_rax code, '$native-call-arg:1'
+    # A null buffer fails before openat, preserving the existing file.
+    native_lower_fs_write code, out, false
+    native_load_pointer code, buffer, 0
+    native_emit_bytes code, '72|137|199'
+    = native_lower_bytes_free code, '$native-copy-freed'
+]
+
+fn native_directory_call [bytes code, str out, int number] int [
+    if [number eq 83] [
+        # mkdir(path, 0777), subject to umask.
+        native_emit_bytes code, '190|255|1|0|0'
+    ]
+    native_byte code, 184
+    native_i32 code, number
+    native_emit_bytes code, '15|5|133|192|15|148|192|15|182|192'
+    = native_store_eax code, out
+]
+
+fn native_lower_cwd [bytes code, str out] int [
+    int failed = native_text_buffer code, out, 4096
+    native_emit_bytes code, '72|137|199|190|0|16|0|0|184|79|0|0|0|15|5'
+    int success = native_forward_jump code, '72|133|192|15|137'
+    native_lower_free code, out
+    native_emit_bytes code, '49|192'
+    native_store_rax code, out
+    native_here code, success
+    = native_here code, failed
+]
+
+fn native_lower_env [bytes code, str out] int [
+    # Search the original envp vector for an exact, nonempty name followed
+    # by '='. Return a borrowed pointer to its value, or null if absent.
+    native_emit_bytes code, '49|192|72|133|255|116|58|128|63|0|116|53|77|137|248'
+    native_emit_bytes code, '73|139|16|72|133|210|116|42|73|131|192|8|49|201'
+    native_emit_bytes code, '64|138|52|15|64|132|246|116|16|64|128|254|61|116|21|64|58|52|10|117|221|255|193|235|231'
+    native_emit_bytes code, '128|60|10|61|117|211|72|141|68|10|1'
+    = native_store_rax code, out
+]

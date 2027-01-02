@@ -1,0 +1,8 @@
+use 'math' as math only [add as sum, origin as base, Point as Coord]
+
+fn main [] int [
+    math.Coord p = math.Coord [math.sum 1, 2]
+    if [p.x ne 26] [ = 1 ]
+    if [math.base ne 5] [ = 2 ]
+    = 0
+]

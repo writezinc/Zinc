@@ -1,0 +1,33 @@
+# A struct may be declared after the functions that use it.
+fn second_of [ptr Late list] int [ = list[1].b ]
+
+fn total [ptr Late list, int count] int [
+    int sum = 0
+    int i = 0
+    while [i lt count] [
+        sum = sum add list[i].a add list[i].inner.x
+        i = i add 1
+    ]
+    = sum
+]
+
+fn main [] int [
+    ptr Late list = sys.alloc 3
+    list[0] = Late [1, 2, Inner [10]]
+    list[1] = Late [3, 4, Inner [20]]
+    list[2] = Late [5, 6, Inner [30]]
+    if [[second_of list] ne 4] [ = 1 ]
+    if [[total list, 3] ne 69] [ = 2 ]
+    sys.free list
+    = 0
+]
+
+struct Late [
+    int a
+    int b
+    Inner inner
+]
+
+struct Inner [
+    int x
+]

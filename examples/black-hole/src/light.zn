@@ -1,0 +1,296 @@
+# Procedural surface brightness in (azimuth, log radius). All noise is
+# generated once, independent of the camera and the geodesic integrator.
+use 'zinc-math' as m
+
+# sbc:own
+ptr int texture = null
+# sbc:own
+ptr float dust = null
+# sbc:own
+ptr int palette = null
+
+# Tile along the angular axis. Each octave has a power-of-two period.
+fn noise [float x, float y, int period, int seed] float [
+    int i = m.floor_int x
+    int j = m.floor_int y
+    float u = m.smoothstep [x sub m.to_float i]
+    float v = m.smoothstep [y sub m.to_float j]
+    int a = i band [period sub 1]
+    int b = [i add 1] band [period sub 1]
+    float top = m.lerp [m.hash_unit a, j, seed], [m.hash_unit b, j, seed], u
+    float bottom = m.lerp [m.hash_unit a, [j add 1], seed], [m.hash_unit b, [j add 1], seed], u
+    = m.lerp top, bottom, v sub 0.5
+]
+
+fn plasma [float x, float y] float [
+    float wave = noise [x mul 8.0], [y mul 10.0], 8, 137
+    float twist = noise [x mul 16.0], [y mul 26.0], 16, 91
+    float v = y add wave mul 0.09 add twist mul 0.02
+    float u = x add 0.35 mul v add 0.093 mul wave
+    float f = 0.88 mul wave add 0.30 mul twist
+    int n = 8
+    float amp = 0.84
+    while [n le 256] [
+        float k = n
+        f = f add amp mul noise [u mul k], [v mul k mul 1.75], n, [n add 43]
+        amp = amp mul 0.80
+        n = n mul 2
+    ]
+    float lanes = noise [x mul 4.0], [v mul 97.0], 4, 23
+    float grain = noise [x mul 256.0], [v mul 490.0], 256, 73
+    = m.exp [2.65 mul f add 1.05 mul lanes add 0.29 mul grain]
+]
+
+fn rgb [float r, float g, float b] int [
+    int red = [m.clamp r, 0.0, 255.0] as int
+    int green = [m.clamp g, 0.0, 255.0] as int
+    int blue = [m.clamp b, 0.0, 255.0] as int
+    = [red shl 16] bor [green shl 8] bor blue
+]
+
+# Fixed physical coordinates keep an annulus at the same texture row
+# when changing spin. Reserve 330 rows inside 6 rg for prograde orbits.
+pub fn disk_row [float r] float [
+    = 330.0 add 510.0 mul m.log [r div 6.0] div 1.791759469228055
+]
+
+# Normalize each annulus before orbiting the texture. Thus turbulence
+# redistributes the disk flux without systematically brightening a ring.
+# Each 32-bit texel holds samples on adjacent radial rows, in units of
+# 1/1024. Two adjacent reads supply a whole bilinear footprint.
+fn annulus [int j, ptr float values] int [
+    int i = 0
+    float total = 0.0
+    while [i lt 1024] [
+        values[i] = plasma [m.to_float i div 1024.0], [m.to_float [j sub 330] div 512.0]
+        total = total add values[i]
+        i = i add 1
+    ]
+    float norm = 65536.0 div total
+    int base = j mul 1024
+    i = 0
+    while [i lt 1024] [
+        # Periodic five-tap prefilter. Otherwise shear folds fine azimuthal
+        # noise into a visible lattice in the strongly foreshortened images.
+        float near = values[[i add 1023] band 1023] add values[[i add 1] band 1023]
+        float far = values[[i add 1022] band 1023] add values[[i add 2] band 1023]
+        float average = [6.0 mul values[i] add 4.0 mul near add far] mul norm
+        int value = [m.min 65535.0, [average add 0.5]] as int
+        texture[base add i] = value
+        i = i add 1
+    ]
+    = 0
+]
+
+# Smooth radially before packing adjacent rows. Keep the original row
+# until the next one is filtered, and clamp the first and last neighbors.
+fn filter_rows [] int [
+    int i = 0
+    int index = 0
+    int previous = 0
+    int current = 0
+    int filtered = 0
+    while [i lt 1024] [
+        index = i
+        previous = texture[i]
+        while [index lt 841 mul 1024] [
+            current = texture[index]
+            filtered = [previous add 2 mul current add texture[index add 1024] add 2] shr 2
+            texture[index] = filtered
+            if [index ge 1024] [
+                texture[index sub 1024] = texture[index sub 1024] bor [filtered shl 16]
+            ]
+            previous = current
+            index = index add 1024
+        ]
+        texture[index sub 1024] = texture[index sub 1024] bor [texture[index] shl 16]
+        i = i add 1
+    ]
+    = 0
+]
+
+# A periodic strip of star clouds with a dark, turbulent dust lane.
+# Build the expensive noise field only once, even during camera movement.
+fn cloud [float x, float y] float [
+    float large = noise [x mul 8.0], [y mul 3.0], 8, 123
+    float small = noise [x mul 32.0], [y mul 11.0], 32, 54
+    float z = y sub 0.5 add 0.24 mul large add 0.095 mul small
+    float f = 0.0
+    float weight = 1.0
+    int k = 16
+    while [k le 512] [
+        float n = k
+        f = f add weight mul noise [[x add 0.08 mul z] mul n], [[z add 0.13] mul n mul 0.24], k, [109 add k]
+        k = k mul 2
+        weight = weight mul 0.82
+    ]
+    float distance = y sub 0.5 add 0.07 mul large
+    float lane = z add 0.065 mul f
+    float shadow = 1.0 sub 0.83 mul m.exp [0.0 sub 460.0 mul lane mul lane]
+    = shadow mul m.exp [1.45 mul f add 1.05 mul small sub 19.0 mul distance mul distance]
+]
+
+fn sky_row [int j] int [
+    int i = 0
+    while [i lt 1024] [
+        dust[j mul 1024 add i] = cloud [m.to_float i div 1024.0], [m.to_float j div 256.0]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn prepare [] int [
+    texture = sys.alloc [1024 mul 842]
+    dust = sys.alloc [1024 mul 256]
+    palette = sys.alloc 65536
+    if [not texture or not palette or not dust] [ = 0 ]
+    ptr float values = sys.alloc 1024
+    if [not values] [ = 0 ]
+    int j = 0
+    while [j lt 842] [
+        annulus j, values
+        if [j lt 256] [ sky_row j ]
+        j = j add 1
+    ]
+    sys.free values
+    filter_rows []
+    # False-colour exposure curve, progressing from copper to hot ivory.
+    int k = 0
+    while [k lt 65536] [
+        float f = m.to_float k div 4096.0
+        float red = 255.0 mul [1.0 sub m.exp [0.0 sub 2.85 mul f]]
+        float green = 252.0 mul [1.0 sub m.exp [0.0 sub 1.22 mul f]]
+        float blue = 255.0 mul [1.0 sub m.exp [0.0 sub 0.45 mul f sub 0.075 mul f mul f]]
+        palette[k] = rgb red, green, blue
+        k = k add 1
+    ]
+    = 1
+]
+
+pub fn release [] int [
+    sys.free texture
+    texture = null
+    sys.free dust
+    dust = null
+    sys.free palette
+    palette = null
+    = 0
+]
+
+fn texel [float angle, int row, float mix] float [
+    # Bias angle to stay positive when converting to an integer.
+    float x = angle add 8192.0
+    int i = x as int
+    float t = x sub m.to_float i
+    int a = row add [i band 1023]
+    int b = row add [[i add 1] band 1023]
+    int p = texture[a]
+    int q = texture[b]
+    float c = m.lerp [m.to_float [p band 65535]], [m.to_float [q band 65535]], t
+    float d = m.lerp [m.to_float [[p shr 16] band 65535]], [m.to_float [[q shr 16] band 65535]], t
+    = m.lerp c, d, mix mul 0.0009765625
+]
+
+# Each feature follows a circular orbit. Cross-fade two generations of
+# features to keep differential rotation from winding them up indefinitely.
+pub fn emission [int row, float t, float angle, float travel, float phase] float [
+    # The simulated clock starts after the largest relative light delay.
+    int cycle = phase as int
+    float age = phase sub m.to_float cycle
+    float x = angle sub travel mul age add m.to_float [cycle band 7] mul 384.0
+    float a = texel x, row, t
+    float b = texel [x sub travel sub 384.0], row, t
+    = m.lerp b, a, [m.smoothstep age]
+]
+
+pub fn color [float value] int [
+    int i = [m.min [value mul 4096.0], 65535.0] as int
+    = palette[i]
+]
+
+# A synthetic celestial sphere sampled in the outgoing direction. Small
+# resolved star profiles make the lensing visible as arcs near the shadow.
+fn stars [float u, float v, float scale, int seed] float [
+    float x = u mul scale
+    float y = v mul scale
+    int i = x as int
+    int j = y as int
+    float mag = m.hash_unit i, j, seed
+    if [mag lt 0.68] [ = 0.0 ]
+    float dx = x sub m.to_float i sub 0.18 sub 0.64 mul m.hash_unit i, j, [seed add 1]
+    float dy = y sub m.to_float j sub 0.18 sub 0.64 mul m.hash_unit i, j, [seed add 2]
+    float d = [dx mul dx add dy mul dy] mul 680.0
+    if [d gt 22.0] [ = 0.0 ]
+    float power = mag mul mag
+    power = power mul power
+    power = power mul power
+    float core = 1.0 div [1.0 add d]
+    = power mul [core mul core add 0.050 div [1.0 add d mul 0.10] sub 0.017]
+]
+
+pub fn sky [float x, float y, float z, float opacity, bool preview] int [
+    # Rotate the sky independently of the disk. u wraps every 2 pi.
+    float longitude = m.atan2 [0.86 mul y add 0.510294 mul z], [0.0 sub x]
+    float latitude = 0.86 mul z sub 0.510294 mul y
+    float u = longitude add 3.14159265359
+    float v = latitude add 1.0
+    = sky_uv u, v, opacity, preview
+]
+
+pub bool coordinates = false
+pub fn grid [bool on] int [
+    coordinates = on
+    = 0
+]
+
+# Longitude every 15 degrees and equal-area rings in sin(latitude).
+pub fn coordinate_color [float u, float v] int [
+    float az = u mul 3.81971863420549
+    float height = v mul 8.0
+    float dx = m.fabs [az sub m.floor [az add 0.5]]
+    float dy = m.fabs [height sub m.floor [height add 0.5]]
+    float t = m.min dx, dy
+    int amount = [12.0 add 172.0 mul m.smoothstep [m.clamp [[0.025 sub t] mul 50.0], 0.0, 1.0]] as int
+    = amount mul 65793
+]
+
+pub fn sky_uv [float u, float v, float opacity, bool preview] int [
+    if [coordinates] [
+        int line = coordinate_color u, v
+        int part = [m.to_float [line band 255] mul opacity] as int
+        = part mul 65793
+    ]
+    float latitude = v sub 1.0
+    float haze = 0.0
+    float b = [latitude add 0.06] mul 900.0 add 128.0
+    if [b ge 0.0 and b lt 255.0] [
+        float a = u mul 977.84797036
+        int i = a as int
+        int j = b as int
+        float t = a sub m.to_float i
+        int p = j mul 1024 add [i band 1023]
+        int q = j mul 1024 add [[i add 1] band 1023]
+        float top = m.lerp dust[p], dust[q], t
+        float bottom = m.lerp dust[p add 1024], dust[q add 1024], t
+        haze = m.lerp top, bottom, [b sub m.to_float j]
+    ]
+    float s = 415.0 mul stars u, v, 63.02535746, 912
+    if [not preview] [
+        s = s add 265.0 mul stars u, v, 141.966209, 51
+        s = s add [126.0 add 88.0 mul haze] mul stars u, v, 318.309886, 819
+    ]
+    float r = 2.0 add 13.0 mul haze add 0.80 mul s
+    float g = 3.0 add 17.0 mul haze add 0.92 mul s
+    float blue = 6.0 add 28.0 mul haze add s
+    = rgb [opacity mul r], [opacity mul g], [opacity mul blue]
+]
+
+pub fn combine [int sky_color, float power] int [
+    int disk = color [m.max power, 0.0]
+    if [sky_color eq 0] [ = disk ]
+    if [disk eq 0] [ = sky_color ]
+    int r = m.clamp_int [[sky_color shr 16] add [disk shr 16]], 0, 255
+    int g = m.clamp_int [[[sky_color shr 8] band 255] add [[disk shr 8] band 255]], 0, 255
+    int b = m.clamp_int [[sky_color band 255] add [disk band 255]], 0, 255
+    = [r shl 16] bor [g shl 8] bor b
+]

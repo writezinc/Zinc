@@ -1,0 +1,35 @@
+fn lookup [str key] str [ = process.env key ]
+
+fn main [int argc, ptr str argv] int [
+    if [argc ne 3 or not str.eq argv[2], 'two words' or argv[3]] [ = 1 ]
+    if [not str.eq [lookup 'ZINC_NATIVE_SAMPLE'], 'one=two'] [ = 2 ]
+    if [lookup 'ZINC_NATIVE_SAMPLE_MISSING' or lookup ''] [ = 3 ]
+    if [not str.eq [lookup 'ZINC_NATIVE_SAMPLE_EMPTY'], ''] [ = 4 ]
+    str cwd = fs.cwd []
+    str root = argv[1]
+    if [not fs.mkdir root or fs.mkdir root] [ = 5 ]
+    if [not fs.chdir root] [ = 6 ]
+    str line = io.read_line []
+    if [not str.eq line, 'Zinc'] [ = 7 ]
+    if [not str.eq [io.read_line []], ''] [ = 8 ]
+    str full = io.read_line []
+    if [str.len full ne 4095 or str.at full, 4094 ne 97] [ = 20 ]
+    sys.free full
+    if [not str.eq [io.read_line []], 'Z'] [ = 21 ]
+    if [not str.eq [io.read_line []], 'last'] [ = 9 ]
+    if [io.read_line []] [ = 10 ]
+    if [not fs.write_text 'source', line] [ = 11 ]
+    if [not fs.copy 'source', 'source'] [ = 12 ]
+    if [not fs.copy 'source', 'copy'] [ = 13 ]
+    if [fs.copy 'missing', 'copy' or fs.read_text 'missing'] [ = 14 ]
+    str saved = io.read_text 'copy'
+    if [not str.eq saved, 'Zinc'] [ = 15 ]
+    if [not io.write_text 'copy', ''] [ = 16 ]
+    if [not str.eq [fs.read_text 'copy'], ''] [ = 17 ]
+    if [not fs.remove 'copy' or not fs.remove 'source'] [ = 18 ]
+    if [not fs.chdir cwd or not fs.rmdir root] [ = 19 ]
+    sys.free cwd
+    sys.free saved
+    sys.free line
+    = 42
+]

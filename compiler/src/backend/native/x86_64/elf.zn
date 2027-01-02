@@ -1,0 +1,111 @@
+# Standalone Linux ELF64 executables. Keep layout and relocation arithmetic
+# together. Offsets and virtual addresses must fit Zinc's signed int.
+fn native_elf_code_offset [int data_size] int [
+    # ELF header, RX PT_LOAD, optional RW PT_LOAD, RW PT_GNU_STACK.
+    if [data_size gt 0] [ = 232 ]
+    = 176
+]
+
+fn native_elf_data_offset [int code_size, int data_size] int [
+    int start = native_elf_code_offset data_size
+    if [code_size le 0 or code_size gt [2147483647 sub start sub 4095]] [ = 0 ]
+    int offset = [start add code_size add 4095] band [0 sub 4096]
+    if [data_size lt 0 or data_size gt [2147483647 sub 4194304 sub offset]] [ = 0 ]
+    = offset
+]
+
+fn native_elf_put_le [bytes image, int offset, int value, int width] int [
+    int i = 0
+    while [i lt width] [
+        int at = offset add i
+        if [bytes.set image, at, [value band 255] eq 0] [ = 0 ]
+        value = value shr 8
+        i = i add 1
+    ]
+    = 1
+]
+
+fn native_elf_segment [bytes image, int header, int flags, int offset, int size] int [
+    int address = 4194304 add offset
+    native_elf_put_le image, header, 1, 4
+    native_elf_put_le image, [header add 4], flags, 4
+    native_elf_put_le image, [header add 8], offset, 8
+    native_elf_put_le image, [header add 16], address, 8
+    native_elf_put_le image, [header add 24], address, 8
+    native_elf_put_le image, [header add 32], size, 8
+    native_elf_put_le image, [header add 40], size, 8
+    native_elf_put_le image, [header add 48], 4096, 8
+    = 1
+]
+
+fn native_elf_copy [bytes image, int offset, bytes source] int [
+    int size = bytes.len source
+    int i = 0
+    while [i lt size] [
+        bytes.set image, [offset add i], bytes.at source, i
+        i = i add 1
+    ]
+    = 1
+]
+
+fn native_elf_write_code_data [str output, bytes code, bytes data, int entry_offset] int [
+    int code_size = bytes.len code
+    int data_size = bytes.len data
+    int code_offset = native_elf_code_offset data_size
+    int data_offset = native_elf_data_offset code_size, data_size
+    if [not data_offset or entry_offset lt 0 or entry_offset ge code_size] [ = 0 ]
+    int file_size = code_offset add code_size
+    int headers = 2
+    if [data_size] [
+        file_size = data_offset add data_size
+        headers = 3
+    ]
+    bytes image = bytes.alloc file_size
+    if [not image] [ = 0 ]
+    bytes.set image, 0, 127
+    bytes.set image, 1, 69
+    bytes.set image, 2, 76
+    bytes.set image, 3, 70
+    bytes.set image, 4, 2
+    bytes.set image, 5, 1
+    bytes.set image, 6, 1
+    native_elf_put_le image, 16, 2, 2
+    native_elf_put_le image, 18, 62, 2
+    native_elf_put_le image, 20, 1, 4
+    int entry = 4194304 add code_offset add entry_offset
+    native_elf_put_le image, 24, entry, 8
+    native_elf_put_le image, 32, 64, 8
+    native_elf_put_le image, 52, 64, 2
+    native_elf_put_le image, 54, 56, 2
+    native_elf_put_le image, 56, headers, 2
+    native_elf_segment image, 64, 5, 0, [code_offset add code_size]
+    if [data_size] [ native_elf_segment image, 120, 6, data_offset, data_size ]
+    int stack = code_offset sub 56
+    native_elf_put_le image, stack, 1685382481, 4
+    native_elf_put_le image, [stack add 4], 6, 4
+    native_elf_put_le image, [stack add 48], 16, 8
+    native_elf_copy image, code_offset, code
+    native_elf_copy image, data_offset, data
+    int wrote = fs.write_bytes output, image
+    bytes.free image
+    = wrote
+]
+
+fn native_elf_write_code [str output, bytes code, int entry_offset] int [
+    = native_elf_write_code_data output, code, null, entry_offset
+]
+
+fn native_elf_write_return_code [str output, int status] int [
+    bytes code = bytes.alloc 12
+    if [not code] [ = 0 ]
+    # mov eax, 60; mov edi, status; syscall
+    bytes.set code, 0, 184
+    bytes.set code, 1, 60
+    bytes.set code, 5, 191
+    bytes.set code, 6, [status band 255]
+    bytes.set code, 10, 15
+    bytes.set code, 11, 5
+    int wrote = native_elf_write_code output, code, 0
+    bytes.free code
+    = wrote
+]

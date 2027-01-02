@@ -1,0 +1,109 @@
+# zinc-math: floating point math from the C library, fast pseudo-random numbers and
+# smooth value noise. Angles are in radians.
+link 'm'
+
+pub extern fn sqrt [float x] float
+pub extern fn sin [float x] float
+pub extern fn cos [float x] float
+pub extern fn tan [float x] float
+pub extern fn atan2 [float y, float x] float
+pub extern fn floor [float x] float
+pub extern fn ceil [float x] float
+pub extern fn fabs [float x] float
+pub extern fn pow [float x, float y] float
+pub extern fn exp [float x] float
+pub extern fn log [float x] float
+
+pub float pi = 3.14159265
+
+pub fn to_float [int value] float [
+    float f = value
+    = f
+]
+
+# Largest int not above x.
+pub fn floor_int [float x] int [
+    float f = floor x
+    = f as int
+]
+
+pub fn clamp [float x, float lo, float hi] float [
+    if [x lt lo] [ = lo ]
+    if [x gt hi] [ = hi ]
+    = x
+]
+
+pub fn clamp_int [int x, int lo, int hi] int [
+    if [x lt lo] [ = lo ]
+    if [x gt hi] [ = hi ]
+    = x
+]
+
+pub fn min [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+
+pub fn max [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+
+pub fn lerp [float a, float b, float t] float [ = a add [b sub a] mul t ]
+
+pub fn smoothstep [float t] float [ = t mul t mul [3.0 sub 2.0 mul t] ]
+
+# ---- Random numbers (xorshift32) -----------------------------------------------------------
+int g_rng = 2463534
+
+pub fn seed [int value] int [
+    g_rng = value
+    if [g_rng eq 0] [ g_rng = 1 ]
+    = 0
+]
+
+# A non-negative pseudo-random int.
+pub fn rand [] int [
+    int x = g_rng
+    x = x bxor [x shl 13]
+    x = x bxor [[x shr 17] band 32767]
+    x = x bxor [x shl 5]
+    g_rng = x
+    = x band 2147483647
+]
+
+# A pseudo-random float in [0, 1).
+pub fn rand_unit [] float [
+    float r = rand [] band 16777215
+    = r div 16777216.0
+]
+
+# ---- Hashes and noise ---------------------------------------------------------------------
+# A well mixed non-negative hash of three ints; the same inputs always give the same result.
+pub fn hash3 [int x, int y, int z] int [
+    int h = x mul 374761393 add y mul 668265263 add z mul 1274126177
+    h = [h bxor [[h shr 13] band 524287]] mul 1274126177
+    h = h bxor [[h shr 16] band 65535]
+    = h band 2147483647
+]
+
+# hash3 scaled to [0, 1).
+pub fn hash_unit [int x, int y, int z] float [
+    float h = hash3 x, y, z band 16777215
+    = h div 16777216.0
+]
+
+# Smooth 2D value noise in [0, 1]. Larger cell sizes give broader features.
+pub fn noise2 [float x, float z, float cell, int seed] float [
+    float sx = x div cell
+    float sz = z div cell
+    int ix = floor_int sx
+    int iz = floor_int sz
+    float fx = smoothstep [sx sub to_float ix]
+    float fz = smoothstep [sz sub to_float iz]
+    float a = hash_unit ix, iz, seed
+    float b = hash_unit [ix add 1], iz, seed
+    float c = hash_unit ix, [iz add 1], seed
+    float d = hash_unit [ix add 1], [iz add 1], seed
+    = lerp [lerp a, b, fx], [lerp c, d, fx], fz
+]

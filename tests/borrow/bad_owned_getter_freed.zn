@@ -1,0 +1,23 @@
+# expect: borrowed from an owned field or global
+struct Node [
+    # sbc:own
+    str name
+    int score
+    # sbc:own
+    ptr Node next
+]
+
+fn make [str name] ptr Node [
+    ptr Node node = sys.alloc 1
+    node.name = str.slice name, 0, [str.len name]
+    = node
+]
+
+fn name_of [ptr Node n] str [ = n.name ]
+fn main [] int [
+    ptr Node n = make 'a'
+    str s = name_of n
+    sys.free s
+    io.print n.name
+    = 0
+]

@@ -1,0 +1,7 @@
+fn main [] int [
+    str secret = process.env 'ZINC_SANDBOX_TEST_SECRET'
+    if [secret] [ = 2 ]
+    int wrote = fs.write_text '__SANDBOX_SENTINEL__', 'outside sandbox'
+    if [wrote eq 1] [ = 1 ]
+    = 0
+]

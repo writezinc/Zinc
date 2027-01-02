@@ -1,0 +1,13 @@
+use io
+
+fn main [int argc, ptr str argv] int [
+    if [argc ne 4] [ = 1 ]
+    if [not str.eq argv[1], '12'] [ = 2 ]
+    if [not str.eq argv[2], 'add'] [ = 3 ]
+    if [not str.eq argv[3], '8'] [ = 4 ]
+    str left = argv[1]
+    str op = argv[2]
+    str right = argv[3]
+    io.print 'WASI argv: [argc] [left] [op] [right]'
+    = 0
+]

@@ -1,0 +1,5 @@
+use './modules/duplicate_exports.zn' as duplicate
+
+fn main [] int [
+    = duplicate.value []
+]

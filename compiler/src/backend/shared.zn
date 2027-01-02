@@ -1,0 +1,113 @@
+# Shared text buffering and external signature lookup for code generators.
+struct BackendChunk [
+    str text
+    int length
+    ptr BackendChunk next
+]
+ptr BackendChunk g_backend_first = null
+ptr BackendChunk g_backend_last = null
+int g_backend_length = 0
+# String literals are declared after the code, so they collect in a list of
+# their own until the module is finished.
+ptr BackendChunk g_literal_first = null
+ptr BackendChunk g_literal_last = null
+
+# Makes appending go to the other list. Calling it again switches back.
+fn backend_swap_chunks [] int [
+    ptr BackendChunk first = g_backend_first
+    ptr BackendChunk last = g_backend_last
+    g_backend_first = g_literal_first
+    g_backend_last = g_literal_last
+    g_literal_first = first
+    g_literal_last = last
+    = 0
+]
+
+# Puts the literals at the end of the output.
+fn backend_splice_literals [] int [
+    if [not g_literal_first] [ = 0 ]
+    if [g_backend_last] [ g_backend_last.next = g_literal_first ]
+    else [ g_backend_first = g_literal_first ]
+    g_backend_last = g_literal_last
+    g_literal_first = null
+    g_literal_last = null
+    = 0
+]
+
+fn backend_clear_chunks [] int [
+    backend_splice_literals []
+    ptr BackendChunk chunk = g_backend_first
+    while [chunk] [
+        ptr BackendChunk next = chunk.next
+        sys.free chunk.text
+        sys.free chunk
+        chunk = next
+    ]
+    g_backend_first = null
+    g_backend_last = null
+    g_backend_length = 0
+    = 0
+]
+
+fn backend_append_chunk [str text] int [
+    if [g_fatal_error] [ = 0 ]
+    int length = str.len text
+    if [length gt 2147483647 sub g_backend_length] [ = fatal 'backend output exceeds size limit' ]
+    ptr BackendChunk chunk = sys.alloc 1
+    if [not chunk] [ = fatal 'cannot allocate backend output chunk' ]
+    str copy = str.slice text, 0, length
+    if [not copy] [ sys.free chunk
+        = fatal 'cannot allocate backend output text' ]
+    chunk[0] = BackendChunk [copy, length, null]
+    if [g_backend_last] [ g_backend_last.next = chunk ]
+    else [ g_backend_first = chunk ]
+    g_backend_last = chunk
+    g_backend_length = g_backend_length add length
+    = 1
+]
+
+fn backend_join_chunks [] str [
+    bytes output = bytes.alloc g_backend_length
+    if [not output] [
+        backend_clear_chunks []
+        fatal 'cannot allocate backend output buffer'
+        = ''
+    ]
+    int at = 0
+    ptr BackendChunk chunk = g_backend_first
+    while [chunk and not g_fatal_error] [
+        bytes input = bytes.from_str chunk.text
+        if [not input] [ fatal 'cannot read backend output chunk'
+            break ]
+        int i = 0
+        while [i lt chunk.length] [
+            bytes.set output, at, bytes.at input, i
+            at = at add 1
+            i = i add 1
+        ]
+        bytes.free input
+        chunk = chunk.next
+    ]
+    str result = ''
+    if [not g_fatal_error] [ result = bytes.to_str output ]
+    bytes.free output
+    backend_clear_chunks []
+    if [not result] [ fatal 'cannot finish backend output' ]
+    = result
+]
+
+fn extern_abi_at [str list, int wanted] str [
+    int n = str.len list
+    int field = 0
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at list, i eq 44] [
+            if [field eq wanted] [ = str.slice list, start, i ]
+            field = field add 1
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    = 'i32'
+]

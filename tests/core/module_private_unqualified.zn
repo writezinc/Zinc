@@ -1,0 +1,5 @@
+use './modules/math.zn'
+
+fn main [] int [
+    = private_value []
+]

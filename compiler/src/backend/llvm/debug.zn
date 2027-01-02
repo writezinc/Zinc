@@ -1,0 +1,266 @@
+# Debug information for `zinc -g`: line numbers, functions under their source
+# names, and variables and struct fields a debugger can print.
+
+fn llvm_debug_node [str body] str [
+    str id = str.concat '!', int.str g_llvm_dbg_next
+    g_llvm_dbg_next = g_llvm_dbg_next add 1
+    llvm_debug_define id, body
+    = id
+]
+
+# Reserves a node whose body needs its own id, as a struct's members do.
+fn llvm_debug_reserve [] str [
+    str id = str.concat '!', int.str g_llvm_dbg_next
+    g_llvm_dbg_next = g_llvm_dbg_next add 1
+    = id
+]
+
+fn llvm_debug_define [str id, str body] int [
+    str line = str.concat [str.concat id, ' = '], body
+    g_llvm_dbg_meta = backend_append_buffer g_llvm_dbg_meta, line
+    g_llvm_dbg_meta = backend_append_buffer g_llvm_dbg_meta, g_newline
+    = 0
+]
+
+# "text" as LLVM writes a string, with `.` for the `$` of a module symbol.
+fn llvm_debug_quote [str text] str [
+    str quote = str.chr 34
+    str out = quote
+    int i = 0
+    while [i lt str.len text] [
+        int c = str.at text, i
+        if [c eq 34] [ out = str.concat out, [str.concat [str.chr 92], '22'] ]
+        else [
+            if [c eq 92] [ out = str.concat out, [str.concat [str.chr 92], '5C'] ]
+            else [
+                if [c eq 36] [ out = str.concat out, '.' ]
+                else [ out = str.concat out, str.slice text, i, [i add 1] ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = str.concat out, quote
+]
+
+fn llvm_debug_file [str instance] str [
+    # A copy of a generic module is still that file.
+    str path = module_file instance
+    str known = map_get g_llvm_dbg_files, path
+    if [str.len known] [ = known ]
+    int cut = str.len path sub 1
+    while [cut ge 0 and str.at path, cut ne 47] [ cut = cut sub 1 ]
+    str folder = '.'
+    if [cut gt 0] [ folder = str.slice path, 0, cut ]
+    str text = str.concat '!DIFile(filename: ', llvm_debug_quote str.slice path, [cut add 1], [str.len path]
+    text = str.concat text, ', directory: '
+    text = str.concat text, llvm_debug_quote folder
+    str id = llvm_debug_node [str.concat text, ')']
+    g_llvm_dbg_files = map_put g_llvm_dbg_files, path, id
+    = id
+]
+
+fn llvm_debug_begin_module [] int [
+    # !0 is the compile unit, written last, when its globals are known.
+    g_llvm_dbg_next = 1
+    g_llvm_dbg_meta = str.slice '', 0, 0
+    g_llvm_dbg_files = map_new []
+    g_llvm_dbg_types = map_new []
+    g_llvm_dbg_globals = ''
+    = 0
+]
+
+fn llvm_debug_finish_module [] int [
+    str file = llvm_debug_file g_module_entry_path
+    str unit = str.concat '!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: ', file
+    unit = str.concat unit, ', producer: "zinc", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug'
+    if [str.len g_llvm_dbg_globals] [
+        str list = llvm_debug_node [str.concat [str.concat '!{', g_llvm_dbg_globals], '}']
+        unit = str.concat [str.concat unit, ', globals: '], list
+    ]
+    str dwarf = llvm_debug_node '!{i32 7, !"Dwarf Version", i32 5}'
+    str version = llvm_debug_node '!{i32 2, !"Debug Info Version", i32 3}'
+    backend_emit_line 'declare void @llvm.dbg.declare(metadata, metadata, metadata)'
+    backend_emit_line '!llvm.dbg.cu = !{!0}'
+    backend_emit_line str.concat [str.concat [str.concat [str.concat '!llvm.module.flags = !{', dwarf], ', '], version], '}'
+    backend_emit_line str.concat unit, ')'
+    backend_append_chunk g_llvm_dbg_meta
+    = 0
+]
+
+# Bytes a value of this type takes in memory, and the multiple it starts on.
+fn llvm_debug_size [str typ] int [
+    if [str.eq typ, 'bool'] [ = 1 ]
+    if [str.eq typ, 'int' or str.eq typ, 'char' or str.eq typ, 'f32'] [ = 4 ]
+    if [str.starts typ, 'arr '] [
+        int each = llvm_debug_size array_elem_type typ
+        = each mul [ir_parse_count_text array_count_text typ]
+    ]
+    if [is_struct_type typ] [
+        int offset = 0
+        int widest = 1
+        int i = 0
+        while [i lt ir_parse_count_text [map_get g_struct_counts, typ]] [
+            str field = llvm_debug_field_type typ, i
+            int align = llvm_debug_align field
+            if [align gt widest] [ widest = align ]
+            offset = llvm_debug_round offset, align
+            offset = offset add llvm_debug_size field
+            i = i add 1
+        ]
+        = llvm_debug_round offset, widest
+    ]
+    = 8
+]
+
+fn llvm_debug_align [str typ] int [
+    if [str.starts typ, 'arr '] [ = llvm_debug_align array_elem_type typ ]
+    if [is_struct_type typ] [
+        int widest = 1
+        int i = 0
+        while [i lt ir_parse_count_text [map_get g_struct_counts, typ]] [
+            int align = llvm_debug_align [llvm_debug_field_type typ, i]
+            if [align gt widest] [ widest = align ]
+            i = i add 1
+        ]
+        = widest
+    ]
+    = llvm_debug_size typ
+]
+
+fn llvm_debug_round [int value, int step] int [
+    int steps = [value add step sub 1] div step
+    = steps mul step
+]
+
+fn llvm_debug_field_name [str name, int index] str [
+    = map_get g_struct_field_names, struct_index_key name, index
+]
+
+fn llvm_debug_field_type [str name, int index] str [
+    = map_get g_struct_types, struct_key name, [llvm_debug_field_name name, index]
+]
+
+fn llvm_debug_basic [str name, int bits, str encoding] str [
+    str text = str.concat '!DIBasicType(name: ', llvm_debug_quote name
+    text = str.concat [str.concat text, ', size: '], int.str bits
+    text = str.concat [str.concat text, ', encoding: '], encoding
+    = llvm_debug_node [str.concat text, ')']
+]
+
+fn llvm_debug_pointer [str base] str [
+    str text = str.concat '!DIDerivedType(tag: DW_TAG_pointer_type, baseType: ', base
+    = llvm_debug_node [str.concat text, ', size: 64)']
+]
+
+# The node describing a Zinc type, made once.
+fn llvm_debug_type [str typ] str [
+    str known = map_get g_llvm_dbg_types, typ
+    if [str.len known] [ = known ]
+    str id = ''
+    if [str.eq typ, 'int'] [ id = llvm_debug_basic 'int', 32, 'DW_ATE_signed' ]
+    if [str.eq typ, 'char'] [ id = llvm_debug_basic 'char', 32, 'DW_ATE_signed' ]
+    if [str.eq typ, 'bool'] [ id = llvm_debug_basic 'bool', 8, 'DW_ATE_boolean' ]
+    if [str.eq typ, 'long'] [ id = llvm_debug_basic 'long', 64, 'DW_ATE_signed' ]
+    if [str.eq typ, 'float'] [ id = llvm_debug_basic 'float', 64, 'DW_ATE_float' ]
+    if [str.eq typ, 'f32'] [ id = llvm_debug_basic 'f32', 32, 'DW_ATE_float' ]
+    # A pointer to char, so that a debugger shows the text.
+    if [str.eq typ, 'str'] [ id = llvm_debug_pointer llvm_debug_basic 'char', 8, 'DW_ATE_signed_char' ]
+    if [str.starts typ, 'ptr '] [
+        id = llvm_debug_pointer llvm_debug_type str.slice typ, 4, [str.len typ]
+    ]
+    if [str.starts typ, 'arr '] [
+        str count = array_count_text typ
+        str text = str.concat '!DICompositeType(tag: DW_TAG_array_type, baseType: ', llvm_debug_type array_elem_type typ
+        text = str.concat [str.concat text, ', size: '], int.str [[llvm_debug_size typ] mul 8]
+        text = str.concat [str.concat text, ', elements: !{!DISubrange(count: '], count
+        id = llvm_debug_node [str.concat text, ')})']
+    ]
+    if [str.eq id, '' and is_struct_type typ] [ = llvm_debug_struct typ ]
+    if [str.eq id, ''] [ id = llvm_debug_pointer 'null' ]
+    g_llvm_dbg_types = map_put g_llvm_dbg_types, typ, id
+    = id
+]
+
+fn llvm_debug_struct [str typ] str [
+    str id = llvm_debug_reserve []
+    # Recorded first, for a struct that holds a pointer to itself.
+    g_llvm_dbg_types = map_put g_llvm_dbg_types, typ, id
+    str members = ''
+    int offset = 0
+    int i = 0
+    while [i lt ir_parse_count_text [map_get g_struct_counts, typ]] [
+        str field = llvm_debug_field_type typ, i
+        int size = llvm_debug_size field
+        offset = llvm_debug_round offset, [llvm_debug_align field]
+        str text = str.concat '!DIDerivedType(tag: DW_TAG_member, name: ', llvm_debug_quote llvm_debug_field_name typ, i
+        text = str.concat [str.concat text, ', scope: '], id
+        text = str.concat [str.concat text, ', baseType: '], llvm_debug_type field
+        text = str.concat [str.concat text, ', size: '], int.str [size mul 8]
+        text = str.concat [str.concat text, ', offset: '], int.str [offset mul 8]
+        str member = llvm_debug_node [str.concat text, ')']
+        if [i gt 0] [ members = str.concat members, ', ' ]
+        members = str.concat members, member
+        offset = offset add size
+        i = i add 1
+    ]
+    str body = str.concat 'distinct !DICompositeType(tag: DW_TAG_structure_type, name: ', llvm_debug_quote typ
+    body = str.concat [str.concat body, ', size: '], int.str [[llvm_debug_size typ] mul 8]
+    body = str.concat [str.concat body, ', elements: !{'], members
+    llvm_debug_define id, [str.concat body, '})']
+    = id
+]
+
+# The text after `define ...(...)` that ties a function to its lines.
+fn llvm_debug_function [str name] str [
+    str file = llvm_debug_file g_llvm_dbg_path
+    str at = int.str g_llvm_dbg_function_line
+    str kind = llvm_debug_node '!DISubroutineType(types: !{})'
+    str text = str.concat 'distinct !DISubprogram(name: ', llvm_debug_quote name
+    text = str.concat [str.concat text, ', scope: '], file
+    text = str.concat [str.concat text, ', file: '], file
+    text = str.concat [str.concat text, ', line: '], at
+    text = str.concat [str.concat text, ', type: '], kind
+    text = str.concat [str.concat text, ', scopeLine: '], at
+    text = str.concat text, ', spFlags: DISPFlagDefinition, unit: !0)'
+    g_llvm_dbg_scope = llvm_debug_node text
+    g_llvm_dbg_line = 0
+    = str.concat ' !dbg ', g_llvm_dbg_scope
+]
+
+fn llvm_debug_location [int line] str [
+    str text = str.concat ', !dbg !DILocation(line: ', int.str line
+    text = str.concat [str.concat text, ', scope: '], g_llvm_dbg_scope
+    = str.concat text, ')'
+]
+
+# After the slot of a named variable: where a debugger finds it.
+fn llvm_debug_declare [str slot, str typ, int line] int [
+    str name = map_get g_dbg_locals, slot
+    if [str.eq name, ''] [ = 0 ]
+    str text = str.concat '!DILocalVariable(name: ', llvm_debug_quote name
+    str argument = map_get g_dbg_params, slot
+    if [str.len argument] [ text = str.concat [str.concat text, ', arg: '], argument ]
+    text = str.concat [str.concat text, ', scope: '], g_llvm_dbg_scope
+    text = str.concat [str.concat text, ', file: '], llvm_debug_file g_llvm_dbg_path
+    text = str.concat [str.concat text, ', line: '], int.str line
+    text = str.concat [str.concat text, ', type: '], llvm_debug_type typ
+    str variable = llvm_debug_node [str.concat text, ')']
+    str call = str.concat '  call void @llvm.dbg.declare(metadata ptr ', backend_operand slot
+    call = str.concat [str.concat call, ', metadata '], variable
+    call = str.concat call, ', metadata !DIExpression())'
+    = backend_emit_line [str.concat call, llvm_debug_location line]
+]
+
+# What follows a global's value, so that a debugger can print it.
+fn llvm_debug_global [str name, str typ] str [
+    str text = str.concat 'distinct !DIGlobalVariable(name: ', llvm_debug_quote name
+    text = str.concat text, ', scope: !0, file: '
+    text = str.concat text, llvm_debug_file g_module_entry_path
+    text = str.concat [str.concat text, ', type: '], llvm_debug_type typ
+    str variable = llvm_debug_node [str.concat text, ', isLocal: false, isDefinition: true)']
+    str pair = str.concat '!DIGlobalVariableExpression(var: ', variable
+    str id = llvm_debug_node [str.concat pair, ', expr: !DIExpression())']
+    if [str.len g_llvm_dbg_globals] [ g_llvm_dbg_globals = str.concat g_llvm_dbg_globals, ', ' ]
+    g_llvm_dbg_globals = str.concat g_llvm_dbg_globals, id
+    = str.concat ', !dbg ', id
+]

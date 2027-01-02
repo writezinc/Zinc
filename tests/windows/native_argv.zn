@@ -1,0 +1,14 @@
+use process
+fn main [int argc, ptr str argv] int [
+    if [argc eq 4] [
+        if [not str.eq argv[1], 'Сайн байна уу'] [ = 1 ]
+        if [not str.eq argv[2], '東京🍎'] [ = 2 ]
+        if [not str.eq argv[3], 'say "зэс"'] [ = 3 ]
+        = 42
+    ]
+    if [argc ne 2] [ = 4 ]
+    if [not str.eq argv[1], 'Зэс 🌱'] [ = 5 ]
+    int code = process.exec argv[0], 'Сайн байна уу\n東京🍎\nsay "зэс"'
+    if [code ne 42] [ = 6 ]
+    = 0
+]

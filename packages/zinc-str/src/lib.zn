@@ -1,0 +1,307 @@
+# String utilities: search, replace, split/join, case, padding, parsing and a builder.
+
+# ---- Builder ----------------------------------------------------------------
+# Appends go into a small chunk; full chunks are kept in a list and joined
+# pairwise at the end, so building a long string is not quadratic.
+pub struct Builder [
+    ptr str chunks
+    int count
+    int capacity
+    str current
+]
+
+int CHUNK = 512
+
+pub fn builder [] ptr Builder [
+    ptr Builder b = sys.alloc 1
+    if [not b] [ = null ]
+    ptr str chunks = sys.alloc 16
+    if [not chunks] [
+        sys.free b
+        = null
+    ]
+    b[0] = Builder [chunks, 0, 16, '']
+    = b
+]
+
+fn flush [ptr Builder b] int [
+    if [str.len b[0].current eq 0] [ = 0 ]
+    if [b[0].count ge b[0].capacity] [
+        int grown = b[0].capacity mul 2
+        b[0].chunks = sys.realloc b[0].chunks, grown
+        b[0].capacity = grown
+    ]
+    ptr str chunks = b[0].chunks
+    chunks[b[0].count] = b[0].current
+    b[0].count = b[0].count add 1
+    b[0].current = ''
+    = 0
+]
+
+pub fn add [ptr Builder b, str text] int [
+    b[0].current = str.concat b[0].current, text
+    if [str.len b[0].current ge CHUNK] [ flush b ]
+    = 0
+]
+
+pub fn add_int [ptr Builder b, int value] int [
+    str text = int.str value
+    = add b, text
+]
+
+# Returns the text so far. The builder stays usable.
+pub fn build [ptr Builder b] str [
+    flush b
+    ptr str chunks = b[0].chunks
+    int n = b[0].count
+    if [n eq 0] [ = '' ]
+    while [n gt 1] [
+        int i = 0
+        int out = 0
+        while [i lt n] [
+            if [i add 1 lt n] [
+                chunks[out] = str.concat chunks[i], chunks[i add 1]
+            ]
+            else [ chunks[out] = chunks[i] ]
+            out = out add 1
+            i = i add 2
+        ]
+        n = out
+    ]
+    b[0].count = 1
+    = chunks[0]
+]
+
+pub fn close [ptr Builder b] int [
+    if [b] [
+        sys.free b[0].chunks
+        sys.free b
+    ]
+    = 0
+]
+
+# ---- Search -------------------------------------------------------------------
+fn matches_at [str text, str needle, int pos] bool [
+    int m = str.len needle
+    int i = 0
+    while [i lt m] [
+        if [str.at text, [pos add i] ne str.at needle, i] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# Index of needle at or after start, or -1.
+pub fn find_from [str text, str needle, int start] int [
+    int n = str.len text
+    int m = str.len needle
+    if [start lt 0] [ start = 0 ]
+    int i = start
+    while [i add m le n] [
+        if [matches_at text, needle, i] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+pub fn find [str text, str needle] int [
+    = find_from text, needle, 0
+]
+
+pub fn find_last [str text, str needle] int [
+    int n = str.len text
+    int m = str.len needle
+    int i = n sub m
+    while [i ge 0] [
+        if [matches_at text, needle, i] [ = i ]
+        i = i sub 1
+    ]
+    = 0 sub 1
+]
+
+pub fn contains [str text, str needle] bool [
+    int at = find text, needle
+    = at ge 0
+]
+
+pub fn ends [str text, str suffix] bool [
+    int n = str.len text
+    int m = str.len suffix
+    if [m gt n] [ = false ]
+    = matches_at text, suffix, [n sub m]
+]
+
+pub fn count [str text, str needle] int [
+    int m = str.len needle
+    if [m eq 0] [ = 0 ]
+    int total = 0
+    int at = find text, needle
+    while [at ge 0] [
+        total = total add 1
+        at = find_from text, needle, [at add m]
+    ]
+    = total
+]
+
+# ---- Transform ----------------------------------------------------------------
+# Replaces every non-overlapping occurrence. An empty `old` returns text unchanged.
+pub fn replace [str text, str old, str replacement] str [
+    int m = str.len old
+    if [m eq 0] [ = text ]
+    ptr Builder b = builder []
+    int pos = 0
+    int at = find text, old
+    while [at ge 0] [
+        str head = str.slice text, pos, at
+        add b, head
+        add b, replacement
+        pos = at add m
+        at = find_from text, old, pos
+    ]
+    str tail = str.slice text, pos, [str.len text]
+    add b, tail
+    str out = build b
+    close b
+    = out
+]
+
+pub fn repeat [str text, int times] str [
+    ptr Builder b = builder []
+    int i = 0
+    while [i lt times] [
+        add b, text
+        i = i add 1
+    ]
+    str out = build b
+    close b
+    = out
+]
+
+fn map_case [str text, int low, int high, int shift] str [
+    ptr Builder b = builder []
+    int n = str.len text
+    int i = 0
+    while [i lt n] [
+        int c = str.at text, i
+        if [c ge low and c le high] [ c = c add shift ]
+        str one = str.chr c
+        add b, one
+        i = i add 1
+    ]
+    str out = build b
+    close b
+    = out
+]
+
+# ASCII only; other bytes are unchanged.
+pub fn upper [str text] str [ = map_case text, 97, 122, [0 sub 32] ]
+pub fn lower [str text] str [ = map_case text, 65, 90, 32 ]
+
+# Pads with `fill` (normally one character) until the text is `width` bytes.
+pub fn pad_left [str text, int width, str fill] str [
+    int missing = width sub str.len text
+    if [missing le 0 or str.len fill eq 0] [ = text ]
+    str pad = repeat fill, missing
+    pad = str.slice pad, 0, missing
+    = str.concat pad, text
+]
+
+pub fn pad_right [str text, int width, str fill] str [
+    int missing = width sub str.len text
+    if [missing le 0 or str.len fill eq 0] [ = text ]
+    str pad = repeat fill, missing
+    pad = str.slice pad, 0, missing
+    = str.concat text, pad
+]
+
+# ---- Split and join -----------------------------------------------------------
+pub struct Parts [
+    ptr str items
+    pub int count
+]
+
+# Splits on every separator; `a,,b` gives three parts. An empty separator gives one part.
+pub fn split [str text, str sep] Parts [
+    int m = str.len sep
+    int total = 1
+    if [m gt 0] [ total = total add count text, sep ]
+    ptr str items = sys.alloc total
+    if [m eq 0] [
+        items[0] = text
+        = Parts [items, 1]
+    ]
+    int pos = 0
+    int index = 0
+    int at = find text, sep
+    while [at ge 0] [
+        items[index] = str.slice text, pos, at
+        index = index add 1
+        pos = at add m
+        at = find_from text, sep, pos
+    ]
+    items[index] = str.slice text, pos, [str.len text]
+    = Parts [items, total]
+]
+
+pub fn part [Parts parts, int index] str [
+    if [index lt 0 or index ge parts.count] [ = '' ]
+    ptr str items = parts.items
+    = items[index]
+]
+
+pub fn join [Parts parts, str sep] str [
+    ptr Builder b = builder []
+    ptr str items = parts.items
+    int i = 0
+    while [i lt parts.count] [
+        if [i gt 0] [ add b, sep ]
+        add b, items[i]
+        i = i add 1
+    ]
+    str out = build b
+    close b
+    = out
+]
+
+pub fn free_parts [Parts parts] int [
+    sys.free parts.items
+    = 0
+]
+
+# ---- Parsing ------------------------------------------------------------------
+pub struct Int [
+    pub bool ok
+    pub int value
+]
+
+# Parses an optionally signed decimal int; rejects empty input, other characters
+# and values outside -2147483648..2147483647.
+pub fn to_int [str text] Int [
+    int n = str.len text
+    int i = 0
+    bool negative = false
+    if [n gt 0] [
+        int first = str.at text, 0
+        if [first eq 45 or first eq 43] [
+            negative = first eq 45
+            i = 1
+        ]
+    ]
+    if [i ge n] [ = Int [false, 0] ]
+    # Accumulate as a negative number so the minimum value fits.
+    int value = 0
+    while [i lt n] [
+        int c = str.at text, i
+        if [c lt 48 or c gt 57] [ = Int [false, 0] ]
+        int digit = c sub 48
+        int limit = 0 sub 214748364
+        if [value lt limit] [ = Int [false, 0] ]
+        if [value eq limit and digit gt 8] [ = Int [false, 0] ]
+        value = value mul 10 sub digit
+        i = i add 1
+    ]
+    if [negative] [ = Int [true, value] ]
+    int max_neg = 0 sub 2147483647
+    if [value lt max_neg] [ = Int [false, 0] ]
+    = Int [true, 0 sub value]
+]

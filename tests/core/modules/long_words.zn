@@ -1,0 +1,3 @@
+pub str list_start = 'a
+[ b'
+pub fn after [int x] int [ = x add 1 ]

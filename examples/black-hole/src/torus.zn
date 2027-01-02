@@ -1,0 +1,160 @@
+# Constant-specific-angular-momentum equilibrium, Komissarov (2006)
+# eqs. 29-32. G=c=M=1. A purely toroidal field has b^2=2 p_m.
+use 'zinc-math' as m
+
+pub int mode = 0
+pub int band = 0
+pub fn select_band [int value] int [
+    band = value
+    = 0
+]
+pub bool tracing = false
+pub bool shifts = true
+float spin = 0.0
+float ell = 0.0
+float surface = 0.0
+float gas = 0.0
+float magnetic = 0.0
+float central = 0.0
+
+pub struct Cell [
+    pub float density
+    pub float pressure
+    pub float field2
+    pub float omega
+    pub float ut
+    pub float temperature
+]
+
+fn equator [float r] float [
+    float delta = r mul r sub 2.0 mul r add spin mul spin
+    float d = spin sub ell
+    float norm = r mul r add spin mul spin sub ell mul ell add 2.0 mul d mul d div r
+    = 0.5 mul m.log [delta div norm]
+]
+
+pub fn configure [float a, int model] int [
+    mode = model
+    spin = a
+    float rc = 16.0
+    ell = [256.0 sub 8.0 mul a add a mul a] div [56.0 add a]
+    surface = equator 30.0
+    float total = [surface sub equator rc] mul 0.25
+    float ratio = 0.0
+    if [mode eq 2] [ ratio = 0.1 ]
+    if [mode eq 3] [ ratio = 1.0 ]
+    gas = total div [1.0 add ratio]
+    magnetic = ratio mul gas div [m.pow [224.0 add a mul a], [1.0 div 3.0]]
+    central = total
+    = 0
+]
+
+pub fn cell [float r, float z] Cell [
+    Cell vacuum = Cell [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if [r lt 8.0 or r ge 30.0 or m.fabs z ge 0.75] [ = vacuum ]
+    float s2 = 1.0 sub z mul z
+    float aa = spin mul spin
+    float f = 2.0 mul r div [r mul r add aa mul z mul z]
+    float tt = f sub 1.0
+    float tp = 0.0 sub spin mul f mul s2
+    float pp = [r mul r add aa] mul s2 sub spin mul tp mul s2
+    float det = [r mul r sub 2.0 mul r add aa] mul s2
+    float norm = pp add 2.0 mul ell mul tp add ell mul ell mul tt
+    if [norm le 0.0] [ = vacuum ]
+    float gap = surface sub 0.5 mul m.log [det div norm]
+    if [gap le 0.0] [ = vacuum ]
+    float km = magnetic mul m.pow det, [1.0 div 3.0]
+    float root = gap div [4.0 mul [gas add km]]
+    float w = root mul root mul root
+    float p = gas mul root mul w
+    float rho = w sub 4.0 mul p
+    float omega = [0.0 sub tp sub ell mul tt] div [pp add ell mul tp]
+    float ut = [pp add ell mul tp] div m.sqrt [norm mul det]
+    # Prescribed electron temperature scale, independent of ion temperature.
+    float temp = 8700.0 mul [p div rho] div central
+    = Cell [rho, p, [2.0 mul km mul root mul w], omega, ut, temp]
+]
+
+# Nine observed wavelengths at 400..720 nm. Carry the unabsorbed fraction
+# toward the source. B_lambda transforms as g^5 B_lambda(g lambda,T).
+ptr float transmit = null
+ptr float radiance = null
+pub bool matter = false
+pub fn begin [] int [
+    if [not transmit] [
+        transmit = sys.alloc 9
+        radiance = sys.alloc 9
+    ]
+    matter = false
+    tracing = true
+    int i = 0
+    while [i lt 9] [
+        transmit[i] = 1.0
+        radiance[i] = 0.0
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn slab [float temp, float density, float g, float length] int [
+    if [temp le 20.0 or density le 0.0 or g le 0.0 or length le 0.0] [ = 0 ]
+    matter = true
+    float depth = 0.38 mul length mul density mul density mul m.sqrt [8700.0 div temp]
+    float x = 14387768.77 div [temp mul g]
+    int i = 0
+    int stop = 9
+    if [band gt 0] [
+        i = band sub 1
+        stop = band
+    ]
+    while [i lt stop] [
+        float wave = 400.0 add 40.0 mul m.to_float i
+        float ratio = wave div 550.0
+        float local = ratio mul g
+        float e = m.exp [0.0 sub x div wave]
+        # Thermal free-free scaling, constant Gaunt factor, LTE source.
+        float optical = depth mul local mul local mul local mul [1.0 sub e]
+        float pass = m.exp [0.0 sub optical]
+        float source = 19.22 mul e div [[1.0 sub e] mul ratio mul ratio mul ratio mul ratio mul ratio]
+        radiance[i] = radiance[i] add transmit[i] mul [1.0 sub pass] mul source
+        transmit[i] = transmit[i] mul pass
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn segment [float r, float z, float lambda, float energy, float ds] int [
+    Cell c = cell r, z
+    if [c.density le 0.0] [ = 0 ]
+    float frequency = c.ut mul [1.0 sub c.omega mul lambda]
+    if [frequency le 0.0] [ = 0 ]
+    float g = 1.0 div [frequency mul energy]
+    if [not shifts] [ g = 1.0 ]
+    float length = ds mul [r mul r add spin mul spin mul z mul z] mul frequency
+    = slab c.temperature, c.density, g, length
+]
+
+pub fn intensity [int band] float [ = radiance[band] ]
+pub fn transmission [int band] float [ = transmit[band] ]
+
+fn channel [int sky, int start, float exposure] int [
+    float light = [radiance[start] add 2.0 mul radiance[start add 1] add radiance[start add 2]] mul 0.25
+    float pass = [transmit[start] add 2.0 mul transmit[start add 1] add transmit[start add 2]] mul 0.25
+    float value = 255.0 mul [1.0 sub m.exp [0.0 sub exposure mul light]] add m.to_float sky mul pass
+    = [m.min 255.0, value] as int
+]
+
+pub fn color [int background, float exposure] int [
+    tracing = false
+    if [band gt 0] [
+        # An uncalibrated sky has no physical spectrum. Isolate gas only.
+        float flux = radiance[band sub 1]
+        int value = [255.0 mul [1.0 sub m.exp [0.0 sub exposure mul flux]]] as int
+        = value mul 65793
+    ]
+    if [not matter] [ = background ]
+    int red = channel [[background shr 16] band 255], 6, exposure
+    int green = channel [[background shr 8] band 255], 3, exposure
+    int blue = channel [background band 255], 0, exposure
+    = [red shl 16] bor [green shl 8] bor blue
+]

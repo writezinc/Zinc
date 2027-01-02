@@ -1,0 +1,217 @@
+# Every way a string made inside a temp block can stay in use after it.
+
+enum Message [
+    Text[str]
+    Empty
+]
+
+struct Entry [
+    str name
+    int hits
+]
+
+struct Shelf [
+    Entry first
+    arr str 2 labels
+    int size
+]
+
+str g_name = ''
+str g_other = ''
+ptr str g_table = null
+Entry g_entry = Entry [null, 0]
+Shelf g_shelf = Shelf [Entry [null, 0], [null, null], 0]
+ptr char g_bytes = null
+
+fn tag [str word, int i] str [
+    = str.concat word, int.str i
+]
+
+fn from_own_block [int i] str [
+    temp [
+        str digits = int.str i
+        = str.concat 'own-', digits
+    ]
+    = 'unused'
+]
+
+fn remember [str s] int [
+    g_name = s
+    = 0
+]
+
+fn put [ptr str table, int at, str s] int [
+    table[at] = s
+    = 0
+]
+
+fn entry_from_block [int i] Entry [
+    temp [
+        Entry made = Entry [[tag 'entry-', i], i]
+        = made
+    ]
+    = Entry ['unused', 0]
+]
+
+fn message_from_block [int i] Message [
+    temp [
+        = Message.Text[tag 'message-', i]
+    ]
+    = Message.Empty
+]
+
+fn leave_early [int i] str [
+    str seen = 'none'
+    int n = 0
+    while [n lt 10] [
+        temp [
+            str now = tag 'turn-', n
+            n = n add 1
+            if [n eq 3] [ continue ]
+            temp [
+                str inner = str.concat now, '!'
+                if [n eq 6] [
+                    seen = inner
+                    break
+                ]
+                if [n eq i] [ return inner ]
+            ]
+        ]
+    ]
+    = seen
+]
+
+# Reuses the memory a finished block gave back, so that a string left pointing
+# into it reads as junk and fails its check.
+fn scribble [] int [
+    temp [
+        int i = 0
+        while [i lt 200] [
+            str junk = tag 'zzzzzzzzzzzzzzz', i
+            i = i add 1
+        ]
+    ]
+    = 0
+]
+
+fn check [str got, str want] int [
+    if [not str.eq got, want] [
+        io.print 'wrong: got [got], want [want]'
+        = 1
+    ]
+    = 0
+]
+
+fn main [] int [
+    g_table = sys.alloc 4
+    g_table[0] = ''
+    g_table[1] = ''
+    g_table[2] = ''
+    g_table[3] = ''
+    str outer = ''
+    str from_loop = ''
+    str nested = ''
+    Entry local = Entry ['', 0]
+    Entry copied = Entry ['', 0]
+    Shelf shelf = Shelf [Entry ['', 0], ['', ''], 0]
+    arr str 3 words = ['', '', '']
+    int failed = 0
+
+    int round = 0
+    while [round lt 200] [
+        temp [
+            outer = tag 'outer-', round
+            remember tag 'global-', round
+            put g_table, 1, tag 'table-', round
+            g_table[2] = tag 'direct-', round
+            local.name = tag 'field-', round
+            words[1] = tag 'word-', round
+            str mine = tag 'mine-', round
+            copied = Entry [mine, round]
+            g_entry = Entry [[tag 'gentry-', round], round]
+            Shelf built = Shelf [Entry [[tag 'first-', round], 1], [[tag 'a-', round], 'b'], 2]
+            shelf = built
+            g_shelf = built
+            g_other = from_own_block round
+            temp [
+                str deeper = tag 'deeper-', round
+                nested = deeper
+                str still = str.concat mine, '?'
+                if [round eq 123] [ from_loop = still ]
+            ]
+            g_bytes = [tag 'cast-', round] as ptr char
+            sys.free mine
+            str moved = tag 'grow-', round
+            ptr char grown = moved as ptr char
+            grown = sys.realloc grown, 64
+            sys.free grown
+        ]
+        scribble []
+        str digits = int.str round
+        failed = failed add check outer, str.concat 'outer-', digits
+        failed = failed add check g_name, str.concat 'global-', digits
+        failed = failed add check g_table[1], str.concat 'table-', digits
+        failed = failed add check g_table[2], str.concat 'direct-', digits
+        failed = failed add check local.name, str.concat 'field-', digits
+        failed = failed add check words[1], str.concat 'word-', digits
+        failed = failed add check copied.name, str.concat 'mine-', digits
+        failed = failed add check g_entry.name, str.concat 'gentry-', digits
+        failed = failed add check shelf.first.name, str.concat 'first-', digits
+        failed = failed add check shelf.labels[0], str.concat 'a-', digits
+        failed = failed add check shelf.labels[1], 'b'
+        failed = failed add check g_shelf.first.name, str.concat 'first-', digits
+        failed = failed add check g_shelf.labels[0], str.concat 'a-', digits
+        failed = failed add check g_other, str.concat 'own-', digits
+        failed = failed add check nested, str.concat 'deeper-', digits
+        failed = failed add check [g_bytes as str], str.concat 'cast-', digits
+        round = round add 1
+    ]
+
+    scribble []
+    failed = failed add check from_loop, 'mine-123?'
+
+    Entry back = entry_from_block 5
+    scribble []
+    failed = failed add check back.name, 'entry-5'
+    Message message = message_from_block 6
+    scribble []
+    int matched = match message [
+        is Message.Text as text [ check text, 'message-6' ]
+        is Message.Empty [ 1 ]
+        else [ 1 ]
+    ]
+    failed = failed add matched
+    str early = leave_early 2
+    str late = leave_early 99
+    scribble []
+    failed = failed add check early, 'turn-1!'
+    failed = failed add check late, 'turn-5!'
+
+    temp [
+        arr str 4 items = ['', '', '', '']
+        int i = 0
+        while [i lt 4] [
+            items[i] = tag 'item-', i
+            i = i add 1
+        ]
+        str joined = ''
+        loop item in items [
+            joined = str.concat joined, item
+        ]
+        failed = failed add check joined, 'item-0item-1item-2item-3'
+
+        # One string larger than any chunk so far.
+        str big = 'x'
+        int doubled = 0
+        while [doubled lt 20] [
+            temp [
+                big = str.concat big, big
+            ]
+            doubled = doubled add 1
+        ]
+        failed = failed add check [int.str str.len big], '1048576'
+    ]
+
+    io.print 'temp blocks: [failed] wrong'
+    = failed
+]

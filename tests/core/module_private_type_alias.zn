@@ -1,0 +1,6 @@
+use './modules/private_exports.zn' as hidden
+
+fn main [] int [
+    hidden.HiddenPoint point = hidden.HiddenPoint [1]
+    = point.x
+]

@@ -1,0 +1,6 @@
+use './modules/facade_private_shadow.zn' as api only [add as sum]
+
+fn main [] int [
+    if [sum [7] ne api.sum [7]] [ = 1 ]
+    = 0
+]

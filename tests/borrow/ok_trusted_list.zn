@@ -1,0 +1,22 @@
+struct Node [
+    int value
+    ptr Node next
+]
+fn main [] int [
+    ptr Node head = null
+    int i = 0
+    while [i lt 4] [
+        ptr Node n = sys.alloc 1
+        n.value = i
+        n.next = head
+        head = n
+        i = i add 1
+    ]
+    while [head ne null] [
+        ptr Node next = head.next
+        # sbc:trust
+        sys.free head
+        head = next
+    ]
+    = 0
+]

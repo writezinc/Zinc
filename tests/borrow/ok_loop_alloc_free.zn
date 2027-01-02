@@ -1,0 +1,10 @@
+fn main [] int [
+    int i = 0
+    while [i lt 10] [
+        ptr int p = sys.alloc 1
+        p[0] = i
+        sys.free p
+        i = i add 1
+    ]
+    = 0
+]

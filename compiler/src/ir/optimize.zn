@@ -1,0 +1,527 @@
+# Small target-neutral Zinc IR optimization pass.
+# It intentionally starts conservative: integer/bool constants are propagated
+# through pure local operations and constant conditional branches are folded.
+
+fn ir_is_int_constant [str value] int [
+    int n = str.len value
+    if [n eq 0] [ = 0 ]
+    int i = 0
+    if [str.at value, 0 eq 45] [
+        if [n eq 1] [ = 0 ]
+        i = 1
+    ]
+    while [i lt n] [
+        int ch = str.at value, i
+        if [ch lt 48 or ch gt 57] [ = 0 ]
+        i = i add 1
+    ]
+    = 1
+]
+
+fn ir_parse_int_constant [str value] int [
+    int n = str.len value
+    int i = 0
+    int negative = 0
+    if [n gt 0 and str.at value, 0 eq 45] [ negative = 1 i = 1 ]
+    int out = 0
+    while [i lt n] [
+        out = out mul 10 add str.at value, i sub 48
+        i = i add 1
+    ]
+    if [negative] [ = 0 sub out ]
+    = out
+]
+
+fn ir_resolve_alias [ptr IrNameTable aliases, str value] str [
+    if [not ir_value_is_temp value] [ = value ]
+    ptr IrNameNode node = ir_names_find aliases, value
+    if [not node] [ = value ]
+    if [str.eq node.text, ''] [ = value ]
+    = str.slice node.text, 0, str.len node.text
+]
+
+fn ir_encode_record [str op, str a, str b, str c, str d, str e] str [
+    str line = str.slice '', 0, 0
+    line = ir_append_owned line, op
+    line = ir_append_owned line, '|'
+    line = ir_append_owned line, a
+    line = ir_append_owned line, '|'
+    line = ir_append_owned line, b
+    line = ir_append_owned line, '|'
+    line = ir_append_owned line, c
+    line = ir_append_owned line, '|'
+    line = ir_append_owned line, d
+    line = ir_append_owned line, '|'
+    line = ir_append_owned line, e
+    line = ir_append_owned line, g_newline
+    = line
+]
+
+fn ir_rewrite_args [ptr IrNameTable aliases, str args, int count] str [
+    str out = str.slice '', 0, 0
+    int i = 0
+    while [i lt count] [
+        str typ = ir_arg_type args, i
+        str value = ir_arg_value args, i
+        str resolved = ir_resolve_alias aliases, value
+        out = ir_args_add out, i, typ, resolved
+        sys.free typ
+        sys.free value
+        i = i add 1
+    ]
+    = out
+]
+
+fn ir_parse_count_text [str text] int [
+    int out = 0
+    int i = 0
+    int n = str.len text
+    while [i lt n] [
+        int ch = str.at text, i
+        if [ch ge 48 and ch le 57] [ out = out mul 10 add ch sub 48 ]
+        i = i add 1
+    ]
+    = out
+]
+
+fn ir_rewrite_phi_payload [ptr IrNameTable aliases, str payload, int count] str [
+    str out = str.slice '', 0, 0
+    int i = 0
+    while [i lt count] [
+        str pair = ir_list_item payload, i
+        str value = ir_pair_left pair
+        str pred = ir_pair_right pair
+        str resolved = ir_resolve_alias aliases, value
+        str next = ir_arg_pair resolved, pred
+        out = str.concat out, next
+        sys.free pair
+        sys.free value
+        sys.free pred
+        i = i add 1
+    ]
+    = out
+]
+
+# Neither a zero divisor nor INT_MIN / -1 is safe to evaluate in
+# the compiler, even for an expression in an unreachable block.
+fn ir_division_unsafe [int left, int right] bool [
+    = right eq 0 or [left eq [0 sub 2147483647 sub 1] and right eq [0 sub 1]]
+]
+
+fn ir_fold_compare_int [str op, int left, int right] int [
+    if [str.eq op, 'eq'] [ = left eq right ]
+    if [str.eq op, 'ne'] [ = left ne right ]
+    if [str.eq op, 'gt'] [ = left gt right ]
+    if [str.eq op, 'lt'] [ = left lt right ]
+    if [str.eq op, 'ge'] [ = left ge right ]
+    if [str.eq op, 'le'] [ = left le right ]
+    = 0
+]
+
+fn ir_optimize_function [str code] str [
+    ptr IrText out = ir_text_new []
+    bytes raw = bytes.from_str code
+    if [not raw] [ fatal 'could not allocate IR scan buffer' ]
+    int n = bytes.len raw
+    ptr IrNameTable aliases = ir_names_new [n div 96]
+    int i = 0
+    int previous_store = 0
+    str previous_store_type = ''
+    str previous_store_value = ''
+    str previous_store_addr = ''
+    while [i lt n] [
+        int start = i
+        while [i lt n and bytes.at raw, i ne 10] [ i = i add 1 ]
+        str op = ir_span_field raw, start, i, 0
+        str a = ir_span_field raw, start, i, 1
+        str b = ir_span_field raw, start, i, 2
+        str c = ir_span_field raw, start, i, 3
+        str d = ir_span_field raw, start, i, 4
+        str e = ir_span_field raw, start, i, 5
+        int emit = 1
+
+        if [str.eq op, 'load'] [
+            c = ir_resolve_alias aliases, c
+            if [previous_store and str.eq b, previous_store_type and str.eq c, previous_store_addr] [
+                ir_names_bind aliases, a, previous_store_value
+                emit = 0
+            ]
+        ]
+        if [str.eq op, 'store'] [
+            b = ir_resolve_alias aliases, b
+            c = ir_resolve_alias aliases, c
+        ]
+        if [str.eq op, 'array_addr' or str.eq op, 'pointer_addr'] [
+            c = ir_resolve_alias aliases, c
+            d = ir_resolve_alias aliases, d
+        ]
+        if [str.eq op, 'field_addr'] [ c = ir_resolve_alias aliases, c ]
+        if [str.eq op, 'truthy_pointer' or str.eq op, 'truthy_float'] [ b = ir_resolve_alias aliases, b ]
+        if [str.eq op, 'int_to_float' or str.eq op, 'bool_to_float' or str.eq op, 'float_to_int'] [ b = ir_resolve_alias aliases, b ]
+
+        if [str.eq op, 'truthy_int'] [
+            b = ir_resolve_alias aliases, b
+            if [ir_is_int_constant b] [
+                int bv = ir_parse_int_constant b
+                str folded = '0'
+                if [bv ne 0] [ folded = '1' ]
+                ir_names_bind aliases, a, folded
+                emit = 0
+            ]
+        ]
+        if [str.eq op, 'not_bool'] [
+            b = ir_resolve_alias aliases, b
+            if [str.eq b, '0' or str.eq b, '1'] [
+                str folded2 = '0'
+                if [str.eq b, '0'] [ folded2 = '1' ]
+                ir_names_bind aliases, a, folded2
+                emit = 0
+            ]
+        ]
+        if [str.eq op, 'bool_to_int'] [
+            b = ir_resolve_alias aliases, b
+            if [str.eq b, '0' or str.eq b, '1'] [
+                ir_names_bind aliases, a, b
+                emit = 0
+            ]
+        ]
+        if [str.eq op, 'logic'] [
+            c = ir_resolve_alias aliases, c
+            d = ir_resolve_alias aliases, d
+            int c_bool = str.eq c, '0' or str.eq c, '1'
+            int d_bool = str.eq d, '0' or str.eq d, '1'
+            if [c_bool and d_bool] [
+                int lv = ir_parse_int_constant c
+                int rv = ir_parse_int_constant d
+                int result = 0
+                if [str.eq b, 'and'] [ result = lv and rv ]
+                if [str.eq b, 'or'] [ result = lv or rv ]
+                str result_text = int.str result
+                ir_names_bind aliases, a, result_text
+                emit = 0
+            ]
+        ]
+        if [str.eq op, 'arith_int'] [
+            c = ir_resolve_alias aliases, c
+            d = ir_resolve_alias aliases, d
+            if [ir_is_int_constant c and ir_is_int_constant d] [
+                int left = ir_parse_int_constant c
+                int right = ir_parse_int_constant d
+                int can_fold = 1
+                int result2 = 0
+                if [str.eq b, 'add'] [ result2 = left add right ]
+                else [
+                    if [str.eq b, 'sub'] [ result2 = left sub right ]
+                    else [
+                        if [str.eq b, 'mul'] [ result2 = left mul right ]
+                        else [
+                            if [str.eq b, 'div'] [
+                                if [ir_division_unsafe left, right] [ can_fold = 0 ]
+                                else [ result2 = left div right ]
+                            ]
+                            else [
+                                if [str.eq b, 'mod'] [
+                                    if [ir_division_unsafe left, right] [ can_fold = 0 ]
+                                    else [ result2 = left mod right ]
+                                ]
+                                else [ can_fold = 0 ]
+                            ]
+                        ]
+                    ]
+                ]
+                if [can_fold] [
+                    str result_text2 = int.str result2
+                    ir_names_bind aliases, a, result_text2
+                    emit = 0
+                ]
+            ]
+        ]
+        if [str.eq op, 'compare_int' or str.eq op, 'compare_bool'] [
+            c = ir_resolve_alias aliases, c
+            d = ir_resolve_alias aliases, d
+            if [ir_is_int_constant c and ir_is_int_constant d] [
+                int left2 = ir_parse_int_constant c
+                int right2 = ir_parse_int_constant d
+                int result3 = ir_fold_compare_int b, left2, right2
+                str result_text3 = int.str result3
+                ir_names_bind aliases, a, result_text3
+                emit = 0
+            ]
+        ]
+        if [str.eq op, 'compare_pointer' or str.eq op, 'compare_float' or str.eq op, 'arith_float'] [
+            c = ir_resolve_alias aliases, c
+            d = ir_resolve_alias aliases, d
+        ]
+        if [str.eq op, 'cbranch'] [
+            a = ir_resolve_alias aliases, a
+            if [str.eq a, '0' or str.eq a, '1'] [
+                str target = c
+                if [str.eq a, '1'] [ target = b ]
+                op = 'branch'
+                a = target
+                b = ''
+                c = ''
+            ]
+        ]
+        if [str.eq op, 'return'] [ b = ir_resolve_alias aliases, b ]
+        if [str.eq op, 'alloc'] [ c = ir_resolve_alias aliases, c ]
+        if [str.eq op, 'realloc'] [
+            c = ir_resolve_alias aliases, c
+            d = ir_resolve_alias aliases, d
+        ]
+        if [str.eq op, 'free' or str.eq op, 'print_line'] [ a = ir_resolve_alias aliases, a ]
+        if [str.eq op, 'call'] [
+            int argc = ir_parse_count_text d
+            str rewritten = ir_rewrite_args aliases, e, argc
+            e = rewritten
+        ]
+        if [str.eq op, 'phi'] [
+            int pc = ir_parse_count_text c
+            str rewritten2 = ir_rewrite_phi_payload aliases, e, pc
+            e = rewritten2
+        ]
+
+        if [emit] [
+            str encoded = ir_encode_record op, a, b, c, d, e
+            ir_text_add out, encoded
+        ]
+
+        previous_store = 0
+        if [str.eq op, 'store' and emit] [
+            previous_store = 1
+            previous_store_type = a
+            previous_store_value = b
+            previous_store_addr = c
+        ]
+        if [i lt n] [ i = i add 1 ]
+    ]
+    bytes.free raw
+    ir_names_free aliases
+    = ir_text_finish out
+]
+
+
+# Optimizer v2: target-neutral dead-value elimination and conservative CFG pruning.
+# Side-effecting operations are never removed by DCE.
+fn ir_temp_id [str value] int [
+    if [not ir_value_is_temp value] [ = 0 ]
+    int n = str.len value
+    int i = 2
+    int id = 0
+    while [i lt n] [
+        int ch = str.at value, i
+        if [ch lt 48 or ch gt 57] [ = 0 ]
+        id = id mul 10 add ch sub 48
+        i = i add 1
+    ]
+    = id
+]
+
+fn ir_mark_temp_live [ptr int live, str value] int [
+    int id = ir_temp_id value
+    if [id gt 0] [ live[id] = 1 ]
+    = 0
+]
+
+fn ir_mark_call_live [ptr int live, str args, int count] int [
+    int i = 0
+    while [i lt count] [
+        str value = ir_arg_value args, i
+        ir_mark_temp_live live, value
+        sys.free value
+        i = i add 1
+    ]
+    = 0
+]
+
+fn ir_mark_phi_live [ptr int live, str payload, int count] int [
+    int i = 0
+    while [i lt count] [
+        str pair = ir_list_item payload, i
+        str value = ir_pair_left pair
+        ir_mark_temp_live live, value
+        sys.free pair
+        sys.free value
+        i = i add 1
+    ]
+    = 0
+]
+
+fn ir_is_pure_result_op [str op] int [
+    if [str.eq op, 'stack_alloc' or str.eq op, 'load'] [ = 1 ]
+    if [str.eq op, 'array_addr' or str.eq op, 'pointer_addr' or str.eq op, 'field_addr'] [ = 1 ]
+    if [str.eq op, 'truthy_pointer' or str.eq op, 'truthy_float' or str.eq op, 'truthy_int'] [ = 1 ]
+    if [str.eq op, 'not_bool' or str.eq op, 'bool_to_int'] [ = 1 ]
+    if [str.eq op, 'int_to_float' or str.eq op, 'bool_to_float' or str.eq op, 'float_to_int'] [ = 1 ]
+    if [str.eq op, 'logic' or str.eq op, 'compare_int' or str.eq op, 'compare_bool'] [ = 1 ]
+    if [str.eq op, 'compare_pointer' or str.eq op, 'compare_float'] [ = 1 ]
+    if [str.eq op, 'arith_int' or str.eq op, 'arith_float'] [ = 1 ]
+    if [str.eq op, 'phi'] [ = 1 ]
+    = 0
+]
+
+fn ir_note_label_ref [ptr IrNameTable refs, str label] int [
+    if [ir_names_find refs, label] [ = 0 ]
+    = ir_names_add refs, label, 0
+]
+
+fn ir_mark_record_inputs [ptr int live, str op, str a, str b, str c, str d, str e] int [
+    if [str.eq op, 'load'] [ ir_mark_temp_live live, c ]
+    if [str.eq op, 'store'] [
+        ir_mark_temp_live live, b
+        ir_mark_temp_live live, c
+    ]
+    if [str.eq op, 'array_addr' or str.eq op, 'pointer_addr'] [
+        ir_mark_temp_live live, c
+        ir_mark_temp_live live, d
+    ]
+    if [str.eq op, 'field_addr'] [ ir_mark_temp_live live, c ]
+    if [str.eq op, 'truthy_pointer' or str.eq op, 'truthy_float' or str.eq op, 'truthy_int'] [ ir_mark_temp_live live, b ]
+    if [str.eq op, 'not_bool' or str.eq op, 'bool_to_int'] [ ir_mark_temp_live live, b ]
+    if [str.eq op, 'int_to_float' or str.eq op, 'bool_to_float' or str.eq op, 'float_to_int'] [ ir_mark_temp_live live, b ]
+    if [str.eq op, 'logic' or str.eq op, 'compare_int' or str.eq op, 'compare_bool'] [
+        ir_mark_temp_live live, c
+        ir_mark_temp_live live, d
+    ]
+    if [str.eq op, 'compare_pointer' or str.eq op, 'compare_float' or str.eq op, 'arith_int' or str.eq op, 'arith_float'] [
+        ir_mark_temp_live live, c
+        ir_mark_temp_live live, d
+    ]
+    if [str.eq op, 'cbranch'] [ ir_mark_temp_live live, a ]
+    if [str.eq op, 'return'] [ ir_mark_temp_live live, b ]
+    if [str.eq op, 'alloc'] [ ir_mark_temp_live live, c ]
+    if [str.eq op, 'realloc'] [
+        ir_mark_temp_live live, c
+        ir_mark_temp_live live, d
+    ]
+    if [str.eq op, 'free' or str.eq op, 'print_line'] [ ir_mark_temp_live live, a ]
+    if [str.eq op, 'call'] [
+        int argc = ir_parse_count_text d
+        ir_mark_call_live live, e, argc
+    ]
+    if [str.eq op, 'phi'] [
+        int pc = ir_parse_count_text c
+        ir_mark_phi_live live, e, pc
+    ]
+    = 0
+]
+
+fn ir_note_record_labels [ptr IrNameTable refs, str op, str a, str b, str c, str e] int [
+    if [str.eq op, 'branch'] [ ir_note_label_ref refs, a ]
+    if [str.eq op, 'cbranch'] [
+        ir_note_label_ref refs, b
+        ir_note_label_ref refs, c
+    ]
+    if [str.eq op, 'phi'] [
+        int pc = ir_parse_count_text c
+        int i = 0
+        while [i lt pc] [
+            str pair = ir_list_item e, i
+            str pred = ir_pair_right pair
+            ir_note_label_ref refs, pred
+            sys.free pair
+            sys.free pred
+            i = i add 1
+        ]
+    ]
+    = 0
+]
+
+# Optimizer v2 indexed arena pass. Backward liveness performs transitive DCE in
+# one analysis pass; a single forward pass then emits kept records and prunes
+# unreferenced compiler-generated dead.* blocks.
+fn ir_optimize_function_v2 [str code] str [
+    int record_count = ir_index_record_count code
+    int index_slots = record_count add 1
+    ptr int starts = sys.alloc index_slots
+    ir_index_fill code, record_count, starts
+    int live_size = g_temp add 1
+    ptr int live = sys.alloc live_size
+    ptr int keep = sys.alloc record_count
+
+    int z = 0
+    while [z lt live_size] [ live[z] = 0 z = z add 1 ]
+    z = 0
+    while [z lt record_count] [ keep[z] = 0 z = z add 1 ]
+
+    ptr IrNameTable refs = ir_names_new [record_count div 8]
+    # Loop-header phi operands may refer to values defined later in serialized
+    # block order. Seed those uses before the backward DCE walk so back-edge
+    # definitions are not discarded before their phi is visited.
+    int phi_index = 0
+    while [phi_index lt record_count] [
+        str phi_op = ir_index_field code, starts, phi_index, 0
+        if [str.eq phi_op, 'phi'] [
+            str phi_a = ir_index_field code, starts, phi_index, 1
+            str phi_b = ir_index_field code, starts, phi_index, 2
+            str phi_c = ir_index_field code, starts, phi_index, 3
+            str phi_d = ir_index_field code, starts, phi_index, 4
+            str phi_e = ir_index_field code, starts, phi_index, 5
+            ir_mark_record_inputs live, phi_op, phi_a, phi_b, phi_c, phi_d, phi_e
+            sys.free phi_a
+            sys.free phi_b
+            sys.free phi_c
+            sys.free phi_d
+            sys.free phi_e
+        ]
+        sys.free phi_op
+        phi_index = phi_index add 1
+    ]
+    int i = record_count sub 1
+    while [i ge 0] [
+        str op = ir_index_field code, starts, i, 0
+        str a = ir_index_field code, starts, i, 1
+        str b = ir_index_field code, starts, i, 2
+        str c = ir_index_field code, starts, i, 3
+        str d = ir_index_field code, starts, i, 4
+        str e = ir_index_field code, starts, i, 5
+        int keep_record = 1
+
+        if [ir_is_pure_result_op op and ir_value_is_temp a] [
+            int id = ir_temp_id a
+            if [id gt 0 and live[id] eq 0] [ keep_record = 0 ]
+        ]
+        if [keep_record] [
+            keep[i] = 1
+            ir_mark_record_inputs live, op, a, b, c, d, e
+            ir_note_record_labels refs, op, a, b, c, e
+        ]
+
+        sys.free op
+        sys.free a
+        sys.free b
+        sys.free c
+        sys.free d
+        sys.free e
+        i = i sub 1
+    ]
+
+    ptr IrText out = ir_text_new []
+    int skipping = 0
+    i = 0
+    while [i lt record_count] [
+        if [keep[i]] [
+            str op2 = ir_index_field code, starts, i, 0
+            str a2 = ir_index_field code, starts, i, 1
+            if [str.eq op2, 'label'] [
+                skipping = 0
+                if [str.starts a2, 'dead.'] [
+                    if [not [ir_names_find refs, a2]] [ skipping = 1 ]
+                ]
+            ]
+            if [skipping eq 0] [
+                str line2 = ir_index_line code, starts, i
+                ir_text_add out, [ir_append_owned line2, g_newline]
+            ]
+            sys.free op2
+            sys.free a2
+        ]
+        i = i add 1
+    ]
+
+    ir_index_free starts
+    sys.free live
+    sys.free keep
+    ir_names_free refs
+    = ir_text_finish out
+]

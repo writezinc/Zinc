@@ -1,0 +1,75 @@
+struct Record [
+    bool enabled
+    str name
+    arr bool 3 flags
+    float number
+    int value
+]
+arr Record 2 records = [Record [true, 'first', [true, true, false], 1.5, 20], Record [false, 'second', [false, true, true], 0.5, 22]]
+
+fn updated [Record item, int value] Record [
+    item.flags[0] = false
+    item.value = value
+    = item
+]
+
+fn pick [int which] Record [
+    = match which [
+        is 0 [ records[0] ]
+        else [ records[1] ]
+    ]
+]
+
+fn label [int which] str [
+    = match which [
+        is 0 [ 'first' ]
+        is 1 [ 'second' ]
+        else [ 'missing' ]
+    ]
+]
+
+fn many [int a, int b, int c, int d, int e, int f, str seventh, Record last] int [
+    int length = str.len seventh
+    = a add b add c add d add e add f add length add last.value
+]
+
+fn seven [int a, int b, int c, int d, int e, int f, int g] int [
+    = many a, b, c, d, e, f, [label g], [pick g]
+]
+
+fn real [float x, float y] float [
+    = [[x mul 3.0] sub y] div 2.0
+]
+
+fn inverse [bool flag] bool [ = not flag ]
+fn character [char value] char [ = value ]
+
+fn main [] int [
+    if [seven 1, 2, 3, 4, 5, 6, 0 ne 46] [ = 1 ]
+    if [seven 1, 2, 3, 4, 5, 6, 1 ne 49] [ = 2 ]
+    if [not str.eq [label 2], 'missing'] [ = 3 ]
+    Record result = updated [pick 0], 42
+    if [not records[0].flags[0] or not result.flags[1] or result.flags[0]] [ = 4 ]
+    if [records[0].value ne 20 or result.value ne 42] [ = 5 ]
+    records[1].enabled = inverse records[1].enabled
+    if [not records[1].enabled or not str.eq records[1].name, 'second'] [ = 6 ]
+    float number = real result.number, records[1].number
+    if [number ne 2.0 or number lt 2.0 or number gt 2.0] [ = 7 ]
+    if [not [number ge 2.0] or not [number le 2.0]] [ = 8 ]
+    ptr bool flags = sys.alloc 4096
+    flags[4095] = true
+    flags[4094] = false
+    if [not flags[4095] or flags[4094]] [ = 9 ]
+    sys.free flags
+    ptr Record rows = sys.alloc 2
+    rows[0] = records[0]
+    rows[1] = result
+    rows = sys.realloc rows, 4
+    if [rows[1].value ne 42 or not str.eq rows[0].name, 'first'] [ = 10 ]
+    rows = sys.realloc rows, 1
+    if [rows[0].value ne 20] [ = 11 ]
+    sys.free rows
+    char letter = character [65 as char]
+    io.print letter
+    = 42
+]

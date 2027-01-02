@@ -1,0 +1,10 @@
+fn main [] int [
+    str suffix = 'preview'
+    str message = str.concat 'WASI ', suffix
+    int answer = 42
+    if [str.eq message, 'WASI preview'] [
+        io.print '[message]: [answer]'
+        = 0
+    ]
+    = 1
+]

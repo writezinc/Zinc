@@ -1,0 +1,11 @@
+pub struct Vec [
+    pub int y
+    pub int z
+]
+int count = 20
+fn helper [] int [ = 2 ]
+pub fn update [] int [
+    Vec v = Vec [helper [], 5]
+    count = count add v.y
+    = count
+]

@@ -1,0 +1,31 @@
+# Walk string lengths across several 16-byte blocks. Literals are packed
+# back to back, so they also cover starts that are not aligned.
+fn check [str text, int n] int [
+    if [str.len text ne n] [ = 0 ]
+    if [str.at text, n ne 0 or str.at text, [n add 1] ne 0 or str.at text, [n add 40] ne 0] [ = 0 ]
+    if [str.at text, [0 sub 1] ne 0 or str.at text, 2147483647 ne 0] [ = 0 ]
+    int i = 0
+    while [i lt n] [
+        if [str.at text, i ne [97 add i mod 26]] [ = 0 ]
+        i = i add 1
+    ]
+    = 1
+]
+
+fn main [] int [
+    str text = ''
+    int n = 0
+    while [n lt 80] [
+        if [not check text, n] [ = 1 ]
+        str part = str.slice text, 0, [n div 2]
+        if [not check part, [n div 2]] [ = 2 ]
+        text = str.concat text, str.chr [97 add n mod 26]
+        n = n add 1
+    ]
+    if [not check 'a', 1 or not check 'abc', 3 or not check 'abcdefghijklmno', 15] [ = 3 ]
+    if [not check 'abcdefghijklmnop', 16 or not check 'abcdefghijklmnopq', 17] [ = 4 ]
+    if [not check 'abcdefghijklmnopqrstuvwxyzabcdefg', 33 or not check '', 0] [ = 5 ]
+    str none = null
+    if [str.len none ne 0 or str.at none, 0 ne 0] [ = 6 ]
+    = 42
+]

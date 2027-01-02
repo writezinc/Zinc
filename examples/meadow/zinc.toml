@@ -1,0 +1,9 @@
+[package]
+name = "meadow"
+version = "0.1.0"
+kind = "binary"
+entry = "src/main.zn"
+
+[dependencies]
+zinc-math = { path = "../../packages/zinc-math", version = "^0.1.0" }
+zinc-time = { path = "../../packages/zinc-time", version = "^0.1.0" }

@@ -1,0 +1,486 @@
+fn looks_like_unknown_typed_decl [int unused] int [
+    if [not str.eq g_kind, 'id'] [ = 0 ]
+    int known_type = is_type_start g_text
+
+    int save_pos = g_pos
+    int save_line = g_line
+    str save_source_file = g_source_file
+    str save_kind = g_kind
+    str save_text = g_text
+    int save_tok_start = g_tok_start
+    int save_tok_end = g_tok_end
+    int save_tok_line = g_tok_line
+    str save_tok_file = g_tok_file
+    int save_prev_start = g_prev_start
+    int save_prev_end = g_prev_end
+    int save_prev_line = g_prev_line
+    str save_prev_file = g_prev_file
+    int save_fatal = g_fatal_error
+
+    next_tok 0
+    int looks = 0
+    if [str.eq g_kind, 'id'] [
+        next_tok 0
+        if [str.eq g_kind, 'assign'] [ looks = 1 ]
+    ]
+    if [known_type eq 0 and str.eq g_kind, 'dot'] [
+        next_tok 0
+        if [str.eq g_kind, 'id'] [
+            next_tok 0
+            if [str.eq g_kind, 'id'] [
+                next_tok 0
+                if [str.eq g_kind, 'assign'] [ looks = 1 ]
+            ]
+        ]
+    ]
+
+    g_pos = save_pos
+    g_line = save_line
+    g_source_file = save_source_file
+    g_kind = save_kind
+    g_text = save_text
+    g_tok_start = save_tok_start
+    g_tok_end = save_tok_end
+    g_tok_line = save_tok_line
+    g_tok_file = save_tok_file
+    g_prev_start = save_prev_start
+    g_prev_end = save_prev_end
+    g_prev_line = save_prev_line
+    g_prev_file = save_prev_file
+    g_fatal_error = save_fatal
+    = looks
+]
+
+fn looks_like_member_call [int unused] int [
+    int save_pos = g_pos
+    int save_line = g_line
+    str save_source_file = g_source_file
+    str save_kind = g_kind
+    str save_text = g_text
+    int save_tok_start = g_tok_start
+    int save_tok_end = g_tok_end
+    int save_tok_line = g_tok_line
+    str save_tok_file = g_tok_file
+    int save_prev_start = g_prev_start
+    int save_prev_end = g_prev_end
+    int save_prev_line = g_prev_line
+    str save_prev_file = g_prev_file
+    int save_fatal = g_fatal_error
+
+    next_tok 0
+    int looks = str.eq g_kind, 'dot'
+
+    g_pos = save_pos
+    g_line = save_line
+    g_source_file = save_source_file
+    g_kind = save_kind
+    g_text = save_text
+    g_tok_start = save_tok_start
+    g_tok_end = save_tok_end
+    g_tok_line = save_tok_line
+    g_tok_file = save_tok_file
+    g_prev_start = save_prev_start
+    g_prev_end = save_prev_end
+    g_prev_line = save_prev_line
+    g_prev_file = save_prev_file
+    g_fatal_error = save_fatal
+    = looks
+]
+
+# True when a name comes next, spaces aside. `long` and `f32` are types only in
+# front of one, so that `long = 5` still means a variable called long.
+fn name_follows [] bool [
+    int i = g_pos
+    int n = bytes.len g_src_bytes
+    while [i lt n and [bytes.at g_src_bytes, i eq 32 or bytes.at g_src_bytes, i eq 9]] [ i = i add 1 ]
+    if [i ge n] [ = false ]
+    = is_alpha [bytes.at g_src_bytes, i]
+]
+
+# `temp` opens a block only where it cannot mean a variable or a function.
+fn is_temp_block [] int [
+    if [not bracket_follows []] [ = 0 ]
+    if [not str.eq [local_type 'temp'], ''] [ = 0 ]
+    if [not str.eq [call_argc_text [module_function_symbol g_tok_file, 'temp']], ''] [ = 0 ]
+    = str.eq [fn_index_get 6, 'temp'], ''
+]
+
+# A value returned from inside temp blocks is moved out before they end.
+fn emit_return [str value] int [
+    if [g_temp_depth] [
+        value = temp_return_value g_current_ret, value, g_temp_depth
+        temp_leave g_temp_depth
+    ]
+    ir_return g_current_ret, value
+    = 0
+]
+
+# Whether the records from `from` on do anything besides work out a value.
+fn statement_has_effect [int from] bool [
+    int i = from
+    while [i lt g_ir_count] [
+        str op = g_ir_ops[i]
+        if [str.eq op, 'call' and is_wide_intrinsic g_ir_cs[i]] [
+            i = i add 1
+            continue
+        ]
+        if [str.eq op, 'call' or str.eq op, 'store' or str.eq op, 'free' or str.eq op, 'realloc' or str.eq op, 'print_line'] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+# Whether the end of the function being compiled can be reached: following the
+# branches from its start, where a condition that is a constant goes one way only
+# and nothing follows a return, sys.panic or a call to C's exit or abort.
+fn function_falls_off [] bool [
+    str reached = ''
+    bool live = true
+    bool changed = true
+    while [changed] [
+        changed = false
+        live = true
+        int i = 0
+        while [i lt g_ir_count] [
+            str op = g_ir_ops[i]
+            if [str.eq op, 'label'] [
+                if [str.len [map_get reached, g_ir_as[i]]] [ live = true ]
+            ]
+            if [live] [
+                if [str.eq op, 'branch'] [
+                    if [not str.len [map_get reached, g_ir_as[i]]] [
+                        reached = map_put reached, g_ir_as[i], '1'
+                        changed = true
+                    ]
+                    live = false
+                ]
+                if [str.eq op, 'cbranch'] [
+                    str cond = g_ir_as[i]
+                    if [not str.eq cond, '0' and not str.len [map_get reached, g_ir_bs[i]]] [
+                        reached = map_put reached, g_ir_bs[i], '1'
+                        changed = true
+                    ]
+                    if [not str.eq cond, '1' and not str.len [map_get reached, g_ir_cs[i]]] [
+                        reached = map_put reached, g_ir_cs[i], '1'
+                        changed = true
+                    ]
+                    live = false
+                ]
+                if [str.eq op, 'return' or str.eq op, 'unreachable'] [ live = false ]
+                if [str.eq op, 'call' and [str.eq g_ir_cs[i], 'exit' or str.eq g_ir_cs[i], 'abort' or str.eq g_ir_cs[i], 'sys.panic']] [ live = false ]
+            ]
+            i = i add 1
+        ]
+    ]
+    = live
+]
+
+# The named locals of the function being compiled: where each is kept and
+# where it was declared, to report the ones nothing reads.
+str g_decls = ''
+int g_decl_count = 0
+
+fn note_decl [str name, str addr, str file, int line, int start, int finish] int [
+    if [str.starts name, '_' or str.starts name, 'ignored'] [ = 0 ]
+    str key = int.str g_decl_count
+    g_decls = map_put g_decls, [str.concat 'n', key], name
+    g_decls = map_put g_decls, [str.concat 'a', key], addr
+    g_decls = map_put g_decls, [str.concat 'f', key], file
+    g_decls = map_put g_decls, [str.concat 'l', key], int.str line
+    g_decls = map_put g_decls, [str.concat 's', key], int.str start
+    g_decls = map_put g_decls, [str.concat 'e', key], int.str finish
+    g_decl_count = g_decl_count add 1
+    = 0
+]
+
+# A local is used when anything refers to where it is kept, other than the
+# statements that only put a value there.
+fn warn_unused_locals [] int [
+    if [g_decl_count eq 0 or g_error_count gt 0] [ = 0 ]
+    str used = ''
+    int i = 0
+    while [i lt g_ir_count] [
+        str op = g_ir_ops[i]
+        if [not str.eq op, 'stack_alloc'] [
+            used = map_put used, g_ir_bs[i], '1'
+            if [not str.eq op, 'store'] [
+                used = map_put used, g_ir_as[i], '1'
+                used = map_put used, g_ir_cs[i], '1'
+                used = map_put used, g_ir_ds[i], '1'
+                used = map_put used, g_ir_es[i], '1'
+            ]
+        ]
+        i = i add 1
+    ]
+    int d = 0
+    while [d lt g_decl_count] [
+        str key = int.str d
+        if [not str.len [map_get used, map_get g_decls, [str.concat 'a', key]]] [
+            str msg = str.concat 'unused variable: ', [map_get g_decls, [str.concat 'n', key]]
+            int line = ir_parse_int_constant [map_get g_decls, [str.concat 'l', key]]
+            int start = ir_parse_int_constant [map_get g_decls, [str.concat 's', key]]
+            int finish = ir_parse_int_constant [map_get g_decls, [str.concat 'e', key]]
+            warn_at msg, [map_get g_decls, [str.concat 'f', key]], line, start, finish
+        ]
+        d = d add 1
+    ]
+    = 0
+]
+
+fn parse_temp_block [] int [
+    next_tok 0
+    temp_begin []
+    ir_record 'temp_open', '', '', '', '', ''
+    g_temp_depth = g_temp_depth add 1
+    parse_block_ir 0
+    g_temp_depth = g_temp_depth sub 1
+    ir_record 'temp_close', '', '', '', '', ''
+    if [g_terminated eq 0] [ temp_leave 1 ]
+    = 0
+]
+
+fn parse_stmt_ir [int unused] int [
+    skip_nl 0
+    if [str.eq g_kind, 'id' and str.eq g_text, 'temp' and is_temp_block []] [ = parse_temp_block [] ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'if'] [
+        next_tok 0
+        expect_kind 'lb'
+        str cond = parse_expr 0
+        str ct = g_expr_type
+        cond = boolify cond, ct
+        expect_kind 'rb'
+        str yes = ir_new_label 'if.then'
+        str no = ir_new_label 'if.else'
+        str done = ir_new_label 'if.end'
+        ir_cbranch cond, yes, no
+        ir_label yes
+        parse_block_ir 0
+        int yes_term = g_terminated
+        if [yes_term eq 0] [ ir_branch done ]
+        skip_nl 0
+        if [str.eq g_kind, 'id' and str.eq g_text, 'else'] [
+            next_tok 0
+            ir_label no
+            # 'else if' continues with another whole if statement.
+            if [str.eq g_kind, 'id' and str.eq g_text, 'if'] [ parse_stmt_ir 0 ]
+            else [ parse_block_ir 0 ]
+            int no_term = g_terminated
+            if [no_term eq 0] [ ir_branch done ]
+            ir_label done
+            if [yes_term and no_term] [ ir_unreachable 0 ]
+        ]
+        else [
+            ir_label no
+            ir_branch done
+            ir_label done
+        ]
+        = 0
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'while'] [
+        next_tok 0
+        str cond_label = ir_new_label 'while.cond'
+        str body_label = ir_new_label 'while.body'
+        str end_label = ir_new_label 'while.end'
+        ir_branch cond_label
+        ir_label cond_label
+        expect_kind 'lb'
+        str condw = parse_expr 0
+        str cwt = g_expr_type
+        condw = boolify condw, cwt
+        expect_kind 'rb'
+        ir_cbranch condw, body_label, end_label
+        ir_label body_label
+        str old_break = g_break_label
+        str old_continue = g_continue_label
+        g_break_label = end_label
+        g_continue_label = cond_label
+        int old_loop_depth = g_loop_temp_depth
+        g_loop_temp_depth = g_temp_depth
+        auto_temp_begin cond_label, end_label
+        parse_block_ir 0
+        g_loop_temp_depth = old_loop_depth
+        g_break_label = old_break
+        g_continue_label = old_continue
+        if [g_terminated eq 0] [ ir_branch cond_label ]
+        auto_temp_end []
+        ir_label end_label
+        = 0
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'loop'] [
+        next_tok 0
+        if [not str.eq g_kind, 'id'] [ = fail 'loop expects item name' ]
+        str item = g_text
+        str existing_item = map_get g_locals, item
+        if [not str.eq existing_item, ''] [
+            str dmsg = str.concat 'duplicate local: ', item
+            fail dmsg
+        ]
+        next_tok 0
+        expect_id 'in'
+        if [not str.eq g_kind, 'id'] [ = fail 'loop expects array name' ]
+        str collection = g_text
+        next_tok 0
+        str collection_type = local_type collection
+        if [str.eq collection_type, ''] [
+            str umsg = str.concat 'unknown variable: ', collection
+            fail_prev umsg
+        ]
+        if [not str.starts collection_type, 'arr '] [ = fail_prev 'loop currently requires an array' ]
+        str elem_type = array_elem_type collection_type
+        str count = array_count_text collection_type
+        str collection_addr = local_addr collection
+
+        str index_addr = ir_stack_alloc 'int'
+        ir_store 'int', '0', index_addr
+
+        str cond_label = ir_new_label 'loop.cond'
+        str body_label = ir_new_label 'loop.body'
+        str step_label = ir_new_label 'loop.step'
+        str end_label = ir_new_label 'loop.end'
+        ir_branch cond_label
+        ir_label cond_label
+        str index_value = ir_load 'int', index_addr
+        str cond = ir_compare_int 'lt', index_value, count
+        ir_cbranch cond, body_label, end_label
+
+        ir_label body_label
+        str elem_addr = ir_array_addr collection_type, collection_addr, index_value
+        str elem_value = ir_load elem_type, elem_addr
+
+        str old_locals = g_locals
+        str old_addrs = g_local_addrs
+        str item_addr = ir_stack_alloc elem_type
+        ir_store elem_type, elem_value, item_addr
+        g_locals = map_put g_locals, item, elem_type
+        g_local_addrs = map_put g_local_addrs, item, item_addr
+        if [g_sbc] [ sbc_name_local item_addr, item ]
+        if [g_debug] [ g_dbg_locals = map_put g_dbg_locals, item_addr, item ]
+
+        str old_break = g_break_label
+        str old_continue = g_continue_label
+        g_break_label = end_label
+        g_continue_label = step_label
+        int old_loop_depth = g_loop_temp_depth
+        g_loop_temp_depth = g_temp_depth
+        auto_temp_begin step_label, end_label
+        parse_block_ir 0
+        g_loop_temp_depth = old_loop_depth
+        g_break_label = old_break
+        g_continue_label = old_continue
+        g_locals = old_locals
+        g_local_addrs = old_addrs
+        if [g_terminated eq 0] [ ir_branch step_label ]
+        auto_temp_end []
+
+        ir_label step_label
+        str step_old = ir_load 'int', index_addr
+        str step_new = ir_arith_int 'add', step_old, '1'
+        ir_store 'int', step_new, index_addr
+        ir_branch cond_label
+        ir_label end_label
+        = 0
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'break'] [
+        if [str.eq g_break_label, ''] [
+            fail 'break used outside a loop'
+            next_tok 0
+            = 0
+        ]
+        next_tok 0
+        temp_leave [g_temp_depth sub g_loop_temp_depth]
+        ir_branch g_break_label
+        = 0
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'continue'] [
+        if [str.eq g_continue_label, ''] [
+            fail 'continue used outside a loop'
+            next_tok 0
+            = 0
+        ]
+        next_tok 0
+        temp_leave [g_temp_depth sub g_loop_temp_depth]
+        ir_branch g_continue_label
+        = 0
+    ]
+    if [str.eq g_kind, 'assign'] [
+        next_tok 0
+        str rv = parse_expr 0
+        str rt = g_expr_type
+        str ra = g_expr_addr
+        rv = checked_cast rv, rt, g_current_ret
+        rv = materialize_array_value rv, g_current_ret, ra
+        if [is_pointer_like g_current_ret and str.eq [ir_memory_origin rv], 'stack'] [
+            fail_prev 'cannot return an address into local stack storage'
+        ]
+        = emit_return rv
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'return'] [
+        next_tok 0
+        str rv2 = parse_expr 0
+        str rt2 = g_expr_type
+        str ra2 = g_expr_addr
+        rv2 = checked_cast rv2, rt2, g_current_ret
+        rv2 = materialize_array_value rv2, g_current_ret, ra2
+        if [is_pointer_like g_current_ret and str.eq [ir_memory_origin rv2], 'stack'] [
+            fail_prev 'cannot return an address into local stack storage'
+        ]
+        = emit_return rv2
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'io'] [
+        = emit_print_stmt 0
+    ]
+    if [sys_memory_next []] [
+        str ignored = emit_sys_memory 'ptr int'
+        = 0
+    ]
+    if [str.eq g_kind, 'id' and str.eq g_text, 'bytes' and looks_like_member_call 0] [
+        str ignored_bytes_call = parse_expr 0
+        = 0
+    ]
+    if [str.eq g_kind, 'id'] [
+        int declaration = 0
+        if [is_type_start g_text] [
+            declaration = 1
+            if [[str.eq g_text, 'long' or str.eq g_text, 'f32'] and not name_follows []] [ declaration = 0 ]
+        ]
+        else [
+            if [looks_like_unknown_typed_decl 0] [ declaration = 1 ]
+        ]
+        if [declaration] [ = parse_decl_ir 0 ]
+    ]
+    int first_record = g_ir_count
+    int first_line = g_tok_line
+    int first_start = g_tok_start
+    int errors_before = g_error_count
+    str lhs = parse_expr 0
+    str lhs_type = g_expr_type
+    str lhs_addr = g_expr_addr
+    if [str.eq g_kind, 'assign'] [
+        int writable = 1
+        if [str.eq lhs_addr, ''] [
+            fail 'assignment target is not writable'
+            writable = 0
+        ]
+        next_tok 0
+        # What was loaded from the target is not used: it is being replaced.
+        if [g_sbc] [ sbc_note_target lhs ]
+        str rhs = ''
+        if [sys_memory_next []] [
+            rhs = emit_sys_memory lhs_type
+        ]
+        else [
+            rhs = parse_expr 0
+        ]
+        str rhs_type = g_expr_type
+        str rhs_addr = g_expr_addr
+        rhs = checked_cast rhs, rhs_type, lhs_type
+        rhs = materialize_array_value rhs, lhs_type, rhs_addr
+        if [writable eq 0] [ = 0 ]
+        ir_store lhs_type, rhs, lhs_addr
+        = 0
+    ]
+    if [g_error_count eq errors_before and not statement_has_effect first_record] [
+        fail_at 'this statement does nothing: its value is not used', first_line, first_start, g_prev_end
+    ]
+    = 0
+]

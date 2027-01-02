@@ -1,0 +1,15 @@
+# expect: cannot release the value of field Box.data
+struct Box [
+    ptr int data
+]
+fn drop [ptr Box b] int [
+    sys.free b.data
+    = 0
+]
+fn main [] int [
+    ptr Box b = sys.alloc 1
+    b.data = sys.alloc 1
+    ptr int q = b.data
+    drop b
+    = q[0]
+]

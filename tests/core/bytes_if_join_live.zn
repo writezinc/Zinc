@@ -1,0 +1,58 @@
+fn read_byte [int replace] int [
+    bytes data = bytes.from_str 'a'
+    if [replace] [
+        bytes.free data
+        data = bytes.from_str 'a'
+    ] else [
+        int keep = 1
+    ]
+    int result = bytes.at data, 0
+    bytes.free data
+    = result
+]
+
+fn read_after_guard [int stop] int [
+    bytes data = bytes.from_str 'a'
+    if [stop] [
+        bytes.free data
+        return 97
+    ]
+    int result = bytes.at data, 0
+    bytes.free data
+    = result
+]
+
+fn read_replacement [int choose] int [
+    bytes data = bytes.from_str 'a'
+    if [choose] [
+        bytes.free data
+    ] else [
+        bytes.free data
+    ]
+    data = bytes.from_str 'b'
+    int result = bytes.at data, 0
+    bytes.free data
+    = result
+]
+
+fn main [] int [
+    if [read_byte 0 ne 97 or read_byte 1 ne 97] [ = 1 ]
+    if [read_after_guard 0 ne 97 or read_after_guard 1 ne 97] [ = 2 ]
+    if [read_replacement 0 ne 98 or read_replacement 1 ne 98] [ = 3 ]
+    if [read_copy 0 ne 99 or read_copy 1 ne 99] [ = 4 ]
+    = 0
+]
+
+fn read_copy [int choose] int [
+    bytes data = bytes.from_str 'c'
+    bytes copy = bytes.slice data, 0, 1
+    if [choose] [
+        bytes.free data
+    ] else [
+        bytes.free data
+    ]
+    bytes alias = copy
+    int result = bytes.at alias, 0
+    bytes.free copy
+    = result
+]

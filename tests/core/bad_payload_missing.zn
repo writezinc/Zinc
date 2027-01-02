@@ -1,0 +1,5 @@
+enum Result [ Empty, Ok [int] ]
+fn main [] int [
+    Result value = Result.Ok
+    = 0
+]

@@ -1,0 +1,129 @@
+# Euclidean embedding of the exterior t=constant, theta=pi/2 Kerr
+# two-metric. q=sqrt(r-r+) removes the integrable horizon singularity.
+use 'zinc-math' as m
+use './ink' as ink
+use './kerr' as kr
+
+pub fn radius [float r] float [
+    = m.sqrt [r mul r add kr.a mul kr.a mul [1.0 add 2.0 div r]]
+]
+
+pub fn slope [float q] float [
+    float r = kr.horizon add q mul q
+    float drho = 2.0 mul q mul [r sub kr.a mul kr.a div [r mul r]] div radius r
+    float radial = 4.0 mul r mul r div [r sub kr.cauchy []]
+    = m.sqrt [m.max 0.0, [radial sub drho mul drho]]
+]
+
+# Proper meridional length from the horizon in units M. With
+# b=sqrt(1-a^2), r=1+b cosh(t), the integral is b sinh(t)+t.
+# Use 2 asinh(q/sqrt(2b)) to retain precision at the inner rim.
+pub fn length [float q] float [
+    float b = kr.horizon sub 1.0
+    float t = q div m.sqrt [2.0 mul b]
+    = q mul [m.sqrt [q mul q add 2.0 mul b]] add 2.0 mul m.log [t add m.sqrt [1.0 add t mul t]]
+]
+
+# Walk along the surface in proper length. The inverse is monotone
+# and dl/dq = 2 r / sqrt(q^2 + 2b) is regular even at q=0.
+pub fn advance [float previous, float target] float [
+    float q = previous
+    int k = 0
+    while [k lt 5] [
+        float error = target sub length q
+        if [m.fabs error lt 0.00000000001] [ break ]
+        float r = kr.horizon add q mul q
+        q = q add error mul [m.sqrt [r sub kr.cauchy []]] div [2.0 mul r]
+        k = k add 1
+    ]
+    = q
+]
+
+pub fn rise [float lo, float hi] float [
+    float mid = [lo add hi] mul 0.5
+    = [hi sub lo] mul [[slope lo] add 4.0 mul [slope mid] add slope hi] div 6.0
+]
+
+fn dot [ptr int pixels, int x, int y, float value] int [
+    if [x lt 0 or x ge 1280 or y lt 0 or y ge 720] [ = 0 ]
+    int p = y mul 1280 add x
+    int l = [m.min value, 255.0] as int
+    int source = pixels[p]
+    int red = m.clamp_int [[source shr 16] add l div 3], 0, 255
+    int green = m.clamp_int [[[source shr 8] band 255] add l mul 2 div 3], 0, 255
+    int blue = m.clamp_int [[source band 255] add l], 0, 255
+    pixels[p] = [red shl 16] bor [green shl 8] bor blue
+    = 0
+]
+
+fn line [ptr int pixels, float x, float y, float endx, float endy, float light] int [
+    float dx = endx sub x
+    float dy = endy sub y
+    float steps = m.max 1.0, [m.ceil [m.max [m.fabs dx], [m.fabs dy]]]
+    float i = 0.0
+    while [i lt steps] [
+        int a = m.floor_int x
+        int b = m.floor_int y
+        float u = x sub m.to_float a
+        float v = y sub m.to_float b
+        dot pixels, a, b, [light mul [1.0 sub u] mul [1.0 sub v]]
+        dot pixels, [a add 1], b, [light mul u mul [1.0 sub v]]
+        dot pixels, a, [b add 1], [light mul [1.0 sub u] mul v]
+        dot pixels, [a add 1], [b add 1], [light mul u mul v]
+        x = x add dx div steps
+        y = y add dy div steps
+        i = i add 1.0
+    ]
+    = 0
+]
+
+pub fn draw [ptr int pixels, float s, float c, float cr, float sr, float span, bool debug] int [
+    # The projection is a reference diagram. The exterior BL slice
+    # has no continuation as a spatial surface across the horizon.
+    float scale = m.min 48.0, [1280.0 div span]
+    float q = 0.0
+    float z = 0.0
+    float prev = radius kr.horizon
+    int j = 0
+    while [j le 208] [
+        float last_q = q
+        q = advance last_q, [m.to_float j mul 0.125]
+        float old = z
+        if [j gt 0] [ z = z add rise last_q, q ]
+        float rho = radius [kr.horizon add q mul q]
+        int n = 48
+        if [j mod 8 eq 0] [ n = 384 ]
+        float x0 = 0.0
+        float y0 = 0.0
+        int i = 0
+        while [i le n] [
+            float phi = 6.283185307179586 mul m.to_float i div m.to_float n
+            float dx = scale mul m.cos phi
+            float dy = scale mul s mul m.sin phi
+            float height = scale mul c mul [z sub 9.0]
+            float vx = dx mul cr add dy mul sr
+            float vy = dy mul cr sub dx mul sr
+            float x = 640.0 add vx mul rho sub height mul sr
+            float y = 360.0 add vy mul rho sub height mul cr
+            float bright = 66.0 add 24.0 mul m.sin phi
+            if [j mod 8 eq 0 and i gt 0] [
+                if [j eq 0] [ bright = 125.0 ]
+                line pixels, x0, y0, x, y, bright
+            ]
+            if [j gt 0 and i lt n and i mod [n div 48] eq 0] [
+                float last = scale mul c mul [old sub 9.0]
+                line pixels, [640.0 add vx mul prev sub last mul sr], [360.0 add vy mul prev sub last mul cr], x, y, bright
+            ]
+            x0 = x
+            y0 = y
+            i = i add 1
+        ]
+        prev = rho
+        j = j add 1
+    ]
+    if [debug] [
+        ink.target pixels, 1280
+        ink.label 482, 112, 'EQUATORIAL SLICE / 1 RG PER RING', 2, 12040119
+    ]
+    = 0
+]

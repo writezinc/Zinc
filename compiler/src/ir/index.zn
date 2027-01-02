@@ -1,0 +1,124 @@
+# Compact indexed view over the serialized Zinc IR arena.
+# The arena owns the text once; this table stores only record start offsets so
+# middle-end passes can revisit records without rescanning the whole function.
+#
+# str.at and str.slice look for the terminator from the start of the string,
+# which makes a walk over a large function quadratic. Each index therefore
+# owns a byte copy of its text, found through the address of its offsets.
+# cuts holds seven positions per record: where each of the six fields starts,
+# and one past the separator that ends the last one.
+struct IrIndexView [
+    ptr int starts
+    bytes raw
+    ptr int cuts
+    ptr IrIndexView next
+]
+ptr IrIndexView g_ir_index_views = null
+
+fn ir_index_view [ptr int starts] ptr IrIndexView [
+    ptr IrIndexView view = g_ir_index_views
+    while [view] [
+        if [view.starts eq starts] [ = view ]
+        view = view.next
+    ]
+    = null
+]
+
+fn ir_index_release [ptr int starts] int [
+    ptr IrIndexView view = g_ir_index_views
+    ptr IrIndexView previous = null
+    while [view] [
+        if [view.starts eq starts] [
+            if [previous] [ previous.next = view.next ] else [ g_ir_index_views = view.next ]
+            bytes.free view.raw
+            sys.free view.cuts
+            sys.free view
+            = 1
+        ]
+        previous = view
+        view = view.next
+    ]
+    = 0
+]
+
+fn ir_index_free [ptr int starts] int [
+    ir_index_release starts
+    sys.free starts
+    = 0
+]
+
+fn ir_index_record_count [str code] int [
+    bytes raw = bytes.from_str code
+    if [not raw] [ = fatal 'could not allocate IR scan buffer' ]
+    int n = bytes.len raw
+    int i = 0
+    int count = 0
+    while [i lt n] [
+        if [bytes.at raw, i eq 10] [ count = count add 1 ]
+        i = i add 1
+    ]
+    bytes.free raw
+    = count
+]
+
+# Pair every filled index with ir_index_free.
+fn ir_index_fill [str code, int count, ptr int starts] int [
+    bytes raw = bytes.from_str code
+    ptr IrIndexView view = sys.alloc 1
+    ptr int cuts = sys.alloc [[count add 1] mul 7]
+    if [not raw or not view or not cuts] [ = fatal 'could not allocate IR index' ]
+    # Refilling the same offsets replaces their previous text.
+    ir_index_release starts
+    view[0] = IrIndexView [starts, raw, cuts, g_ir_index_views]
+    g_ir_index_views = view
+    int n = bytes.len raw
+    int i = 0
+    int record = 0
+    while [record lt count] [
+        starts[record] = i
+        int cut = record mul 7
+        int limit = cut add 7
+        cuts[cut] = i
+        cut = cut add 1
+        while [i lt n] [
+            int c = bytes.at raw, i
+            if [c eq 10] [ break ]
+            i = i add 1
+            if [c eq 124 and cut lt limit] [
+                cuts[cut] = i
+                cut = cut add 1
+            ]
+        ]
+        # Missing fields are empty.
+        while [cut lt limit] [
+            cuts[cut] = i add 1
+            cut = cut add 1
+        ]
+        i = i add 1
+        record = record add 1
+    ]
+    starts[count] = n
+    = 0
+]
+
+fn ir_index_line [str code, ptr int starts, int index] str [
+    ptr IrIndexView view = ir_index_view starts
+    bytes raw = view.raw
+    int start = starts[index]
+    int next_index = index add 1
+    int stop = starts[next_index]
+    int last = stop sub 1
+    if [stop gt start and bytes.at raw, last eq 10] [ stop = last ]
+    = source_span raw, start, stop
+]
+
+fn ir_index_field [str code, ptr int starts, int index, int wanted] str [
+    ptr IrIndexView view = ir_index_view starts
+    ptr int cuts = view.cuts
+    int at = index mul 7 add wanted
+    int next = at add 1
+    int start = cuts[at]
+    int stop = cuts[next] sub 1
+    if [stop le start] [ = str.slice '', 0, 0 ]
+    = source_span view.raw, start, stop
+]

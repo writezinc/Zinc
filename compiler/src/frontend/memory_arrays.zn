@@ -1,0 +1,264 @@
+fn pointee_type [str typ] str [
+    if [str.starts typ, 'ptr '] [
+        = str.slice typ, 4, str.len typ
+    ]
+    = 'int'
+]
+
+# Whether the tokens from `sys` on are a memory operation, which is not an
+# ordinary call as `sys.panic` is.
+fn sys_memory_next [] bool [
+    if [not str.eq g_kind, 'id' or not str.eq g_text, 'sys'] [ = false ]
+    int i = g_pos
+    int n = bytes.len g_src_bytes
+    while [i lt n and [bytes.at g_src_bytes, i eq 32 or bytes.at g_src_bytes, i eq 46]] [ i = i add 1 ]
+    # alloc, realloc and free begin with a, r and f; panic does not.
+    = i ge n or bytes.at g_src_bytes, i ne 112
+]
+
+fn emit_sys_memory [str target_type] str [
+    expect_id 'sys'
+    expect_kind 'dot'
+    str method = g_text
+    next_tok 0
+
+    if [str.eq method, 'alloc'] [
+        str actual_target = target_type
+        if [not str.starts actual_target, 'ptr '] [
+            fail_prev 'sys.alloc requires a pointer destination type'
+            actual_target = 'ptr int'
+        ]
+        str count = parse_expr 6
+        str count_type = g_expr_type
+        if [not str.eq count_type, 'int' and not str.eq count_type, 'char'] [
+            str msg = str.concat 'sys.alloc count must be int, got ', count_type
+            fail_prev msg
+            count = '0'
+        ]
+        else [ count = intify count, count_type ]
+        str out = ir_alloc actual_target, count
+        if [sbc_owning [pointee_type actual_target]] [ sbc_zero_owned out, [pointee_type actual_target] ]
+        g_expr_type = actual_target
+        g_expr_addr = ''
+        = out
+    ]
+
+    if [str.eq method, 'realloc'] [
+        str old = parse_expr 6
+        str old_type = g_expr_type
+        if [not str.starts old_type, 'ptr '] [
+            str pmsg = str.concat 'sys.realloc expects pointer, got ', old_type
+            fail_prev pmsg
+        ]
+        else [
+            if [ir_is_recently_freed old] [ fail_prev 'cannot reallocate a freed allocation' ]
+            else [
+                if [g_ir_has_bytes_view and ir_bytes_view_state old ne 0] [
+                    fail_prev 'cannot reallocate bytes.ptr data; allocate a new bytes buffer instead'
+                ]
+            ]
+        ]
+        if [str.eq g_kind, 'comma'] [ next_tok 0 ]
+        else [ fail 'sys.realloc expects pointer and count' ]
+        str count2 = parse_expr 6
+        str count_type2 = g_expr_type
+        if [not str.eq count_type2, 'int' and not str.eq count_type2, 'char'] [
+            str cmsg = str.concat 'sys.realloc count must be int, got ', count_type2
+            fail_prev cmsg
+            count2 = '0'
+        ]
+        else [ count2 = intify count2, count_type2 ]
+        str actual_type = target_type
+        if [not str.starts actual_type, 'ptr '] [ actual_type = old_type ]
+        str out2 = ir_realloc actual_type, old, count2
+        g_expr_type = actual_type
+        g_expr_addr = ''
+        = out2
+    ]
+
+    if [str.eq method, 'free'] [
+        str old2 = parse_expr 6
+        str old_type2 = g_expr_type
+        if [not str.starts old_type2, 'ptr ' and not str.eq old_type2, 'str'] [
+            str fmsg = str.concat 'sys.free expects pointer, got ', old_type2
+            fail_prev fmsg
+        ]
+        ir_free old2
+        g_expr_type = 'int'
+        g_expr_addr = ''
+        = '0'
+    ]
+
+    fail_prev 'unknown sys memory operation'
+    g_expr_type = target_type
+    g_expr_addr = ''
+    = '0'
+]
+
+fn emit_array_element_addr [str addr, str array_type, str index] str [
+    = ir_array_addr array_type, addr, index
+]
+
+fn emit_array_store [str addr, str array_type, str elem_type, str index, str value] int [
+    str gep = emit_array_element_addr addr, array_type, index
+    store_typed_value gep, elem_type, value
+    = 0
+]
+
+fn parse_array_literal_into [str addr, str array_type] int [
+    str elem_type = array_elem_type array_type
+    str expected_count = array_count_text array_type
+    expect_kind 'lb'
+    int index = 0
+    int overflowed = 0
+    while [not str.eq g_kind, 'rb' and not str.eq g_kind, 'eof'] [
+        str index_text = int.str index
+        int in_range = 1
+        if [overflowed] [ in_range = 0 ]
+        else [
+            if [str.eq index_text, expected_count] [
+                in_range = 0
+                overflowed = 1
+                fail 'too many values in array literal'
+            ]
+        ]
+
+        str elem_addr = ''
+        if [in_range] [ elem_addr = emit_array_element_addr addr, array_type, index_text ]
+
+        if [str.starts elem_type, 'arr ' and str.eq g_kind, 'lb'] [
+            if [in_range] [ parse_array_literal_into elem_addr, elem_type ]
+            else [
+                str dummy = ir_stack_alloc elem_type
+                parse_array_literal_into dummy, elem_type
+            ]
+        ]
+        else [
+            str value = parse_expr 0
+            str value_type = g_expr_type
+            str value_addr = g_expr_addr
+            if [in_range] [
+                value = checked_cast value, value_type, elem_type
+                value = materialize_array_value value, elem_type, value_addr
+                store_typed_value elem_addr, elem_type, value
+            ]
+        ]
+
+        index = index add 1
+        if [str.eq g_kind, 'comma'] [ next_tok 0 ]
+        else [ break ]
+    ]
+    expect_kind 'rb'
+    str actual_count = int.str index
+    if [not str.eq actual_count, expected_count] [
+        fail_prev 'array literal length does not match its fixed array type'
+    ]
+    = 0
+]
+
+fn parse_inferred_array_decl_ir [str name] int [
+    expect_kind 'lb'
+    str values = ''
+    str elem_type = ''
+    int count = 0
+    while [not str.eq g_kind, 'rb' and not str.eq g_kind, 'eof'] [
+        if [str.eq g_kind, 'lb'] [
+            fail 'nested inferred arrays require an explicit array type'
+            = 0
+        ]
+        str value = parse_expr 0
+        str value_type = g_expr_type
+        str value_addr = g_expr_addr
+        if [count eq 0] [ elem_type = value_type ]
+        else [
+            value = checked_cast value, value_type, elem_type
+            value_type = elem_type
+        ]
+        value = materialize_array_value value, elem_type, value_addr
+        str key = int.str count
+        values = map_put values, key, value
+        count = count add 1
+        if [str.eq g_kind, 'comma'] [ next_tok 0 ]
+        else [ break ]
+    ]
+    expect_kind 'rb'
+    if [count eq 0] [ elem_type = 'int' ]
+
+    str array_type = str.concat 'arr ', int.str count
+    array_type = str.concat array_type, ' '
+    array_type = str.concat array_type, elem_type
+    g_locals = map_put g_locals, name, array_type
+    str addr = ir_stack_alloc array_type
+    g_local_addrs = map_put g_local_addrs, name, addr
+    if [g_sbc] [ sbc_name_local addr, name ]
+    if [g_debug] [ g_dbg_locals = map_put g_dbg_locals, addr, name ]
+
+    int index = 0
+    while [index lt count] [
+        str index_text = int.str index
+        str stored = map_get values, index_text
+        emit_array_store addr, array_type, elem_type, index_text, stored
+        index = index add 1
+    ]
+    = 0
+]
+
+fn parse_explicit_array_decl_ir [str name, str typ] int [
+    g_locals = map_put g_locals, name, typ
+    str addr = ir_stack_alloc typ
+    g_local_addrs = map_put g_local_addrs, name, addr
+    if [g_sbc] [ sbc_name_local addr, name ]
+    if [g_debug] [ g_dbg_locals = map_put g_dbg_locals, addr, name ]
+
+    if [str.eq g_kind, 'lb'] [
+        parse_array_literal_into addr, typ
+        = 0
+    ]
+
+    str value = parse_expr 0
+    str value_type = g_expr_type
+    str value_addr = g_expr_addr
+    value = checked_cast value, value_type, typ
+    value = materialize_array_value value, typ, value_addr
+    store_typed_value addr, typ, value
+    = 0
+]
+
+fn parse_decl_ir [int unused] int [
+    str typ = parse_type 0
+    str name = g_text
+    str name_file = g_tok_file
+    int name_line = g_tok_line
+    int name_start = g_tok_start
+    int name_end = g_tok_end
+    str existing = map_get g_locals, name
+    if [not str.eq existing, ''] [
+        str dmsg = str.concat 'duplicate local: ', name
+        fail dmsg
+    ]
+    next_tok 0
+    expect_kind 'assign'
+    if [str.eq typ, 'arr'] [
+        = parse_inferred_array_decl_ir name
+    ]
+    if [str.starts typ, 'arr '] [
+        = parse_explicit_array_decl_ir name, typ
+    ]
+    g_locals = map_put g_locals, name, typ
+    str addr = ir_stack_alloc typ
+    g_local_addrs = map_put g_local_addrs, name, addr
+    if [g_sbc] [ sbc_name_local addr, name ]
+    if [g_debug] [ g_dbg_locals = map_put g_dbg_locals, addr, name ]
+    note_decl name, addr, name_file, name_line, name_start, name_end
+    str value = ''
+    if [sys_memory_next []] [
+        value = emit_sys_memory typ
+    ]
+    else [
+        value = parse_expr 0
+    ]
+    str vt = g_expr_type
+    value = checked_cast value, vt, typ
+    ir_store typ, value, addr
+    = 0
+]

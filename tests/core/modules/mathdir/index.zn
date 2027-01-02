@@ -1,0 +1,3 @@
+pub fn forty [] int [
+    = 41
+]

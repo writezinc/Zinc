@@ -1,0 +1,5 @@
+use './modules/private_exports.zn'
+
+fn main [] int [
+    = hidden_value
+]

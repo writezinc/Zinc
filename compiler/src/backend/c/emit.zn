@@ -1,0 +1,1016 @@
+# C lowering backend for Zinc typed IR.
+#
+# Release builds may compile through GCC instead of clang. This backend writes
+# one C file with no headers, only declarations of what it calls. It reads the
+# same IR records as the LLVM backend and must keep the same meaning. The driver
+# passes the flags that make C's rules match: wrapping integers, no strict
+# aliasing and no fused multiply-add.
+
+bool g_emit_c = false
+# Set when the program needs something this backend does not write. zincc then
+# says so with status 3, and the driver builds through clang.
+bool g_c_unsupported = false
+str g_c_types = ''
+str g_c_externs = ''
+str g_c_runtime = ''
+# The text of each string literal, by number.
+str g_c_literals = ''
+str g_c_slots = ''
+str g_c_phi = ''
+str g_c_block = ''
+# While a function is unfolded, calls to it go to this copy instead.
+str g_c_self = ''
+str g_c_self_target = ''
+
+# A line that has to come before every function: types, data and declarations.
+fn c_header [str text] int [
+    backend_emit_string_line text
+    = 0
+]
+
+fn c_join [str first, str second, str third] str [
+    = str.concat [str.concat first, second], third
+]
+
+# Text after the first `skip` characters.
+fn c_rest [str text, int skip] str [ = str.slice text, skip, str.len text ]
+
+# A Zinc name as part of a C identifier. GCC allows '$' in them, which no Zinc
+# name holds.
+fn c_mangle [str name] str [
+    str out = ''
+    int i = 0
+    int n = str.len name
+    while [i lt n] [
+        int c = str.at name, i
+        bool plain = c eq 95 or [c ge 48 and c le 57] or [c ge 65 and c le 90] or [c ge 97 and c le 122]
+        if [plain] [ out = str.concat out, str.slice name, i, [i add 1] ]
+        else [
+            if [c eq 46 or c eq 36] [ out = str.concat out, '$' ]
+            else [ out = c_join out, '$', int.str c ]
+        ]
+        i = i add 1
+    ]
+    = out
+]
+
+fn c_scalar_type [str typ] bool [
+    = str.eq typ, 'int' or str.eq typ, 'char' or str.eq typ, 'bool' or str.eq typ, 'float' or str.eq typ, 'long' or str.eq typ, 'f32'
+]
+
+fn c_type [str typ] str [
+    if [str.eq typ, 'int' or str.eq typ, 'char'] [ = 'int' ]
+    if [str.eq typ, 'bool'] [ = '_Bool' ]
+    if [str.eq typ, 'float'] [ = 'double' ]
+    if [str.eq typ, 'long'] [ = 'long long' ]
+    if [str.eq typ, 'f32'] [ = 'float' ]
+    if [str.eq typ, 'str' or str.eq typ, 'bytes' or str.starts typ, 'ptr ' or str.starts typ, 'fn('] [ = 'void *' ]
+    if [str.eq typ, 'void'] [ = 'void' ]
+    if [is_aggregate_type typ] [ = c_aggregate typ ]
+    g_c_unsupported = true
+    = 'int'
+]
+
+# The name of a struct or array type, defining it and what it holds first. An
+# array is wrapped in a struct so that it can be copied like any other value.
+fn c_aggregate [str typ] str [
+    str name = ''
+    if [str.starts typ, 'arr '] [ name = str.concat 'struct A_', c_mangle typ ]
+    else [ name = str.concat 'struct S_', c_mangle typ ]
+    if [not str.eq [map_get g_c_types, typ], ''] [ = name ]
+    g_c_types = map_put g_c_types, typ, '1'
+    str body = ''
+    if [str.starts typ, 'arr '] [
+        str elem = c_type [array_elem_type typ]
+        body = c_join elem, ' e[', [array_count_text typ]
+        body = str.concat body, ']; '
+    ]
+    else [
+        int i = 0
+        str field = struct_field_name typ, i
+        while [str.len field and not g_fatal_error] [
+            str held = c_type [struct_field_type typ, field]
+            str member = c_join held, ' f', [int.str i]
+            body = c_join body, member, '; '
+            i = i add 1
+            field = struct_field_name typ, i
+        ]
+    ]
+    str head = str.concat name, ' { '
+    c_header [c_join head, body, '};']
+    = name
+]
+
+# An operand of an instruction.
+fn c_value [str value, str typ] str [
+    if [str.starts value, '$v'] [ = str.concat 'r', c_rest value, 2 ]
+    if [str.starts value, '$p:'] [ = str.concat 'a_', c_mangle [c_rest value, 3] ]
+    if [str.starts value, '$f:'] [ = c_join '((void *)&', [c_symbol [c_rest value, 3]], ')' ]
+    if [str.starts value, '$g:'] [ = c_join '((void *)&g_', [c_mangle [c_rest value, 3]], ')' ]
+    if [str.starts value, '$s:'] [ = c_join '((void *)z_s', [c_rest value, 3], ')' ]
+    if [str.eq value, '$zero'] [
+        if [is_aggregate_type typ] [ = c_join '((', [c_type typ], '){0})' ]
+        = '0'
+    ]
+    if [str.eq value, 'null' or str.eq value, 'false'] [ = '0' ]
+    if [str.eq value, 'true'] [ = '1' ]
+    = value
+]
+
+# An element of a global's initializer, which must be a C constant.
+fn c_constant [str value, str typ] str [
+    if [str.starts value, '{'] [ = value ]
+    if [str.eq value, '$zero'] [
+        if [is_aggregate_type typ] [ = '{0}' ]
+        = '0'
+    ]
+    = c_value value, typ
+]
+
+fn c_const_array [str typ, str values, int count] str [
+    str elem = array_elem_type typ
+    str out = '{ { '
+    int i = 0
+    while [i lt count] [
+        if [i gt 0] [ out = str.concat out, ', ' ]
+        str value = map_get values, [int.str i]
+        out = str.concat out, c_constant value, elem
+        i = i add 1
+    ]
+    = str.concat out, ' } }'
+]
+
+fn c_const_struct [str typ, str values, int count] str [
+    str out = '{ '
+    int i = 0
+    while [i lt count] [
+        if [i gt 0] [ out = str.concat out, ', ' ]
+        str field = struct_field_name typ, i
+        str value = map_get values, [int.str i]
+        out = str.concat out, c_constant value, [struct_field_type typ, field]
+        i = i add 1
+    ]
+    = str.concat out, ' }'
+]
+
+fn c_register_string [int id, str text] int [
+    g_c_literals = map_put g_c_literals, [int.str id], text
+    int n = str.len text
+    bytes escaped = bytes.alloc [n mul 4 add 1]
+    int i = 0
+    while [i lt n] [
+        int ch = str.at text, i
+        if [ch lt 0] [ ch = ch add 256 ]
+        int at = i mul 4
+        bytes.set escaped, at, 92
+        bytes.set escaped, [at add 1], [48 add [ch div 64]]
+        bytes.set escaped, [at add 2], [48 add [[ch div 8] mod 8]]
+        bytes.set escaped, [at add 3], [48 add [ch mod 8]]
+        i = i add 1
+    ]
+    str data = bytes.to_str escaped
+    bytes.free escaped
+    str decl = c_join 'static const char z_s', [int.str id], '[] = '
+    str quote = str.chr 34
+    decl = c_join decl, quote, data
+    c_header [c_join decl, quote, ';']
+    = 0
+]
+
+fn c_global_decl [str name, str typ, str value] int [
+    str held = c_type typ
+    str text = c_join held, ' g_', [c_mangle name]
+    text = c_join text, ' = ', [c_constant value, typ]
+    c_header [str.concat text, ';']
+    = 0
+]
+
+# Declares a runtime function, and records the C name to call it by. A symbol
+# with a dot in it is not a C name, so it is given one.
+fn c_runtime [str symbol, str result, str params] int [
+    str name = symbol
+    str label = ''
+    int i = 0
+    while [i lt str.len symbol] [
+        if [str.at symbol, i eq 46] [
+            name = str.concat 'zr_', c_mangle symbol
+            str quote = str.chr 34
+            label = c_join ' __asm__(', quote, symbol
+            label = c_join label, quote, ')'
+            break
+        ]
+        i = i add 1
+    ]
+    g_c_runtime = map_put g_c_runtime, symbol, name
+    str text = c_join result, ' ', name
+    text = c_join text, '(', params
+    text = c_join text, ')', label
+    c_header [str.concat text, ';']
+    = 0
+]
+
+# Runtime functions copied here in C, so that GCC can inline them. Each does
+# what its namesake in runtime/zinc_runtime.ll or zinc_bytes.ll does, and the temp ones work on
+# the same state: a change to one has to be made to the other. A helper is
+# written out when a program first uses it. '' if symbol has none.
+fn c_helper [str symbol] str [
+    str name = ''
+    if [str.eq symbol, 'zinc_str_at'] [ name = 'zi_str_at' ]
+    if [str.eq symbol, 'zinc_str_eq'] [ name = 'zi_str_eq' ]
+    if [str.eq symbol, 'zinc_str_starts'] [ name = 'zi_str_starts' ]
+    if [str.eq symbol, 'zinc_temp_begin'] [ name = 'zi_temp_begin' ]
+    if [str.eq symbol, 'zinc_temp_end'] [ name = 'zi_temp_end' ]
+    if [str.eq symbol, 'zinc_free'] [ name = 'zi_free' ]
+    if [str.eq symbol, 'zinc_bytes_len'] [ name = 'zi_bytes_len' ]
+    if [str.eq symbol, 'zinc_bytes_at'] [ name = 'zi_bytes_at' ]
+    if [str.eq symbol, 'zinc_bytes_set'] [ name = 'zi_bytes_set' ]
+    if [str.eq name, '' or not str.eq [map_get g_c_types, name], ''] [ = name ]
+    g_c_types = map_put g_c_types, name, '1'
+    if [str.eq name, 'zi_str_at'] [
+        c_header 'static inline int zi_str_at(const char *s, int i) {'
+        c_header '    return s && i >= 0 && (unsigned long)i < __builtin_strnlen(s, (long)i + 1) ? (unsigned char)s[i] : 0; }'
+    ]
+    if [str.eq name, 'zi_str_eq'] [
+        c_header 'static inline int zi_str_eq(const char *a, const char *b) {'
+        c_header '    return a && b ? __builtin_strcmp(a, b) == 0 : a == b; }'
+    ]
+    if [str.eq name, 'zi_str_starts'] [
+        c_header 'static inline int zi_str_starts(const char *s, const char *prefix) {'
+        c_header '    if (!s || !prefix) return 0;'
+        c_header '    for (long i = 0;; i++) { if (!prefix[i]) return 1; if (s[i] != prefix[i]) return 0; } }'
+    ]
+    # Bytes are their length, as a long, and then the data.
+    if [str.eq name, 'zi_bytes_len'] [
+        c_header 'static inline int zi_bytes_len(const void *b) { return b ? (int)*(const long *)b : 0; }'
+    ]
+    if [str.eq name, 'zi_bytes_at'] [
+        c_header 'static inline int zi_bytes_at(const void *b, int i) {'
+        c_header '    return b && i >= 0 && (unsigned long)i < *(const unsigned long *)b ? ((const unsigned char *)b)[8 + (long)i] : 0; }'
+    ]
+    if [str.eq name, 'zi_bytes_set'] [
+        c_header 'static inline int zi_bytes_set(void *b, int i, int value) {'
+        c_header '    if (!b || i < 0 || (unsigned long)i >= *(const unsigned long *)b) return 0;'
+        c_header '    ((unsigned char *)b)[8 + (long)i] = value;'
+        c_header '    return 1; }'
+    ]
+    if [str.eq name, 'zi_temp_begin'] [
+        c_need_temp_state []
+        c_header 'static inline int zi_temp_begin(void) {'
+        c_header '    if (zt_skipped) { zt_skipped++; return 0; }'
+        c_header '    void **level = zt_idle;'
+        c_header '    if (level) zt_idle = level[0];'
+        c_header '    else {'
+        c_header '        level = malloc(24);'
+        c_header '        if (!level) { zt_skipped++; return 0; }'
+        c_header '        level[1] = 0;'
+        c_header '        *(_Bool *)(level + 2) = (unsigned long)zt_records++ < 64; }'
+        c_header '    level[0] = zt_top;'
+        c_header '    zt_top = level;'
+        c_header '    return 0; }'
+    ]
+    if [str.eq name, 'zi_temp_end'] [
+        c_need_temp_state []
+        c_header 'static inline int zi_temp_end(void) {'
+        c_header '    if (zt_skipped) { zt_skipped--; return 0; }'
+        c_header '    void **level = zt_top;'
+        c_header '    if (!level) return 0;'
+        c_header '    void **first = level[1];'
+        c_header '    if (first) {'
+        c_header '        if (!first[0] && (unsigned long)first[1] <= 16384 && *(_Bool *)(level + 2)) first[2] = 0;'
+        c_header '        else {'
+        c_header '            for (void **chunk = first; chunk;) { void **older = chunk[0]; zinc_temp_release(chunk); chunk = older; }'
+        c_header '            level[1] = 0; } }'
+        c_header '    zt_top = level[0];'
+        c_header '    level[0] = zt_idle;'
+        c_header '    zt_idle = level;'
+        c_header '    return 0; }'
+    ]
+    if [str.eq name, 'zi_free'] [
+        c_need_temp_state []
+        c_header 'static inline void zi_free(void *p) {'
+        c_header '    for (void **level = zt_top; level; level = level[0])'
+        c_header '        for (char **chunk = level[1]; chunk; chunk = (char **)chunk[0])'
+        c_header '            if ((unsigned long)p - ((unsigned long)chunk + 32) < ((unsigned long *)chunk)[2]) return;'
+        c_header '    free(p); }'
+    ]
+    = name
+]
+
+fn c_need_temp_state [] int [
+    if [not str.eq [map_get g_c_types, 'temp state'], ''] [ = 0 ]
+    g_c_types = map_put g_c_types, 'temp state', '1'
+    c_temp_state 'void *', 'zt_top', 'zinc.temp.top'
+    c_temp_state 'void *', 'zt_idle', 'zinc.temp.idle'
+    c_temp_state 'long', 'zt_records', 'zinc.temp.records'
+    c_temp_state 'long', 'zt_skipped', 'zinc.temp.skipped'
+    c_runtime 'zinc_temp_release', 'void', 'void *'
+    c_header 'void abort(void);'
+    = 0
+]
+
+# One of the runtime's per-thread variables, under a C name.
+fn c_temp_state [str held, str name, str symbol] int [
+    str quote = str.chr 34
+    # The runtime is part of the program, so they are at fixed offsets.
+    str text = c_join 'extern __thread __attribute__((tls_model(', quote, 'local-exec'
+    text = c_join text, quote, '), visibility('
+    text = c_join text, quote, 'hidden'
+    text = c_join text, quote, '))) '
+    text = c_join text, held, ' '
+    text = c_join text, name, ' __asm__('
+    text = c_join text, quote, symbol
+    c_header [c_join text, quote, ');']
+    = 0
+]
+
+fn c_module_begin [int unused] int [
+    backend_clear_chunks []
+    g_c_types = map_new []
+    g_c_externs = map_new []
+    g_c_literals = map_new []
+    g_c_runtime = map_new []
+    g_c_unsupported = false
+    c_runtime 'zinc_read_line', 'void *', 'void'
+    c_runtime 'zinc_read_text', 'void *', 'void *'
+    c_runtime 'zinc_write_text', 'int', 'void *, void *'
+    c_runtime 'fs.read_bytes', 'void *', 'void *'
+    c_runtime 'fs.write_bytes', 'int', 'void *, void *'
+    c_runtime 'fs.copy', 'int', 'void *, void *'
+    c_runtime 'fs.exists', 'int', 'void *'
+    c_runtime 'fs.remove', 'int', 'void *'
+    c_runtime 'fs.rename', 'int', 'void *, void *'
+    c_runtime 'fs.mkdir', 'int', 'void *'
+    c_runtime 'fs.rmdir', 'int', 'void *'
+    c_runtime 'fs.chdir', 'int', 'void *'
+    c_runtime 'fs.cwd', 'void *', 'void'
+    c_runtime 'fs.list', 'void *', 'void *'
+    c_runtime 'path.join', 'void *', 'void *, void *'
+    c_runtime 'path.dirname', 'void *', 'void *'
+    c_runtime 'path.basename', 'void *', 'void *'
+    c_runtime 'path.ext', 'void *', 'void *'
+    c_runtime 'path.normalize', 'void *', 'void *'
+    c_runtime 'process.exec', 'int', 'void *, void *'
+    c_runtime 'process.spawn', 'int', 'void *, void *'
+    c_runtime 'process.wait', 'int', 'int'
+    c_runtime 'zinc_str_len', '__attribute__((pure)) int', 'void *'
+    c_runtime 'zinc_str_slice', 'void *', 'void *, int, int'
+    c_runtime 'zinc_int_str', 'void *', 'int'
+    c_runtime 'zinc_str_concat', 'void *', 'void *, void *'
+    # Concatenation with a literal, whose length does not have to be measured.
+    c_runtime 'zinc_str_concat_la', 'void *', 'const void *, long, void *'
+    c_runtime 'zinc_str_concat_lb', 'void *', 'void *, const void *, long'
+    c_runtime 'zinc_str_trim', 'void *', 'void *'
+    c_runtime 'zinc_str_chr', 'void *', 'int'
+    c_runtime 'zinc_float_str', 'void *', 'double'
+    c_runtime 'zinc_long_str', 'void *', 'long long'
+    c_runtime 'zinc_panic', 'int', 'void *'
+    c_runtime 'zinc_bytes_from_str', 'void *', 'void *'
+    c_runtime 'zinc_bytes_to_str', 'void *', 'void *'
+    c_runtime 'zinc_bytes_alloc', 'void *', 'int'
+    c_runtime 'zinc_bytes_len', '__attribute__((pure)) int', 'void *'
+    c_runtime 'zinc_bytes_at', '__attribute__((pure)) int', 'void *, int'
+    c_runtime 'zinc_bytes_set', 'int', 'void *, int, int'
+    c_runtime 'zinc_bytes_slice', 'void *', 'void *, int, int'
+    c_runtime 'zinc_bytes_concat', 'void *', 'void *, void *'
+    c_runtime 'zinc_bytes_eq', 'int', 'void *, void *'
+    c_runtime 'zinc_bytes_ptr', 'void *', 'void *'
+    c_runtime 'zinc_bytes_free', 'int', 'void *'
+    c_header 'char *getenv(const char *);'
+    c_header 'void *malloc(__SIZE_TYPE__);'
+    c_header 'void *realloc(void *, __SIZE_TYPE__);'
+    c_header 'void free(void *);'
+    c_header 'int puts(const char *);'
+    if [g_uses_temp] [
+        c_runtime 'zinc_temp_keep', 'void *', 'void *, int'
+        c_runtime 'zinc_temp_keep_many', 'int', 'void *, void *, void *, int, int'
+        c_runtime 'zinc_realloc', 'void *', 'void *, __SIZE_TYPE__'
+    ]
+    g_c_runtime = map_put g_c_runtime, 'process.env', 'zr_process$env'
+    c_header 'static void *zr_process$env(void *name) { return getenv(name); }'
+    # A count that is not positive, or too large, gives null like LLVM's helpers.
+    c_header 'static long z_alloc_size(int count, long width) { unsigned long size;'
+    c_header '    if (count <= 0 || __builtin_umull_overflow((unsigned)count, width, &size) || (long)size < 0) return 0;'
+    c_header '    return (long)size; }'
+    c_header 'static void *z_alloc(int count, long width) { long size = z_alloc_size(count, width);'
+    c_header '    return size ? malloc(size) : 0; }'
+    str grow = 'realloc'
+    if [g_uses_temp] [ grow = 'zinc_realloc' ]
+    c_header 'static void *z_realloc(void *old, int count, long width) { long size = z_alloc_size(count, width);'
+    c_header [c_join '    return size ? ', grow, '(old, size) : 0; }']
+    = 0
+]
+
+fn c_function_head [str symbol, str ret, str params, int count, str storage] str [
+    str head = str.concat storage, c_type ret
+    head = c_join head, ' ', symbol
+    head = str.concat head, '('
+    int i = 0
+    while [i lt count] [
+        if [i gt 0] [ head = str.concat head, ', ' ]
+        str held = c_type [ir_param_type params, i]
+        str named = str.concat 'a_', c_mangle [ir_param_name params, i]
+        head = c_join head, held, ' '
+        head = str.concat head, named
+        i = i add 1
+    ]
+    if [count eq 0] [ head = str.concat head, 'void' ]
+    = str.concat head, ')'
+]
+
+fn c_symbol [str name] str [
+    if [str.eq name, 'main'] [ = 'main' ]
+    str runtime = backend_symbol_name name
+    str helper = c_helper runtime
+    if [not str.eq helper, ''] [ = helper ]
+    str known = map_get g_c_runtime, runtime
+    if [not str.eq known, ''] [ = known ]
+    = str.concat 'z_', c_mangle name
+]
+
+# The Zinc type of what a C function of this ABI type returns.
+fn c_abi_type [str abi] str [
+    if [str.eq abi, 'i32'] [ = 'int' ]
+    if [str.eq abi, 'i64'] [ = 'long' ]
+    if [str.eq abi, 'double'] [ = 'double' ]
+    if [str.eq abi, 'float'] [ = 'float' ]
+    = 'void *'
+]
+
+fn c_extern_result [str abi] str [
+    int arrow = 0
+    while [str.at abi, arrow ne 62] [ arrow = arrow add 1 ]
+    = c_rest abi, [arrow add 1]
+]
+
+# A call to an `extern fn`. It is declared under another C name, so that GCC
+# does not take it for the library function it knows by that name.
+fn c_extern_call [str out, str ret_type, str name, str count_text, str args] int [
+    str abi = map_get g_extern_abis, name
+    str cname = map_get g_extern_cnames, name
+    int arrow = 0
+    while [str.at abi, arrow ne 62] [ arrow = arrow add 1 ]
+    str params = str.slice abi, 0, arrow
+    str result = c_extern_result abi
+    str target = str.concat 'x_', cname
+    # C lets sqrt set an error number. Zinc has none, so it is the instruction.
+    if [str.eq cname, 'sqrt' and str.eq abi, 'double>double'] [ target = '__builtin_sqrt' ]
+    else [
+        if [str.eq [map_get g_c_externs, cname], ''] [
+            g_c_externs = map_put g_c_externs, cname, '1'
+            str list = ''
+            int k = 0
+            while [k lt ir_parse_count_text count_text] [
+                if [k gt 0] [ list = str.concat list, ', ' ]
+                list = str.concat list, c_abi_type [extern_abi_at params, k]
+                k = k add 1
+            ]
+            if [str.eq list, ''] [ list = 'void' ]
+            str text = c_join [c_abi_type result], ' ', target
+            text = c_join text, '(', list
+            str quote = str.chr 34
+            text = c_join text, ') __asm__(', quote
+            text = c_join text, cname, quote
+            c_header [str.concat text, ');']
+        ]
+    ]
+    str call = str.concat target, '('
+    int i = 0
+    while [i lt ir_parse_count_text count_text] [
+        if [i gt 0] [ call = str.concat call, ', ' ]
+        str typ = ir_arg_type args, i
+        str value = c_value [ir_arg_value args, i], typ
+        if [str.eq [extern_abi_at params, i], 'i64'] [ value = c_join '(long)(', value, ')' ]
+        call = str.concat call, value
+        i = i add 1
+    ]
+    call = str.concat call, ');'
+    if [not str.eq ret_type, 'void'] [
+        str left = str.concat [c_value out, ret_type], ' = '
+        if [str.eq result, 'i64' and not str.eq ret_type, 'long'] [ left = str.concat left, '(int)' ]
+        call = str.concat left, call
+    ]
+    backend_emit_line call
+    = 0
+]
+
+# The text of a literal argument, or '' if the argument is not a literal.
+fn c_literal [str args, int index] str [
+    str value = ir_arg_value args, index
+    if [not str.starts value, '$s:'] [ = '' ]
+    = map_get g_c_literals, [c_rest value, 3]
+]
+
+# Comparing with a literal, which is written out byte by byte: str.starts looks
+# at its bytes, str.eq at the end of the string too. Each comparison is reached
+# only if the ones before it held, so none reads past the end.
+fn c_compare_literal [str out, str value, str literal, bool whole] int [
+    int n = str.len literal
+    if [whole] [ n = n add 1 ]
+    str test = '{ const unsigned char *s = (const void *)'
+    test = c_join test, value, '; '
+    test = c_join test, [c_value out, 'int'], ' = s'
+    int i = 0
+    while [i lt n] [
+        int byte = 0
+        if [i lt str.len literal] [ byte = str.at literal, i ]
+        if [byte lt 0] [ byte = byte add 256 ]
+        str one = c_join ' && s[', [int.str i], '] == '
+        test = c_join test, one, [int.str byte]
+        i = i add 1
+    ]
+    backend_emit_line [str.concat test, '; }']
+    = 0
+]
+
+# Writes a string function with a literal argument in a faster form. False if
+# the call is not one of those.
+fn c_literal_call [str out, str name, str args] bool [
+    if [not str.eq name, 'str.starts' and not str.eq name, 'str.eq' and not str.eq name, 'str.concat'] [ = false ]
+    str first = c_literal args, 0
+    str second = c_literal args, 1
+    str left = c_value [ir_arg_value args, 0], 'str'
+    str right = c_value [ir_arg_value args, 1], 'str'
+    if [str.eq name, 'str.concat'] [
+        str call = c_join [c_value out, 'str'], ' = ', 'zinc_str_concat_'
+        if [str.len first] [
+            call = c_join call, 'la(', left
+            call = c_join call, ', ', [int.str str.len first]
+            call = c_join call, ', ', right
+        ]
+        else [
+            if [not str.len second] [ = false ]
+            call = c_join call, 'lb(', left
+            call = c_join call, ', ', right
+            call = c_join call, ', ', [int.str str.len second]
+        ]
+        backend_emit_line [str.concat call, ');']
+        = true
+    ]
+    bool whole = str.eq name, 'str.eq'
+    # A long literal is left to the runtime.
+    if [str.len second and str.len second le 32] [
+        c_compare_literal out, left, second, whole
+        = true
+    ]
+    if [whole and str.len first and str.len first le 32] [
+        c_compare_literal out, right, first, whole
+        = true
+    ]
+    = false
+]
+
+# The type a long or f32 operation works in.
+fn c_wide_type [str name] str [
+    if [str.starts name, 'zinc.long.'] [ = 'long long' ]
+    = 'float'
+]
+
+fn c_wide_operand [str args, int index] str [
+    str typ = ir_arg_type args, index
+    str value = c_value [ir_arg_value args, index], typ
+    = c_join [c_join '(', [c_type typ], ')('], value, ')'
+]
+
+fn c_wide [str out, str ret_type, str name, str count_text, str args] int [
+    str first = c_wide_operand args, 0
+    str target = c_value out, ret_type
+    # Conversions: the operand already has its own type.
+    if [str.eq count_text, '1'] [
+        # The same bits read as another type.
+        if [str.eq name, 'zinc.long.from_bits_float' or str.eq name, 'zinc.long.to_bits_float' or str.eq name, 'zinc.f32.to_bits' or str.eq name, 'zinc.f32.from_bits'] [
+            str from = c_join '((union { ', [c_type [ir_arg_type args, 0]], ' a; '
+            str both = c_join from, [c_type ret_type], ' b; }){ .a = '
+            = c_statement target, [c_join both, first, ' }).b']
+        ]
+        if [str.eq name, 'zinc.f32.neg'] [ = c_statement target, [str.concat '-', first] ]
+        = c_statement target, [c_join [c_join '(', [c_type ret_type], ')('], first, ')']
+    ]
+    str second = c_wide_operand args, 1
+    # The operator is the part after the last dot.
+    int dot = str.len name sub 1
+    while [str.at name, dot ne 46] [ dot = dot sub 1 ]
+    str op = str.slice name, [dot add 1], [str.len name]
+    if [str.eq op, 'ushr'] [
+        str bits = c_join '(unsigned long long)(', first, ')'
+        = c_statement target, [c_join [c_join '(long long)(', bits, ' >> '], second, ')']
+    ]
+    if [str.eq op, 'shl'] [
+        str shifted = c_join '(unsigned long long)(', first, ')'
+        = c_statement target, [c_join [c_join '(long long)(', shifted, ' << '], second, ')']
+    ]
+    if [str.eq op, 'mod' and str.starts name, 'zinc.f32.'] [
+        = c_statement target, [c_join [c_join '__builtin_fmodf(', first, ', '], second, ')']
+    ]
+    = c_statement target, [c_join first, [c_operator op], second]
+]
+
+# The first argument is the function to call.
+fn c_indirect_call [str out, str ret_type, str count_text, str args] int [
+    str types = ''
+    str values = ''
+    int i = 1
+    while [i lt ir_parse_count_text count_text] [
+        if [i gt 1] [
+            types = str.concat types, ', '
+            values = str.concat values, ', '
+        ]
+        str typ = ir_arg_type args, i
+        types = str.concat types, c_type typ
+        values = str.concat values, c_value [ir_arg_value args, i], typ
+        i = i add 1
+    ]
+    if [str.eq types, ''] [ types = 'void' ]
+    str target = c_value [ir_arg_value args, 0], [ir_arg_type args, 0]
+    str head = c_join [c_join '((', [c_type ret_type], ' (*)('], types, '))'
+    str call = c_join head, target, ')('
+    call = c_join call, values, ')'
+    = c_statement [c_value out, ret_type], call
+]
+
+fn c_call [str out, str ret_type, str name, str count_text, str args] int [
+    if [is_wide_intrinsic name] [ = c_wide out, ret_type, name, count_text, args ]
+    if [str.eq name, 'zinc.fn.call'] [ = c_indirect_call out, ret_type, count_text, args ]
+    if [not str.eq [map_get g_extern_abis, name], ''] [ = c_extern_call out, ret_type, name, count_text, args ]
+    if [str.eq name, 'net.call'] [
+        g_c_unsupported = true
+        = 0
+    ]
+    if [str.eq count_text, '2' and c_literal_call out, name, args] [ = 0 ]
+    str target = ''
+    if [not str.eq g_c_self, '' and str.eq name, g_c_self] [ target = g_c_self_target ]
+    else [ target = c_symbol name ]
+    str call = str.concat target, '('
+    int i = 0
+    while [i lt ir_parse_count_text count_text] [
+        if [i gt 0] [ call = str.concat call, ', ' ]
+        str typ = ir_arg_type args, i
+        call = str.concat call, c_value [ir_arg_value args, i], typ
+        i = i add 1
+    ]
+    call = str.concat call, ');'
+    if [not str.eq ret_type, 'void'] [
+        str left = str.concat [c_value out, ret_type], ' = '
+        call = str.concat left, call
+    ]
+    backend_emit_line call
+    = 0
+]
+
+fn c_declare [str typ, str out, str prefix] int [
+    str held = c_type typ
+    str text = c_join held, ' ', prefix
+    text = str.concat text, c_rest out, 2
+    backend_emit_line [str.concat text, ';']
+    = 0
+]
+
+# Declares, at the top of the function, whatever one record defines, and notes
+# what a phi needs each block before it to assign.
+fn c_declare_record [str op, str a, str b, str c, str d, str e] int [
+    if [str.eq op, 'stack_alloc'] [
+        c_declare b, a, 'm'
+        str id = c_rest a, 2
+        str text = c_join 'void *r', id, ' = &m'
+        backend_emit_line [c_join text, id, ';']
+        = 0
+    ]
+    if [str.eq op, 'load'] [ = c_declare b, a, 'r' ]
+    if [str.eq op, 'arith_int' or str.eq op, 'bool_to_int' or str.eq op, 'float_to_int'] [ = c_declare 'int', a, 'r' ]
+    if [str.eq op, 'arith_float' or str.eq op, 'int_to_float' or str.eq op, 'bool_to_float'] [ = c_declare 'float', a, 'r' ]
+    if [str.eq op, 'logic' or str.eq op, 'not_bool' or str.eq op, 'truthy_int'] [ = c_declare 'bool', a, 'r' ]
+    if [str.eq op, 'truthy_float' or str.eq op, 'truthy_pointer'] [ = c_declare 'bool', a, 'r' ]
+    if [str.eq op, 'compare_int' or str.eq op, 'compare_bool'] [ = c_declare 'bool', a, 'r' ]
+    if [str.eq op, 'compare_pointer' or str.eq op, 'compare_float'] [ = c_declare 'bool', a, 'r' ]
+    if [str.eq op, 'array_addr' or str.eq op, 'pointer_addr' or str.eq op, 'field_addr'] [ = c_declare 'str', a, 'r' ]
+    if [str.eq op, 'alloc' or str.eq op, 'realloc'] [ = c_declare 'str', a, 'r' ]
+    if [str.eq op, 'call'] [
+        if [not str.eq b, 'void'] [ = c_declare b, a, 'r' ]
+        = 0
+    ]
+    if [str.eq op, 'phi'] [
+        c_declare b, a, 'r'
+        c_declare b, a, 'p'
+        int i = 0
+        while [i lt ir_parse_count_text c] [
+            str pair = ir_list_item e, i
+            str from = ir_pair_right pair
+            str copy = c_join 'p', [c_rest a, 2], ' = '
+            copy = c_join copy, [c_value [ir_pair_left pair], b], '; '
+            str before = map_get g_c_phi, from
+            g_c_phi = map_put g_c_phi, from, [str.concat before, copy]
+            i = i add 1
+        ]
+    ]
+    = 0
+]
+
+fn c_statement [str left, str right] int [
+    str text = c_join left, ' = ', right
+    backend_emit_line [str.concat text, ';']
+    = 0
+]
+
+# What the blocks after this one read from it.
+fn c_leave_block [] int [
+    str copies = map_get g_c_phi, g_c_block
+    if [not str.eq copies, ''] [ backend_emit_line copies ]
+    = 0
+]
+
+fn c_label [str label] str [ = str.concat 'L_', c_mangle label ]
+
+fn c_operator [str op] str [
+    if [str.eq op, 'add'] [ = ' + ' ]
+    if [str.eq op, 'sub'] [ = ' - ' ]
+    if [str.eq op, 'mul'] [ = ' * ' ]
+    if [str.eq op, 'div'] [ = ' / ' ]
+    if [str.eq op, 'mod'] [ = ' % ' ]
+    if [str.eq op, 'band' or str.eq op, 'and'] [ = ' & ' ]
+    if [str.eq op, 'bor' or str.eq op, 'or'] [ = ' | ' ]
+    if [str.eq op, 'bxor'] [ = ' ^ ' ]
+    if [str.eq op, 'shl'] [ = ' << ' ]
+    if [str.eq op, 'shr'] [ = ' >> ' ]
+    if [str.eq op, 'ne'] [ = ' != ' ]
+    if [str.eq op, 'gt'] [ = ' > ' ]
+    if [str.eq op, 'lt'] [ = ' < ' ]
+    if [str.eq op, 'ge'] [ = ' >= ' ]
+    if [str.eq op, 'le'] [ = ' <= ' ]
+    = ' == '
+]
+
+fn c_binary [str out, str op, str left, str right] int [
+    str both = ''
+    if [str.eq op, 'ushr'] [ both = str.concat [c_join [str.concat '(int)((unsigned)', left], ' >> ', right], ')' ]
+    else [ both = c_join left, [c_operator op], right ]
+    = c_statement [c_value out, 'int'], both
+]
+
+# A cast of an address to a pointer to a Zinc type.
+fn c_as [str typ, str addr] str [
+    str text = c_join '((', [c_type typ], ' *)'
+    = c_join text, [c_value addr, 'str'], ')'
+]
+
+fn c_lower_record [str op, str a, str b, str c, str d, str e] int [
+    if [str.eq op, 'label'] [
+        g_c_block = str.concat a, ''
+        backend_emit_line [str.concat [c_label a], ':;']
+        = 0
+    ]
+    if [str.eq op, 'branch'] [
+        c_leave_block []
+        backend_emit_line [c_join 'goto ', [c_label a], ';']
+        = 0
+    ]
+    if [str.eq op, 'cbranch'] [
+        c_leave_block []
+        str test = c_join 'if (', [c_value a, 'bool'], ') goto '
+        test = c_join test, [c_label b], '; else goto '
+        backend_emit_line [c_join test, [c_label c], ';']
+        = 0
+    ]
+    if [str.eq op, 'unreachable'] [
+        backend_emit_line '__builtin_unreachable();'
+        = 0
+    ]
+    if [str.eq op, 'stack_alloc'] [ = 0 ]
+    if [str.eq op, 'load'] [
+        str loaded = str.concat '*', c_as b, c
+        = c_statement [c_value a, b], loaded
+    ]
+    if [str.eq op, 'store'] [
+        str place = str.concat '*', c_as a, c
+        = c_statement place, [c_value b, a]
+    ]
+    if [str.eq op, 'array_addr'] [
+        str element = c_join '&(', [c_as b, c], '->e['
+        element = c_join element, [c_value d, 'int'], '])'
+        = c_statement [c_value a, 'str'], element
+    ]
+    if [str.eq op, 'pointer_addr'] [
+        str moved = c_join [c_as b, c], ' + ', [c_value d, 'int']
+        = c_statement [c_value a, 'str'], moved
+    ]
+    if [str.eq op, 'field_addr'] [
+        str member = c_join '&(', [c_as b, c], '->f'
+        member = c_join member, d, ')'
+        = c_statement [c_value a, 'str'], member
+    ]
+    if [str.eq op, 'truthy_pointer' or str.eq op, 'truthy_float' or str.eq op, 'truthy_int'] [
+        str set = str.concat [c_value b, 'int'], ' != 0'
+        = c_statement [c_value a, 'bool'], set
+    ]
+    if [str.eq op, 'not_bool'] [
+        str other = str.concat '!', c_value b, 'bool'
+        = c_statement [c_value a, 'bool'], other
+    ]
+    if [str.eq op, 'bool_to_int' or str.eq op, 'float_to_int'] [
+        str whole = str.concat '(int)', c_value b, 'int'
+        = c_statement [c_value a, 'int'], whole
+    ]
+    if [str.eq op, 'int_to_float' or str.eq op, 'bool_to_float'] [
+        str real = str.concat '(double)', c_value b, 'int'
+        = c_statement [c_value a, 'float'], real
+    ]
+    if [str.eq op, 'logic'] [ = c_binary a, b, [c_value c, 'bool'], [c_value d, 'bool'] ]
+    if [str.eq op, 'compare_int' or str.eq op, 'compare_bool' or str.eq op, 'compare_float'] [
+        = c_binary a, b, [c_value c, 'int'], [c_value d, 'int']
+    ]
+    # LLVM compares addresses as signed numbers.
+    if [str.eq op, 'compare_pointer'] [
+        str first = str.concat '(long)', c_value c, 'str'
+        str second = str.concat '(long)', c_value d, 'str'
+        = c_binary a, b, first, second
+    ]
+    if [str.eq op, 'arith_int'] [ = c_binary a, b, [c_value c, 'int'], [c_value d, 'int'] ]
+    if [str.eq op, 'arith_float'] [
+        if [str.eq b, 'mod'] [
+            str rest = c_join '__builtin_fmod(', [c_value c, 'float'], ', '
+            rest = c_join rest, [c_value d, 'float'], ')'
+            = c_statement [c_value a, 'float'], rest
+        ]
+        = c_binary a, b, [c_value c, 'float'], [c_value d, 'float']
+    ]
+    if [str.eq op, 'call'] [ = c_call a, b, c, d, e ]
+    if [str.eq op, 'phi'] [ = c_statement [c_value a, b], [str.concat 'p', c_rest a, 2] ]
+    if [str.eq op, 'return'] [
+        if [str.eq a, 'void'] [ backend_emit_line 'return;' ]
+        else [ backend_emit_line [c_join 'return ', [c_value b, a], ';'] ]
+        = 0
+    ]
+    if [str.eq op, 'alloc'] [
+        str made = c_join 'z_alloc(', [c_value c, 'int'], ', sizeof('
+        made = c_join made, [c_type [pointee_type b]], '))'
+        = c_statement [c_value a, 'str'], made
+    ]
+    if [str.eq op, 'realloc'] [
+        str grown = c_join 'z_realloc(', [c_value c, 'str'], ', '
+        grown = c_join grown, [c_value d, 'int'], ', sizeof('
+        grown = c_join grown, [c_type [pointee_type b]], '))'
+        = c_statement [c_value a, 'str'], grown
+    ]
+    if [str.eq op, 'free'] [
+        # The string being freed may belong to a temp block.
+        str release = 'free('
+        if [g_uses_temp] [ release = str.concat [c_helper 'zinc_free'], '(' ]
+        backend_emit_line [c_join release, [c_value a, 'str'], ');']
+        = 0
+    ]
+    if [str.eq op, 'print_line'] [
+        str printable = c_value a, 'str'
+        if [not str.starts a, '$s:'] [
+            # puts requires a valid string even when the Zinc value is null.
+            str test = str.concat printable, ' ? (char *)'
+            test = str.concat test, printable
+            str quote = str.chr 34
+            str empty = c_join ' : ', quote, quote
+            printable = str.concat test, empty
+        ]
+        backend_emit_line [c_join 'puts(', printable, ');']
+        = 0
+    ]
+    g_c_unsupported = true
+    = 0
+]
+
+# Runs one pass over a function's records: 0 declares, 1 writes the code.
+fn c_records [str optimized, int pass] int [
+    bytes raw = bytes.from_str optimized
+    if [not raw] [ = fatal 'could not allocate IR scan buffer' ]
+    int n = bytes.len raw
+    int i = 0
+    g_c_block = 'entry'
+    while [i lt n and g_fatal_error eq 0] [
+        int start = i
+        while [i lt n and bytes.at raw, i ne 10] [ i = i add 1 ]
+        str line = source_span raw, start, i
+        str op = ir_record_field line, 0
+        str a = ir_record_field line, 1
+        str b = ir_record_field line, 2
+        str c = ir_record_field line, 3
+        str d = ir_record_field line, 4
+        str e = ir_record_field line, 5
+        if [pass eq 0] [
+            if [str.eq op, 'label'] [ g_c_block = str.concat a, '' ]
+            c_declare_record op, a, b, c, d, e
+        ]
+        else [ c_lower_record op, a, b, c, d, e ]
+        sys.free line
+        if [i lt n] [ i = i add 1 ]
+    ]
+    bytes.free raw
+    = 0
+]
+
+# Whether a function calls itself more than once and does nothing but compute
+# from its arguments. Writing it into itself then lets GCC see the same call
+# twice and make it once, which saves far more than the inlining.
+fn c_unfoldable [str name, str ret, str params, int count, str optimized] bool [
+    if [str.eq name, 'main' or not c_scalar_type ret] [ = false ]
+    int p = 0
+    while [p lt count] [
+        if [not c_scalar_type [ir_param_type params, p]] [ = false ]
+        p = p add 1
+    ]
+    bytes raw = bytes.from_str optimized
+    if [not raw] [ = false ]
+    int n = bytes.len raw
+    int i = 0
+    int records = 0
+    int calls = 0
+    bool pure = true
+    str slots = map_new []
+    while [i lt n and pure] [
+        int start = i
+        while [i lt n and bytes.at raw, i ne 10] [ i = i add 1 ]
+        str line = source_span raw, start, i
+        str op = ir_record_field line, 0
+        str a = ir_record_field line, 1
+        str b = ir_record_field line, 2
+        str c = ir_record_field line, 3
+        records = records add 1
+        if [str.eq op, 'stack_alloc'] [
+            if [c_scalar_type b] [ slots = map_put slots, a, '1' ]
+            else [ pure = false ]
+        ]
+        else [
+            if [str.eq op, 'load' or str.eq op, 'store'] [
+                if [str.eq [map_get slots, c], ''] [ pure = false ]
+            ]
+            else [
+                if [str.eq op, 'call' and not is_wide_intrinsic c] [
+                    if [str.eq c, name] [ calls = calls add 1 ]
+                    else [ pure = false ]
+                ]
+                else [
+                    if [str.eq op, 'alloc' or str.eq op, 'realloc' or str.eq op, 'free' or str.eq op, 'print_line'] [ pure = false ]
+                    if [str.eq op, 'array_addr' or str.eq op, 'pointer_addr' or str.eq op, 'field_addr'] [ pure = false ]
+                ]
+            ]
+        ]
+        sys.free line
+        if [i lt n] [ i = i add 1 ]
+    ]
+    bytes.free raw
+    = pure and calls ge 2 and calls le 3 and records le 80
+]
+
+fn c_function_body [str head, str optimized] int [
+    g_c_phi = map_new []
+    backend_emit_line [str.concat head, ' {']
+    c_records optimized, 0
+    c_records optimized, 1
+    backend_emit_line '}'
+    = 0
+]
+
+fn c_lower_function [str name, str ret, str params, int count, str optimized] int [
+    str symbol = c_symbol name
+    str storage = 'static '
+    if [str.eq name, 'main'] [ storage = '' ]
+    str head = c_function_head symbol, ret, params, count, storage
+    c_header [str.concat head, ';']
+    g_c_self = ''
+    if [not c_unfoldable name, ret, params, count, optimized] [ = c_function_body head, optimized ]
+
+    str copy = 'static inline __attribute__((always_inline)) '
+    str once = str.concat symbol, '$u1'
+    str twice = str.concat symbol, '$u2'
+    str first = c_function_head once, ret, params, count, copy
+    str second = c_function_head twice, ret, params, count, copy
+    c_header [str.concat first, ';']
+    c_header [str.concat second, ';']
+    g_c_self = str.concat name, ''
+    g_c_self_target = once
+    c_function_body head, optimized
+    g_c_self_target = twice
+    c_function_body first, optimized
+    g_c_self_target = symbol
+    c_function_body second, optimized
+    g_c_self = ''
+    = 0
+]
+
+# The link libraries go in a comment, in the form the driver reads from LLVM IR.
+fn c_module_finish [int unused] str [
+    if [str.len g_link_libs] [
+        c_header '/*'
+        int n = str.len g_link_libs
+        int start = 0
+        int i = 0
+        while [i lt n] [
+            if [str.at g_link_libs, i eq 10] [
+                c_header [str.concat '; zinc-link: ', str.slice g_link_libs, start, i]
+                start = i add 1
+            ]
+            i = i add 1
+        ]
+        c_header '*/'
+    ]
+    # The header was collected aside: put it in front of the code.
+    backend_swap_chunks []
+    backend_splice_literals []
+    g_out = backend_join_chunks []
+    if [g_c_unsupported] [ g_out = str.slice '', 0, 0 ]
+    = g_out
+]

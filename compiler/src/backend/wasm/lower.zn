@@ -1,0 +1,1757 @@
+# WebAssembly backend: typed Zinc IR -> a complete wasm32-wasip1 command module.
+#
+# No LLVM is involved. zincc appends the compiled program to a prebuilt runtime module
+# (build/zinc-runtime.wasm, built once from runtime/zinc_wasi.c by tools/wasm/build-runtime.sh).
+# The runtime keeps its own types, globals and data unchanged; the program's are added
+# after them. link.zn numbers the functions and leaves out the ones nothing calls.
+#
+# Program memory layout (all inside the runtime's linear memory, allocated at _start):
+#   string literals  -> one passive data segment copied into a malloc'd block
+#   Zinc globals     -> a zeroed malloc'd block, initialised by _start
+#   stack slots      -> a downward-growing shadow stack (malloc'd), one frame per call
+# Aggregate values (arrays, structs) are represented by the address of their storage.
+# Control flow is rebuilt from the CFG by structure.zn.
+
+str g_wasm_output = ''
+bytes g_wasm_rt = null
+ptr int g_wasm_sec_start = null
+ptr int g_wasm_sec_end = null
+int g_wasm_rt_types = 0
+int g_wasm_rt_func_imports = 0
+int g_wasm_rt_funcs = 0
+int g_wasm_rt_globals = 0
+int g_wasm_rt_data = 0
+str g_wasm_exports = ''
+# Exported data symbols of the runtime -> index of the global with their address.
+str g_wasm_data_exports = ''
+# C library functions in the runtime. Only extern fn declarations can name these.
+str g_wasm_c_exports = ''
+int g_wasm_ready = 0
+
+int g_wasm_types = 0
+int g_wasm_type_extra = 0
+str g_wasm_type_map = ''
+
+str g_wasm_fn_map = ''
+int g_wasm_fn_count = 0
+int g_wasm_fn_capacity = 0
+ptr int g_wasm_fn_type = null
+ptr int g_wasm_fn_body = null
+str g_wasm_fn_names = ''
+
+int g_wasm_strings = 0
+str g_wasm_string_offsets = ''
+
+int g_wasm_glob_size = 0
+str g_wasm_glob_offsets = ''
+str g_wasm_glob_inits = ''
+
+int g_wasm_const_count = 0
+int g_wasm_const_capacity = 0
+ptr str g_wasm_const_types = null
+ptr str g_wasm_const_values = null
+
+# Functions the host can call, one name per line, and their number.
+str g_wasm_export_names = ''
+int g_wasm_export_count = 0
+# Whether the program calls C's read itself.
+int g_wasm_calls_read = 0
+
+int g_wasm_main_args = 0
+int g_wasm_main_seen = 0
+
+# Per-function state.
+int g_wf_code = 0
+int g_wf_ltypes = 0
+str g_wf_params = ''
+int g_wf_next_local = 0
+int g_wf_label_local = 0
+int g_wf_fp_local = 0
+int g_wf_frame = 0
+int g_wf_has_frame = 0
+str g_wf_frame_patches = ''
+# Dispatcher only: the block being emitted.
+int g_wf_cur_block = 0
+# Values $vN of this function: N - g_wf_value_base -> local index and number of uses.
+int g_wf_value_base = 0
+int g_wf_value_count = 0
+ptr int g_wf_value_local = null
+ptr int g_wf_value_uses = null
+# 1 for a stack_alloc that lives in a Wasm local instead of the frame.
+ptr int g_wf_value_promoted = null
+# Record being lowered.
+int g_wf_record = 0
+# The local.set that ends the code so far (its start and end offsets), its local and value.
+int g_wf_set_start = 0
+int g_wf_set_end = 0
+int g_wf_set_local = 0
+int g_wf_set_value = 0
+
+fn wasm_reject [str message] int [
+    str full = str.concat 'wasm backend: ', message
+    fatal full
+    = 0
+]
+
+fn wasm_int [str text] int [
+    int n = str.len text
+    int i = 0
+    int negative = 0
+    if [n gt 0 and str.at text, 0 eq 45] [
+        negative = 1
+        i = 1
+    ]
+    int value = 0
+    while [i lt n] [
+        int c = str.at text, i
+        if [c lt 48 or c gt 57] [ = value ]
+        value = value mul 10 add [c sub 48]
+        i = i add 1
+    ]
+    if [negative] [ = 0 sub value ]
+    = value
+]
+
+fn wasm_is_number [str text] int [
+    int n = str.len text
+    if [n eq 0] [ = 0 ]
+    int c = str.at text, 0
+    if [c eq 45 or c eq 46] [ = 1 ]
+    if [c ge 48 and c le 57] [ = 1 ]
+    = 0
+]
+
+# ---- Types and layout ----------------------------------------------------------------------
+
+fn wasm_is_float [str typ] int [ = str.eq typ, 'float' ]
+
+fn wasm_valtype [str typ] int [
+    if [str.eq typ, 'float'] [ = 124 ]
+    = 127
+]
+
+fn wasm_align_up [int value, int align] int [
+    int rem = value mod align
+    if [rem eq 0] [ = value ]
+    = value add [align sub rem]
+]
+
+fn wasm_align_of [str typ] int [
+    if [str.eq typ, 'bool'] [ = 1 ]
+    if [str.eq typ, 'float'] [ = 8 ]
+    if [str.starts typ, 'arr '] [ = wasm_align_of array_elem_type typ ]
+    if [is_struct_type typ] [
+        int count = wasm_int map_get g_struct_counts, typ
+        int best = 1
+        int i = 0
+        while [i lt count] [
+            str field = struct_field_name typ, i
+            int a = wasm_align_of struct_field_type typ, field
+            if [a gt best] [ best = a ]
+            i = i add 1
+        ]
+        = best
+    ]
+    = 4
+]
+
+fn wasm_size_of [str typ] int [
+    if [str.eq typ, 'bool'] [ = 1 ]
+    if [str.eq typ, 'float'] [ = 8 ]
+    if [str.starts typ, 'arr '] [
+        str elem = array_elem_type typ
+        int esize = wasm_size_of elem
+        int stride = wasm_align_up esize, wasm_align_of elem
+        = stride mul wasm_int array_count_text typ
+    ]
+    if [is_struct_type typ] [
+        int count = wasm_int map_get g_struct_counts, typ
+        int offset = 0
+        int i = 0
+        while [i lt count] [
+            str field = struct_field_name typ, i
+            str ftype = struct_field_type typ, field
+            offset = wasm_align_up offset, wasm_align_of ftype
+            offset = offset add wasm_size_of ftype
+            i = i add 1
+        ]
+        = wasm_align_up offset, wasm_align_of typ
+    ]
+    = 4
+]
+
+fn wasm_stride_of [str typ] int [
+    int size = wasm_size_of typ
+    = wasm_align_up size, wasm_align_of typ
+]
+
+fn wasm_field_offset [str typ, int index] int [
+    int offset = 0
+    int i = 0
+    while [i le index] [
+        str field = struct_field_name typ, i
+        str ftype = struct_field_type typ, field
+        offset = wasm_align_up offset, wasm_align_of ftype
+        if [i eq index] [ = offset ]
+        offset = offset add wasm_size_of ftype
+        i = i add 1
+    ]
+    = offset
+]
+
+# ---- Runtime module ------------------------------------------------------------------------
+
+fn wasm_module_begin [int unused] int [
+    str path = process.env 'ZINC_WASM_RUNTIME'
+    if [not path] [ path = 'build/zinc-runtime.wasm' ]
+    g_wasm_rt = fs.read_bytes path
+    if [not g_wasm_rt] [
+        str msg = str.concat 'cannot read runtime module ', path
+        = wasm_reject msg
+    ]
+    g_wasm_sec_start = sys.alloc 16
+    g_wasm_sec_end = sys.alloc 16
+    int s = 0
+    while [s lt 16] [
+        g_wasm_sec_start[s] = 0
+        g_wasm_sec_end[s] = 0
+        s = s add 1
+    ]
+    int n = bytes.len g_wasm_rt
+    g_wr_pos = 8
+    while [g_wr_pos lt n] [
+        int id = bytes.at g_wasm_rt, g_wr_pos
+        g_wr_pos = g_wr_pos add 1
+        int size = wr_u32 g_wasm_rt
+        if [id lt 16] [
+            g_wasm_sec_start[id] = g_wr_pos
+            g_wasm_sec_end[id] = g_wr_pos add size
+        ]
+        g_wr_pos = g_wr_pos add size
+    ]
+    g_wasm_rt_types = wasm_section_count 1
+    g_wasm_rt_funcs = wasm_section_count 3
+    g_wasm_rt_globals = wasm_section_count 6
+    g_wasm_rt_data = wasm_section_count 11
+    # Imports: count function imports (the runtime imports only WASI functions).
+    g_wasm_rt_func_imports = 0
+    if [g_wasm_sec_end[2]] [
+        g_wr_pos = g_wasm_sec_start[2]
+        int count = wr_u32 g_wasm_rt
+        int i = 0
+        while [i lt count] [
+            str ignored_mod = wr_name g_wasm_rt
+            str ignored_name = wr_name g_wasm_rt
+            int kind = bytes.at g_wasm_rt, g_wr_pos
+            g_wr_pos = g_wr_pos add 1
+            if [kind ne 0] [ = wasm_reject 'runtime module may only import functions' ]
+            wr_u32 g_wasm_rt
+            g_wasm_rt_func_imports = g_wasm_rt_func_imports add 1
+            i = i add 1
+        ]
+    ]
+    # Exports: remember function indices by name.
+    g_wasm_exports = map_new []
+    g_wasm_c_exports = map_new []
+    g_wasm_data_exports = map_new []
+    g_wr_pos = g_wasm_sec_start[7]
+    int ecount = wr_u32 g_wasm_rt
+    int e = 0
+    while [e lt ecount] [
+        str ename = wr_name g_wasm_rt
+        int ekind = bytes.at g_wasm_rt, g_wr_pos
+        g_wr_pos = g_wr_pos add 1
+        int index = wr_u32 g_wasm_rt
+        if [ekind eq 3] [ g_wasm_data_exports = map_put g_wasm_data_exports, ename, int.str index ]
+        if [ekind eq 0] [
+            if [wasm_is_zinc_export ename] [ g_wasm_exports = map_put g_wasm_exports, ename, int.str index ]
+            else [ g_wasm_c_exports = map_put g_wasm_c_exports, ename, int.str index ]
+        ]
+        e = e add 1
+    ]
+    wl_read_runtime_types 0
+    g_wl_import_count = 0
+    g_wl_import_map = map_new []
+    g_wl_import_names = ''
+    g_wasm_types = wb_new 256
+    g_wasm_type_extra = 0
+    g_wasm_type_map = map_new []
+    g_wasm_fn_map = map_new []
+    g_wasm_fn_count = 0
+    g_wasm_strings = wb_new 256
+    g_wasm_string_offsets = map_new []
+    g_wasm_glob_size = 0
+    g_wasm_glob_offsets = map_new []
+    g_wasm_glob_inits = ''
+    g_wasm_const_count = 0
+    g_wasm_export_names = ''
+    g_wasm_export_count = 0
+    g_wasm_calls_read = 0
+    g_wasm_ready = 1
+    = 1
+]
+
+# Names of the Zinc runtime contain a dot or start with zinc_.
+fn wasm_is_zinc_export [str name] int [
+    if [str.starts name, 'zinc_' or str.eq name, '_initialize'] [ = 1 ]
+    int n = str.len name
+    int i = 0
+    while [i lt n] [
+        if [str.at name, i eq 46] [ = 1 ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn wasm_section_count [int id] int [
+    if [g_wasm_sec_end[id] eq 0] [ = 0 ]
+    g_wr_pos = g_wasm_sec_start[id]
+    = wr_u32 g_wasm_rt
+]
+
+fn wasm_runtime_fn [str name] int [
+    str found = map_get g_wasm_exports, name
+    if [str.eq found, ''] [ = 0 sub 1 ]
+    = wasm_int found
+]
+
+fn wasm_need_runtime [str name] int [
+    int index = wasm_runtime_fn name
+    if [index lt 0] [
+        str msg = str.concat 'runtime function missing: ', name
+        wasm_reject msg
+        = 0
+    ]
+    = index
+]
+
+fn wasm_global_index [int which] int [ = g_wasm_rt_globals add which ]
+
+# ---- Types and functions added by the program ----------------------------------------------
+
+# i = i32, l = i64, f = f64.
+fn wasm_letter_type [int letter] int [
+    if [letter eq 102] [ = 124 ]
+    if [letter eq 108] [ = 126 ]
+    = 127
+]
+
+# Signature key like 'ii>i' (params > result); returns a type index.
+fn wasm_type_index [str key] int [
+    str found = map_get g_wasm_type_map, key
+    if [not str.eq found, ''] [ = wasm_int found ]
+    int index = g_wasm_rt_types add g_wasm_type_extra
+    g_wasm_type_extra = g_wasm_type_extra add 1
+    g_wasm_type_map = map_put g_wasm_type_map, key, int.str index
+    wb_byte g_wasm_types, 96
+    int n = str.len key
+    int arrow = 0
+    while [str.at key, arrow ne 62] [ arrow = arrow add 1 ]
+    wb_u32 g_wasm_types, arrow
+    int i = 0
+    while [i lt arrow] [
+        wb_byte g_wasm_types, wasm_letter_type str.at key, i
+        i = i add 1
+    ]
+    int results = n sub arrow sub 1
+    wb_u32 g_wasm_types, results
+    i = arrow add 1
+    while [i lt n] [
+        wb_byte g_wasm_types, wasm_letter_type str.at key, i
+        i = i add 1
+    ]
+    = index
+]
+
+fn wasm_type_char [str typ] str [
+    if [str.eq typ, 'float'] [ = 'f' ]
+    = 'i'
+]
+
+# Index into the program's own function list; assigned on first mention.
+fn wasm_fn_slot [str name] int [
+    str found = map_get g_wasm_fn_map, name
+    if [not str.eq found, ''] [ = wasm_int found ]
+    if [g_wasm_fn_count ge g_wasm_fn_capacity] [
+        int next = g_wasm_fn_capacity mul 2
+        if [next lt 32] [ next = 32 ]
+        if [g_wasm_fn_type] [
+            g_wasm_fn_type = sys.realloc g_wasm_fn_type, next
+            g_wasm_fn_body = sys.realloc g_wasm_fn_body, next
+        ] else [
+            g_wasm_fn_type = sys.alloc next
+            g_wasm_fn_body = sys.alloc next
+        ]
+        g_wasm_fn_capacity = next
+    ]
+    int k = g_wasm_fn_count
+    g_wasm_fn_type[k] = 0 sub 1
+    g_wasm_fn_body[k] = 0 sub 1
+    g_wasm_fn_count = k add 1
+    g_wasm_fn_map = map_put g_wasm_fn_map, name, int.str k
+    g_wasm_fn_names = str.concat g_wasm_fn_names, name
+    g_wasm_fn_names = str.concat g_wasm_fn_names, str.chr 10
+    = k
+]
+
+fn wasm_fn_index [str name] int [ = g_wasm_rt_func_imports add g_wasm_rt_funcs add wasm_fn_slot name ]
+
+# ---- Strings, globals, constants ----------------------------------------------------------
+
+fn wasm_register_string [int id, str text] int [
+    if [g_wasm_ready eq 0] [ = 0 ]
+    int offset = wb_len g_wasm_strings
+    str idkey = int.str id
+    g_wasm_string_offsets = map_put g_wasm_string_offsets, idkey, int.str offset
+    bytes raw = bytes.from_str text
+    int n = bytes.len raw
+    wb_append_range g_wasm_strings, raw, 0, n
+    bytes.free raw
+    wb_byte g_wasm_strings, 0
+    = 0
+]
+
+# Offset of a global in the globals block, assigned on first mention: a function may use
+# a global that is declared further down.
+fn wasm_global_offset [str name] int [
+    str known = map_get g_wasm_glob_offsets, name
+    if [not str.eq known, ''] [ = wasm_int known ]
+    str typ = map_get g_globals, name
+    if [str.eq typ, ''] [
+        str msg = str.concat 'unknown global ', name
+        = wasm_reject msg
+    ]
+    int offset = wasm_align_up g_wasm_glob_size, wasm_align_of typ
+    g_wasm_glob_size = offset add wasm_size_of typ
+    g_wasm_glob_offsets = map_put g_wasm_glob_offsets, name, int.str offset
+    = offset
+]
+
+fn wasm_global_decl [str name, str typ, str value] int [
+    int offset = wasm_global_offset name
+    str line = int.str offset
+    line = str.concat line, '|'
+    line = str.concat line, typ
+    line = str.concat line, '|'
+    line = str.concat line, value
+    g_wasm_glob_inits = str.concat g_wasm_glob_inits, line
+    g_wasm_glob_inits = str.concat g_wasm_glob_inits, str.chr 10
+    = 0
+]
+
+fn wasm_const_aggregate [str typ, str values] str [
+    if [g_wasm_const_count ge g_wasm_const_capacity] [
+        int next = g_wasm_const_capacity mul 2
+        if [next lt 16] [ next = 16 ]
+        if [g_wasm_const_types] [
+            g_wasm_const_types = sys.realloc g_wasm_const_types, next
+            g_wasm_const_values = sys.realloc g_wasm_const_values, next
+        ] else [
+            g_wasm_const_types = sys.alloc next
+            g_wasm_const_values = sys.alloc next
+        ]
+        g_wasm_const_capacity = next
+    ]
+    int id = g_wasm_const_count
+    g_wasm_const_types[id] = typ
+    g_wasm_const_values[id] = values
+    g_wasm_const_count = id add 1
+    = str.concat '$c:', int.str id
+]
+
+# ---- Instruction emission ------------------------------------------------------------------
+
+fn wop [int opcode] int [ = wb_byte g_wf_code, opcode ]
+
+fn wop_u [int opcode, int value] int [
+    wb_byte g_wf_code, opcode
+    = wb_u32 g_wf_code, value
+]
+
+fn wasm_i32_const [int value] int [
+    wb_byte g_wf_code, 65
+    = wb_s32 g_wf_code, value
+]
+
+fn wasm_memarg [int align, int offset] int [
+    wb_u32 g_wf_code, align
+    = wb_u32 g_wf_code, offset
+]
+
+# Slot of $vN in the value tables, or -1 when the value is not a temporary.
+fn wasm_value_slot [str value] int [
+    if [not str.starts value, '$v'] [ = 0 sub 1 ]
+    int n = str.len value
+    int id = 0
+    int i = 2
+    while [i lt n] [
+        id = id mul 10 add str.at value, i sub 48
+        i = i add 1
+    ]
+    int slot = id sub g_wf_value_base
+    if [slot lt 0 or slot ge g_wf_value_count] [ = 0 sub 1 ]
+    = slot
+]
+
+fn wasm_local_of [str value] int [
+    int slot = wasm_value_slot value
+    if [slot ge 0] [
+        if [g_wf_value_local[slot] ge 0] [ = g_wf_value_local[slot] ]
+    ]
+    else [
+        str found = map_get g_wf_params, value
+        int index = 0 sub 1
+        if [not str.eq found, ''] [ index = wasm_int found ]
+        sys.free found
+        if [index ge 0] [ = index ]
+    ]
+    str msg = str.concat 'unknown value ', value
+    wasm_reject msg
+    = 0
+]
+
+# True when the last instruction set the local that holds value.
+fn wasm_just_set [str value] int [
+    if [g_wf_set_end eq 0 or g_wf_set_end ne wb_len g_wf_code] [ = 0 ]
+    if [wasm_value_slot value lt 0] [ = 0 ]
+    = wasm_local_of value eq g_wf_set_local
+]
+
+# Push a local. A value set by the instruction just before stays on the stack instead:
+# its local.set goes away when this is the only use, or becomes local.tee.
+fn wasm_push_local [str value] int [
+    if [wasm_just_set value] [
+        int slot = wasm_value_slot value
+        g_wf_set_end = 0
+        if [slot eq g_wf_set_value and g_wf_value_uses[slot] eq 1] [
+            g_wb_len[g_wf_code] = g_wf_set_start
+            = 0
+        ]
+        = wb_set g_wf_code, g_wf_set_start, 34
+    ]
+    = wop_u 32, wasm_local_of value
+]
+
+fn wasm_new_local [str typ] int [
+    int index = g_wf_next_local
+    g_wf_next_local = index add 1
+    wb_byte g_wf_ltypes, wasm_valtype typ
+    = index
+]
+
+# Reserve frame bytes for one stack object and return its offset from $fp.
+fn wasm_frame_slot [str typ] int [
+    int offset = wasm_align_up g_wf_frame, wasm_align_of typ
+    if [wasm_align_of typ lt 8] [ offset = wasm_align_up g_wf_frame, 8 ]
+    g_wf_frame = offset add wasm_size_of typ
+    = offset
+]
+
+fn wasm_push_frame_addr [int offset] int [
+    if [g_wf_has_frame eq 0] [ = wasm_reject 'internal error: frame use was not predicted' ]
+    wop_u 32, g_wf_fp_local
+    if [offset ne 0] [
+        wasm_i32_const offset
+        wop 106
+    ]
+    = 0
+]
+
+fn wasm_push_float_literal [str text] int [
+    wop 68
+    = wb_f64_literal g_wf_code, text
+]
+
+# Push a value of Zinc type typ.
+fn wasm_push [str value, str typ] int [
+    if [str.starts value, '$v' or str.starts value, '$p:'] [ = wasm_push_local value ]
+    if [str.starts value, '$s:'] [
+        str id = str.slice value, 3, str.len value
+        str offset = map_get g_wasm_string_offsets, id
+        wop_u 35, wasm_global_index 0
+        wasm_i32_const wasm_int offset
+        = wop 106
+    ]
+    if [str.starts value, '$g:'] [
+        str name = str.slice value, 3, str.len value
+        int goffset = wasm_global_offset name
+        wop_u 35, wasm_global_index 1
+        wasm_i32_const goffset
+        = wop 106
+    ]
+    if [str.eq value, '$zero' or str.starts value, '$c:'] [
+        int slot = wasm_frame_slot typ
+        wasm_fill_frame_zero slot, typ
+        if [str.starts value, '$c:'] [ wasm_store_const_frame slot, typ, value ]
+        = wasm_push_frame_addr slot
+    ]
+    if [str.eq value, 'null' or str.eq value, 'false'] [ = wasm_i32_const 0 ]
+    if [str.eq value, 'true'] [ = wasm_i32_const 1 ]
+    if [wasm_is_float typ] [ = wasm_push_float_literal value ]
+    if [wasm_is_number value] [ = wasm_i32_const wasm_int value ]
+    str msg = str.concat 'unsupported operand ', value
+    = wasm_reject msg
+]
+
+fn wasm_fill_frame_zero [int slot, str typ] int [
+    wasm_push_frame_addr slot
+    wasm_i32_const 0
+    wasm_i32_const wasm_size_of typ
+    wop 252
+    wb_u32 g_wf_code, 11
+    = wb_byte g_wf_code, 0
+]
+
+# Store a scalar already on the stack (address, value) as typ.
+fn wasm_store_scalar [str typ] int [
+    if [str.eq typ, 'bool'] [
+        wop 58
+        = wasm_memarg 0, 0
+    ]
+    if [str.eq typ, 'float'] [
+        wop 57
+        = wasm_memarg 3, 0
+    ]
+    wop 54
+    = wasm_memarg 2, 0
+]
+
+fn wasm_load_scalar [str typ] int [
+    if [str.eq typ, 'bool'] [
+        wop 45
+        = wasm_memarg 0, 0
+    ]
+    if [str.eq typ, 'float'] [
+        wop 43
+        = wasm_memarg 3, 0
+    ]
+    wop 40
+    = wasm_memarg 2, 0
+]
+
+fn wasm_memory_copy [int unused] int [
+    wop 252
+    wb_u32 g_wf_code, 10
+    wb_byte g_wf_code, 0
+    = wb_byte g_wf_code, 0
+]
+
+# Write constant aggregate $c:N element by element into a frame slot.
+fn wasm_store_const_frame [int slot, str typ, str value] int [
+    int id = wasm_int str.slice value, 3, str.len value
+    str ctype = g_wasm_const_types[id]
+    str values = g_wasm_const_values[id]
+    if [str.starts ctype, 'arr '] [
+        str elem = array_elem_type ctype
+        int count = wasm_int array_count_text ctype
+        int i = 0
+        while [i lt count] [
+            str item = map_get values, int.str i
+            int at = slot add [i mul wasm_stride_of elem]
+            wasm_store_value_frame at, elem, item
+            i = i add 1
+        ]
+        = 0
+    ]
+    int fields = wasm_int map_get g_struct_counts, ctype
+    int f = 0
+    while [f lt fields] [
+        str fname = struct_field_name ctype, f
+        str ftype = struct_field_type ctype, fname
+        str fitem = map_get values, int.str f
+        int fat = wasm_field_offset ctype, f
+        fat = slot add fat
+        wasm_store_value_frame fat, ftype, fitem
+        f = f add 1
+    ]
+    = 0
+]
+
+fn wasm_store_value_frame [int offset, str typ, str value] int [
+    if [is_aggregate_type typ] [
+        if [str.eq value, '$zero'] [ = 0 ]
+        if [str.starts value, '$c:'] [ = wasm_store_const_frame offset, typ, value ]
+        wasm_push_frame_addr offset
+        wasm_push value, typ
+        wasm_i32_const wasm_size_of typ
+        = wasm_memory_copy 0
+    ]
+    wasm_push_frame_addr offset
+    wasm_push value, typ
+    = wasm_store_scalar typ
+]
+
+# ---- Edges ------------------------------------------------------------------------------------
+
+# Copy phi inputs for the edge from -> to (all reads before any write).
+fn wasm_phi_copies [int from, int to] int [
+    int count = 0
+    int r = g_ws_phi[to]
+    while [r ge 0] [
+        count = count add 1
+        r = g_ws_phi_next[r]
+    ]
+    if [count eq 0] [ = 0 ]
+    ptr int outs = ws_ints count, 0
+    count = 0
+    r = g_ws_phi[to]
+    while [r ge 0] [
+        str out = ws_field r, 1
+        str typ = ws_field r, 2
+        str inputs = ws_field r, 3
+        int pc = wasm_int inputs
+        str payload = ws_field r, 5
+        int k = 0
+        while [k lt pc] [
+            str pair = ir_list_item payload, k
+            str pred = ir_pair_right pair
+            if [str.eq pred, g_ws_label[from]] [
+                str pv = ir_pair_left pair
+                if [not str.eq pv, out] [
+                    # The other arm of a conditional may read the same value, so its
+                    # local has to stay set.
+                    g_wf_set_end = 0
+                    wasm_push pv, typ
+                    outs[count] = wasm_local_of out
+                    count = count add 1
+                ]
+                sys.free pv
+                k = pc
+            ]
+            sys.free pair
+            sys.free pred
+            k = k add 1
+        ]
+        sys.free out
+        sys.free typ
+        sys.free inputs
+        sys.free payload
+        r = g_ws_phi_next[r]
+    ]
+    while [count gt 0] [
+        count = count sub 1
+        wop_u 33, outs[count]
+    ]
+    sys.free outs
+    = 0
+]
+
+# ---- Irreducible graphs: one loop with a br_table dispatcher over the basic blocks -----------
+
+fn wasm_dispatch_jump [int target, int extra_depth] int [
+    if [target lt 0] [ = wop 0 ]
+    wasm_phi_copies g_wf_cur_block, target
+    wasm_i32_const target
+    wop_u 33, g_wf_label_local
+    int depth = g_ws_blocks sub 1 sub g_wf_cur_block add extra_depth
+    = wop_u 12, depth
+]
+
+fn wasm_dispatch_function [int unused] int [
+    g_wf_label_local = wasm_new_local 'int'
+    wop 3
+    wop 64
+    int blk = 0
+    while [blk lt g_ws_blocks] [
+        wop 2
+        wop 64
+        blk = blk add 1
+    ]
+    wop_u 32, g_wf_label_local
+    wop_u 14, g_ws_blocks
+    blk = 0
+    while [blk lt g_ws_blocks] [
+        wb_u32 g_wf_code, blk
+        blk = blk add 1
+    ]
+    wb_u32 g_wf_code, 0
+    blk = 0
+    while [blk lt g_ws_blocks and g_fatal_error eq 0] [
+        wop 11
+        g_wf_cur_block = blk
+        int r = g_ws_first[blk]
+        int leaves = 0
+        while [r lt g_ws_last[blk] and leaves eq 0 and g_fatal_error eq 0] [
+            str op = ws_field r, 0
+            if [str.eq op, 'branch'] [
+                wasm_dispatch_jump g_ws_yes[blk], 0
+                leaves = 1
+            ]
+            if [str.eq op, 'cbranch'] [
+                str condition = ws_field r, 1
+                wasm_push condition, 'bool'
+                sys.free condition
+                wop 4
+                wop 64
+                wasm_dispatch_jump g_ws_yes[blk], 1
+                wop 11
+                wasm_dispatch_jump g_ws_no[blk], 0
+                leaves = 1
+            ]
+            if [leaves eq 0] [
+                g_wf_record = r
+                str line = ir_index_line g_ws_ir, g_ws_starts, r
+                wasm_lower_record line
+                sys.free line
+                if [str.eq op, 'return' or str.eq op, 'unreachable'] [ leaves = 1 ]
+            ]
+            sys.free op
+            r = r add 1
+        ]
+        if [leaves eq 0] [ wasm_dispatch_jump g_ws_yes[blk], 0 ]
+        blk = blk add 1
+    ]
+    wop 11
+    = wop 0
+]
+
+fn wasm_return [str typ, str value] int [
+    if [not str.eq value, ''] [
+        wasm_push value, typ
+        if [is_aggregate_type typ] [
+            # The frame dies on return, so aggregates are copied to the heap.
+            int src = wasm_new_local 'int'
+            int dst = wasm_new_local 'int'
+            wop_u 33, src
+            wasm_i32_const wasm_size_of typ
+            wop_u 16, wasm_need_runtime 'zinc.malloc'
+            wop_u 34, dst
+            wop_u 32, src
+            wasm_i32_const wasm_size_of typ
+            wasm_memory_copy 0
+            wop_u 32, dst
+        ]
+    ]
+    if [g_wf_has_frame eq 0] [ = wop 15 ]
+    # Pop this frame: $sp = $fp + frame (frame size patched at function end).
+    wop_u 32, g_wf_fp_local
+    wop 65
+    int at = wb_u32_fixed g_wf_code, 0
+    g_wf_frame_patches = str.concat g_wf_frame_patches, int.str at
+    g_wf_frame_patches = str.concat g_wf_frame_patches, ','
+    wop 106
+    wop_u 36, wasm_global_index 2
+    = wop 15
+]
+
+# ---- Lowering one IR record ------------------------------------------------------------------
+
+fn wasm_compare_op [str op, int is_float] int [
+    if [is_float] [
+        if [str.eq op, 'eq'] [ = 97 ]
+        if [str.eq op, 'ne'] [ = 98 ]
+        if [str.eq op, 'lt'] [ = 99 ]
+        if [str.eq op, 'gt'] [ = 100 ]
+        if [str.eq op, 'le'] [ = 101 ]
+        if [str.eq op, 'ge'] [ = 102 ]
+    ] else [
+        if [str.eq op, 'eq'] [ = 70 ]
+        if [str.eq op, 'ne'] [ = 71 ]
+        if [str.eq op, 'lt'] [ = 72 ]
+        if [str.eq op, 'gt'] [ = 74 ]
+        if [str.eq op, 'le'] [ = 76 ]
+        if [str.eq op, 'ge'] [ = 78 ]
+    ]
+    str msg = str.concat 'unsupported comparison ', op
+    wasm_reject msg
+    = 0
+]
+
+fn wasm_arith_op [str op, int is_float] int [
+    if [is_float] [
+        if [str.eq op, 'add'] [ = 160 ]
+        if [str.eq op, 'sub'] [ = 161 ]
+        if [str.eq op, 'mul'] [ = 162 ]
+        if [str.eq op, 'div'] [ = 163 ]
+    ] else [
+        if [str.eq op, 'add'] [ = 106 ]
+        if [str.eq op, 'sub'] [ = 107 ]
+        if [str.eq op, 'mul'] [ = 108 ]
+        if [str.eq op, 'div'] [ = 109 ]
+        if [str.eq op, 'mod'] [ = 111 ]
+        if [str.eq op, 'band'] [ = 113 ]
+        if [str.eq op, 'bor'] [ = 114 ]
+        if [str.eq op, 'bxor'] [ = 115 ]
+        if [str.eq op, 'shl'] [ = 116 ]
+        if [str.eq op, 'shr'] [ = 117 ]
+        if [str.eq op, 'ushr'] [ = 118 ]
+    ]
+    str msg = str.concat 'unsupported arithmetic ', op
+    wasm_reject msg
+    = 0
+]
+
+fn wasm_set [str out] int [
+    int start = wb_len g_wf_code
+    wop_u 33, wasm_local_of out
+    g_wf_set_start = start
+    g_wf_set_end = wb_len g_wf_code
+    g_wf_set_local = wasm_local_of out
+    g_wf_set_value = wasm_value_slot out
+    = 0
+]
+
+fn wasm_is_promoted [str value] int [
+    int slot = wasm_value_slot value
+    if [slot lt 0] [ = 0 ]
+    = g_wf_value_promoted[slot]
+]
+
+# Occurrences of the temporary value in one record.
+fn wasm_record_mentions [int record, str value] int [
+    bytes raw = g_ws_raw
+    int next = record add 1
+    int stop = g_ws_starts[next]
+    int length = str.len value
+    int found = 0
+    int i = g_ws_starts[record]
+    while [i add length lt stop] [
+        if [bytes.at raw, i eq 36] [
+            int k = 1
+            while [k lt length and bytes.at raw, [i add k] eq str.at value, k] [ k = k add 1 ]
+            if [k eq length] [
+                # $v1 is not a mention of $v12.
+                int after = bytes.at raw, [i add length]
+                if [after lt 48 or after gt 57] [ found = found add 1 ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = found
+]
+
+# Read a variable that lives in a local. When every use of the result comes before the
+# variable can change, the result shares the variable's local and needs no code.
+fn wasm_load_promoted [str out, str variable] int [
+    int slot = wasm_value_slot out
+    int left = g_wf_value_uses[slot]
+    int r = g_wf_record add 1
+    int limit = r add 32
+    while [left gt 0 and r lt limit and r lt g_ws_records] [
+        str op = ws_field r, 0
+        str target = ws_field r, 3
+        bool ends = str.eq op, 'label' or str.eq op, 'branch' or str.eq op, 'cbranch' or str.eq op, 'return'
+        bool writes = str.eq op, 'store' and str.eq target, variable
+        # A label and the phis after it belong to other blocks.
+        if [not str.eq op, 'label'] [ left = left sub wasm_record_mentions r, out ]
+        sys.free op
+        sys.free target
+        if [ends or writes] [ break ]
+        r = r add 1
+    ]
+    if [left eq 0] [
+        g_wf_value_local[slot] = wasm_local_of variable
+        = 0
+    ]
+    wasm_push_local variable
+    = wasm_set out
+]
+
+# Push both operands of a commutative operation or comparison. When the right one is
+# already on the stack it goes first, and the result is 1.
+fn wasm_push_pair [str left, str right, str typ] int [
+    if [wasm_just_set right and not str.eq left, right] [
+        wasm_push right, typ
+        wasm_push left, typ
+        = 1
+    ]
+    wasm_push left, typ
+    wasm_push right, typ
+    = 0
+]
+
+fn wasm_mirror_compare [str op] str [
+    if [str.eq op, 'lt'] [ = 'gt' ]
+    if [str.eq op, 'gt'] [ = 'lt' ]
+    if [str.eq op, 'le'] [ = 'ge' ]
+    if [str.eq op, 'ge'] [ = 'le' ]
+    = op
+]
+
+fn wasm_lower_compare [str out, str op, str left, str right, str typ] int [
+    if [str.eq op, 'eq' and not wasm_is_float typ and [str.eq right, '0' or str.eq right, 'null']] [
+        wasm_push left, typ
+        wop 69
+        = wasm_set out
+    ]
+    str used = op
+    if [wasm_push_pair left, right, typ] [ used = wasm_mirror_compare op ]
+    wop wasm_compare_op used, wasm_is_float typ
+    = wasm_set out
+]
+
+fn wasm_lower_arith [str out, str op, str left, str right, str typ] int [
+    bool commutes = str.eq op, 'add' or str.eq op, 'mul' or str.eq op, 'band' or str.eq op, 'bor' or str.eq op, 'bxor'
+    if [commutes] [ wasm_push_pair left, right, typ ]
+    else [
+        wasm_push left, typ
+        wasm_push right, typ
+    ]
+    wop wasm_arith_op op, wasm_is_float typ
+    = wasm_set out
+]
+
+# base + index * stride
+fn wasm_lower_element [str out, str base, str index, int stride] int [
+    if [wasm_just_set index and not str.eq base, index] [
+        wasm_push index, 'int'
+        wasm_scale stride
+        wasm_push base, 'ptr'
+    ]
+    else [
+        wasm_push base, 'ptr'
+        wasm_push index, 'int'
+        wasm_scale stride
+    ]
+    wop 106
+    = wasm_set out
+]
+
+fn wasm_scale [int stride] int [
+    if [stride eq 1] [ = 0 ]
+    wasm_i32_const stride
+    = wop 108
+]
+
+fn wasm_lower_call [str out, str ret, str name, str count_text, str args] int [
+    if [not str.eq [map_get g_extern_abis, name], ''] [ = wasm_lower_extern_call out, ret, name, [wasm_int count_text], args ]
+    int count = wasm_int count_text
+    int i = 0
+    while [i lt count] [
+        str av = ir_arg_value args, i
+        str at = ir_arg_type args, i
+        wasm_push av, at
+        i = i add 1
+    ]
+    str sym = backend_symbol_name name
+    int index = wasm_runtime_fn sym
+    if [index lt 0] [ index = wasm_fn_index name ]
+    wop_u 16, index
+    if [not str.eq out, ''] [ = wasm_set out ]
+    = 0
+]
+
+# Import signature for a declared C ABI like 'ptr,i64>double'.
+fn wasm_abi_signature [str abi, int count] str [
+    int arrow = 0
+    while [str.at abi, arrow ne 62] [ arrow = arrow add 1 ]
+    str params = str.slice abi, 0, arrow
+    str key = ''
+    int i = 0
+    while [i lt count] [
+        key = str.concat key, wasm_abi_letter extern_abi_at params, i
+        i = i add 1
+    ]
+    key = str.concat key, '>'
+    = str.concat key, wasm_abi_letter [str.slice abi, [arrow add 1], str.len abi]
+]
+
+fn wasm_abi_letter [str abi] str [
+    if [str.eq abi, 'i64'] [ = 'l' ]
+    if [str.eq abi, 'double'] [ = 'f' ]
+    = 'i'
+]
+
+fn wasm_is_float_letter [int letter] int [ = letter eq 102 ]
+
+# Call a C function: one from the runtime's C library when it has the name, otherwise an
+# import from module env. Library functions are called with their wasm32 signature, so a
+# declaration may use `long` where wasm32 has a 32-bit size_t.
+fn wasm_lower_extern_call [str out, str ret, str name, int count, str args] int [
+    str cname = map_get g_extern_cnames, name
+    str declared = wasm_abi_signature [map_get g_extern_abis, name], count
+    str signature = declared
+    int index = 0
+    str library = map_get g_wasm_c_exports, cname
+    if [str.eq cname, 'read'] [ g_wasm_calls_read = 1 ]
+    if [str.eq library, ''] [ index = wl_import cname, declared ]
+    else [
+        index = wasm_int library
+        signature = wl_runtime_signature index
+    ]
+    int arrow = 0
+    while [str.at signature, arrow ne 62] [ arrow = arrow add 1 ]
+    bool fits = arrow eq count
+    int i = 0
+    while [i lt count and fits] [
+        str typ = ir_arg_type args, i
+        int letter = str.at signature, i
+        if [letter eq 63 or wasm_is_float typ ne wasm_is_float_letter letter] [ fits = false ]
+        else [
+            wasm_push [ir_arg_value args, i], typ
+            # i64.extend_i32_s
+            if [letter eq 108] [ wop 172 ]
+        ]
+        i = i add 1
+    ]
+    int result = 0
+    if [str.len signature gt arrow add 1] [ result = str.at signature, [arrow add 1] ]
+    if [result eq 63 or wasm_is_float ret ne wasm_is_float_letter result] [ fits = false ]
+    if [not fits] [
+        str msg = str.concat 'extern fn ', cname
+        = wasm_reject str.concat msg, ' does not match the C library function in the wasm runtime'
+    ]
+    wop_u 16, index
+    # Zinc has no void: a C function without a result counts as returning 0.
+    if [result eq 0] [ wasm_i32_const 0 ]
+    # i32.wrap_i64
+    if [result eq 108] [ wop 167 ]
+    if [str.eq ret, 'bool'] [
+        wasm_i32_const 0
+        wop 71
+    ]
+    if [str.eq out, ''] [ = wop 26 ]
+    = wasm_set out
+]
+
+fn wasm_lower_record [str line] int [
+    str op = ir_record_field line, 0
+    str a = ir_record_field line, 1
+    str b = ir_record_field line, 2
+    str c = ir_record_field line, 3
+    str d = ir_record_field line, 4
+    str e = ir_record_field line, 5
+    if [str.eq op, 'phi'] [ = 0 ]
+    if [str.eq op, 'unreachable'] [ = wop 0 ]
+    if [str.eq op, 'return'] [ = wasm_return a, b ]
+    if [str.eq op, 'stack_alloc'] [
+        if [wasm_is_promoted a] [ = 0 ]
+        int slot = wasm_frame_slot b
+        wasm_push_frame_addr slot
+        = wasm_set a
+    ]
+    if [str.eq op, 'load'] [
+        if [is_aggregate_type b] [
+            # Loading an aggregate takes a private copy in this frame.
+            int copy = wasm_frame_slot b
+            wasm_push_frame_addr copy
+            wasm_push c, 'ptr'
+            wasm_i32_const wasm_size_of b
+            wasm_memory_copy 0
+            wasm_push_frame_addr copy
+            = wasm_set a
+        ]
+        if [wasm_is_promoted c] [ = wasm_load_promoted a, c ]
+        wasm_push c, 'ptr'
+        wasm_load_scalar b
+        = wasm_set a
+    ]
+    if [str.eq op, 'store'] [
+        if [is_aggregate_type a] [
+            if [str.starts b, '$c:' or str.eq b, '$zero'] [
+                # Clear the target first. The address is needed twice, so keep its local.
+                g_wf_set_end = 0
+                wasm_push c, 'ptr'
+                wasm_i32_const 0
+                wasm_i32_const wasm_size_of a
+                wop 252
+                wb_u32 g_wf_code, 11
+                wb_byte g_wf_code, 0
+                if [str.eq b, '$zero'] [ = 0 ]
+            ]
+            wasm_push c, 'ptr'
+            wasm_push b, a
+            wasm_i32_const wasm_size_of a
+            = wasm_memory_copy 0
+        ]
+        if [wasm_is_promoted c] [
+            wasm_push b, a
+            = wasm_set c
+        ]
+        wasm_push c, 'ptr'
+        wasm_push b, a
+        = wasm_store_scalar a
+    ]
+    if [str.eq op, 'field_addr'] [
+        wasm_push c, 'ptr'
+        int field_offset = wasm_field_offset b, wasm_int d
+        if [field_offset gt 0] [
+            wasm_i32_const field_offset
+            wop 106
+        ]
+        = wasm_set a
+    ]
+    if [str.eq op, 'array_addr'] [ = wasm_lower_element a, c, d, wasm_stride_of array_elem_type b ]
+    if [str.eq op, 'pointer_addr'] [ = wasm_lower_element a, c, d, wasm_stride_of b ]
+    if [str.eq op, 'compare_int' or str.eq op, 'compare_bool' or str.eq op, 'compare_pointer'] [
+        str ctype = 'int'
+        if [str.eq op, 'compare_pointer'] [ ctype = 'ptr' ]
+        = wasm_lower_compare a, b, c, d, ctype
+    ]
+    if [str.eq op, 'compare_float'] [ = wasm_lower_compare a, b, c, d, 'float' ]
+    if [str.eq op, 'arith_int'] [ = wasm_lower_arith a, b, c, d, 'int' ]
+    if [str.eq op, 'arith_float'] [ = wasm_lower_arith a, b, c, d, 'float' ]
+    if [str.eq op, 'logic'] [
+        wasm_push_pair c, d, 'bool'
+        if [str.eq b, 'and'] [ wop 113 ] else [ wop 114 ]
+        = wasm_set a
+    ]
+    if [str.eq op, 'truthy_int' or str.eq op, 'truthy_pointer'] [
+        wasm_push b, 'int'
+        wasm_i32_const 0
+        wop 71
+        = wasm_set a
+    ]
+    if [str.eq op, 'truthy_float'] [
+        wasm_push b, 'float'
+        wasm_push_float_literal '0'
+        wop 98
+        = wasm_set a
+    ]
+    if [str.eq op, 'not_bool'] [
+        wasm_push b, 'bool'
+        wop 69
+        = wasm_set a
+    ]
+    if [str.eq op, 'bool_to_int'] [
+        wasm_push b, 'bool'
+        = wasm_set a
+    ]
+    if [str.eq op, 'int_to_float' or str.eq op, 'bool_to_float'] [
+        wasm_push b, 'int'
+        wop 183
+        = wasm_set a
+    ]
+    if [str.eq op, 'float_to_int'] [
+        wasm_push b, 'float'
+        wop 252
+        wb_u32 g_wf_code, 2
+        = wasm_set a
+    ]
+    if [str.eq op, 'alloc'] [
+        wasm_push c, 'int'
+        wasm_i32_const wasm_stride_of pointee_type b
+        wop_u 16, wasm_need_runtime 'zinc.alloc_items'
+        = wasm_set a
+    ]
+    if [str.eq op, 'realloc'] [
+        wasm_push c, 'ptr'
+        wasm_push d, 'int'
+        wasm_i32_const wasm_stride_of pointee_type b
+        wop_u 16, wasm_need_runtime 'zinc.realloc_items'
+        = wasm_set a
+    ]
+    if [str.eq op, 'free'] [
+        wasm_push a, 'ptr'
+        = wop_u 16, wasm_need_runtime 'zinc.free'
+    ]
+    if [str.eq op, 'print_line'] [
+        wasm_push a, 'str'
+        wop_u 16, wasm_need_runtime 'zinc.puts'
+        = wop 26
+    ]
+    if [str.eq op, 'call'] [ = wasm_lower_call a, b, c, d, e ]
+    str msg = str.concat 'IR operation is not lowered yet: ', op
+    = wasm_reject msg
+]
+
+# Result type of the value an IR record defines ('' when it defines none).
+fn wasm_defined_type [str op, str b] str [
+    if [str.eq op, 'load' or str.eq op, 'call' or str.eq op, 'phi'] [ = b ]
+    if [str.eq op, 'int_to_float' or str.eq op, 'bool_to_float' or str.eq op, 'arith_float'] [ = 'float' ]
+    if [str.eq op, 'stack_alloc' or str.eq op, 'field_addr' or str.eq op, 'array_addr' or str.eq op, 'pointer_addr'] [ = 'ptr' ]
+    if [str.eq op, 'alloc' or str.eq op, 'realloc'] [ = 'ptr' ]
+    if [str.eq op, 'compare_int' or str.eq op, 'compare_bool' or str.eq op, 'compare_pointer' or str.eq op, 'compare_float'] [ = 'int' ]
+    if [str.eq op, 'arith_int' or str.eq op, 'logic' or str.eq op, 'not_bool' or str.eq op, 'bool_to_int'] [ = 'int' ]
+    if [str.eq op, 'truthy_int' or str.eq op, 'truthy_pointer' or str.eq op, 'truthy_float' or str.eq op, 'float_to_int'] [ = 'int' ]
+    = ''
+]
+
+fn wasm_lower_function [str name, str ret, str params, int param_count, str ir] int [
+    if [g_wasm_ready eq 0] [ = 0 ]
+    int k = wasm_fn_slot name
+    if [g_wasm_fn_body[k] ge 0] [
+        str msg = str.concat 'duplicate function ', name
+        = wasm_reject msg
+    ]
+    str key = ''
+    g_wf_params = ''
+    int p = 0
+    while [p lt param_count] [
+        str ptype = ir_param_type params, p
+        str pname = ir_param_name params, p
+        key = str.concat key, wasm_type_char ptype
+        str pkey = str.concat '$p:', pname
+        g_wf_params = map_put g_wf_params, pkey, int.str p
+        p = p add 1
+    ]
+    g_wf_next_local = param_count
+    key = str.concat key, '>'
+    if [not str.eq ret, '' and not str.eq ret, 'void'] [ key = str.concat key, wasm_type_char ret ]
+    g_wasm_fn_type[k] = wasm_type_index key
+    if [str.eq name, 'main'] [
+        g_wasm_main_seen = 1
+        g_wasm_main_args = param_count
+    ]
+
+    g_wf_code = wb_new 1024
+    g_wf_ltypes = wb_new 64
+    g_wf_set_end = 0
+    g_wf_frame = 0
+    g_wf_has_frame = 0
+    g_wf_frame_patches = ''
+    ws_scan ir
+    wasm_scan_values ir
+    if [g_wf_has_frame] [ g_wf_fp_local = wasm_new_local 'int' ]
+
+    # ZINC_WASM_CFG=dispatch forces the fallback, so tests can compare both.
+    str mode = process.env 'ZINC_WASM_CFG'
+    int structured = ws_analyse 0
+    if [mode] [
+        if [str.eq mode, 'dispatch'] [ structured = 0 ]
+    ]
+    if [structured] [ ws_emit_function 0 ] else [ wasm_dispatch_function 0 ]
+    wop 11
+    ws_release 0
+    sys.free g_wf_value_promoted
+    sys.free g_wf_value_local
+    sys.free g_wf_value_uses
+
+    # Patch frame pops now that the frame size is known (16-byte aligned).
+    int frame = wasm_align_up g_wf_frame, 16
+    int pn = str.len g_wf_frame_patches
+    int ps = 0
+    int pi = 0
+    while [pi lt pn] [
+        if [str.at g_wf_frame_patches, pi eq 44] [
+            str ptext = str.slice g_wf_frame_patches, ps, pi
+            int pat = wasm_int ptext
+            wb_patch_u32_fixed g_wf_code, pat, frame
+            ps = pi add 1
+        ]
+        pi = pi add 1
+    ]
+
+    int body = wb_new [wb_len g_wf_code add 64]
+    wasm_emit_locals body
+    if [g_wf_has_frame] [ wasm_emit_prologue body, frame ]
+    wb_append body, g_wf_code
+    wb_free g_wf_code
+    wb_free g_wf_ltypes
+    g_wasm_fn_body[k] = body
+    = 1
+]
+
+# Give every defined value a local, count the uses of each, and find out whether the
+# function needs a frame on the shadow stack.
+fn wasm_scan_values [str ir] int [
+    bytes raw = g_ws_raw
+    int n = bytes.len raw
+    int low = 0
+    int high = 0 sub 1
+    int pass = 0
+    g_wf_value_count = 0
+    while [pass lt 2] [
+        int i = 0
+        while [i add 1 lt n] [
+            if [bytes.at raw, i ne 36] [
+                i = i add 1
+                continue
+            ]
+            i = i add 1
+            int kind = bytes.at raw, i
+            # $c: and $zero are built in the frame.
+            if [kind eq 99 or kind eq 122] [ g_wf_has_frame = 1 ]
+            if [kind ne 118] [ continue ]
+            i = i add 1
+            int id = 0
+            while [i lt n] [
+                int c = bytes.at raw, i
+                if [c lt 48 or c gt 57] [ break ]
+                id = id mul 10 add c sub 48
+                i = i add 1
+            ]
+            if [pass eq 0] [
+                if [high lt 0 or id lt low] [ low = id ]
+                if [id gt high] [ high = id ]
+            ]
+            else [
+                int used = id sub low
+                g_wf_value_uses[used] = g_wf_value_uses[used] add 1
+            ]
+        ]
+        if [pass eq 0] [
+            g_wf_value_base = low
+            g_wf_value_count = high sub low add 1
+            if [high lt 0] [ g_wf_value_count = 0 ]
+            g_wf_value_local = ws_ints g_wf_value_count, [0 sub 1]
+            # The definition itself is not a use.
+            g_wf_value_uses = ws_ints g_wf_value_count, [0 sub 1]
+        ]
+        pass = pass add 1
+    ]
+    wasm_promote_slots 0
+    int r = 0
+    while [r lt g_ws_records] [
+        str op = ws_field r, 0
+        str a = ws_field r, 1
+        str b = ws_field r, 2
+        str dtype = wasm_defined_type op, b
+        if [str.eq op, 'stack_alloc'] [
+            if [wasm_is_promoted a] [ dtype = b ] else [ g_wf_has_frame = 1 ]
+        ]
+        if [str.eq op, 'load' and is_aggregate_type b] [ g_wf_has_frame = 1 ]
+        if [not str.eq dtype, ''] [
+            int slot = wasm_value_slot a
+            if [slot ge 0] [
+                if [g_wf_value_local[slot] lt 0] [ g_wf_value_local[slot] = wasm_new_local dtype ]
+            ]
+        ]
+        r = r add 1
+    ]
+    = 0
+]
+
+# Find scalar stack slots that are only loaded and stored whole. Their address never
+# escapes, so a mutable Wasm local can hold them.
+fn wasm_promote_slots [int unused] int [
+    g_wf_value_promoted = ws_ints g_wf_value_count, 0
+    ptr int declared = ws_ints g_wf_value_count, [0 sub 1]
+    ptr int other = ws_ints g_wf_value_count, 0
+    int r = 0
+    while [r lt g_ws_records] [
+        str op = ws_field r, 0
+        if [str.eq op, 'stack_alloc'] [
+            str name = ws_field r, 1
+            str typ = ws_field r, 2
+            int slot = wasm_value_slot name
+            if [slot ge 0 and not is_aggregate_type typ] [
+                declared[slot] = r
+                other[slot] = g_wf_value_uses[slot]
+            ]
+            sys.free name
+            sys.free typ
+        ]
+        sys.free op
+        r = r add 1
+    ]
+    r = 0
+    while [r lt g_ws_records] [
+        str what = ws_field r, 0
+        int type_field = 0
+        if [str.eq what, 'load'] [ type_field = 2 ]
+        if [str.eq what, 'store'] [ type_field = 1 ]
+        if [type_field gt 0] [
+            str address = ws_field r, 3
+            int at = wasm_value_slot address
+            if [at ge 0] [
+                if [declared[at] ge 0] [
+                    str used_type = ws_field r, type_field
+                    str slot_type = ws_field declared[at], 2
+                    if [str.eq used_type, slot_type] [ other[at] = other[at] sub 1 ]
+                    sys.free used_type
+                    sys.free slot_type
+                ]
+            ]
+            sys.free address
+        ]
+        sys.free what
+        r = r add 1
+    ]
+    int v = 0
+    while [v lt g_wf_value_count] [
+        if [declared[v] ge 0 and other[v] eq 0] [ g_wf_value_promoted[v] = 1 ]
+        v = v add 1
+    ]
+    sys.free declared
+    sys.free other
+    = 0
+]
+
+# Local declarations, with runs of one type sharing an entry.
+fn wasm_emit_locals [int body] int [
+    int count = wb_len g_wf_ltypes
+    int runs = 0
+    int i = 0
+    while [i lt count] [
+        int typ = wb_at g_wf_ltypes, i
+        while [i lt count and wb_at g_wf_ltypes, i eq typ] [ i = i add 1 ]
+        runs = runs add 1
+    ]
+    wb_u32 body, runs
+    i = 0
+    while [i lt count] [
+        int run_type = wb_at g_wf_ltypes, i
+        int start = i
+        while [i lt count and wb_at g_wf_ltypes, i eq run_type] [ i = i add 1 ]
+        wb_u32 body, [i sub start]
+        wb_byte body, run_type
+    ]
+    = 0
+]
+
+# if ($sp - $limit < frame) stack_overflow();  $fp = $sp = $sp - frame
+fn wasm_emit_prologue [int body, int frame] int [
+    wb_byte body, 35
+    wb_u32 body, wasm_global_index 2
+    wb_byte body, 35
+    wb_u32 body, wasm_global_index 3
+    wb_byte body, 107
+    wb_byte body, 65
+    wb_s32 body, frame
+    wb_byte body, 73
+    wb_byte body, 4
+    wb_byte body, 64
+    wb_byte body, 16
+    wb_u32 body, wasm_need_runtime 'zinc.stack_overflow'
+    wb_byte body, 11
+    wb_byte body, 35
+    wb_u32 body, wasm_global_index 2
+    wb_byte body, 65
+    wb_s32 body, frame
+    wb_byte body, 107
+    wb_byte body, 34
+    wb_u32 body, g_wf_fp_local
+    wb_byte body, 36
+    = wb_u32 body, wasm_global_index 2
+]
+
+# Export a pub fn of the entry file under its own name. Structs and arrays have no
+# representation the host could use, so functions that take or return them stay private.
+fn wasm_export_function [str name] int [
+    if [str.eq name, 'main'] [ = 0 ]
+    if [is_aggregate_type g_ir_function_ret] [ = 0 ]
+    int i = 0
+    while [i lt g_ir_function_param_count] [
+        str typ = ir_param_type g_ir_function_params, i
+        if [is_aggregate_type typ] [ = 0 ]
+        i = i add 1
+    ]
+    if [str.eq name, 'memory' or str.eq name, 'malloc' or str.eq name, '_start'] [
+        str msg = str.concat 'pub fn ', name
+        = wasm_reject str.concat msg, ' has the name of an export every module already has'
+    ]
+    g_wasm_export_names = str.concat g_wasm_export_names, name
+    g_wasm_export_names = str.concat g_wasm_export_names, str.chr 10
+    g_wasm_export_count = g_wasm_export_count add 1
+    = 1
+]
+
+# ---- _start and module assembly ------------------------------------------------------------
+
+fn wasm_emit_start [int unused] int [
+    int k = wasm_fn_slot '_start'
+    g_wasm_fn_type[k] = wasm_type_index '>'
+    g_wf_code = wb_new 512
+    g_wf_ltypes = wb_new 16
+    g_wf_next_local = 0
+    g_wf_params = ''
+    g_wf_value_count = 0
+    g_wf_set_end = 0
+    g_wf_has_frame = 1
+    g_wf_fp_local = wasm_new_local 'int'
+    int init = wasm_runtime_fn '_initialize'
+    if [init ge 0] [ wop_u 16, init ]
+    int malloc_fn = wasm_need_runtime 'zinc.malloc'
+    # String literals: copy the passive segment into the heap.
+    int strings = wb_len g_wasm_strings
+    wasm_i32_const [strings add 1]
+    wop_u 16, malloc_fn
+    wop_u 36, wasm_global_index 0
+    wop_u 35, wasm_global_index 0
+    wasm_i32_const 0
+    wasm_i32_const strings
+    wop 252
+    wb_u32 g_wf_code, 8
+    wb_u32 g_wf_code, 0
+    wb_byte g_wf_code, 0
+    wop 252
+    wb_u32 g_wf_code, 9
+    wb_u32 g_wf_code, 0
+    # Globals: zeroed block.
+    wasm_i32_const [g_wasm_glob_size add 8]
+    wop_u 16, malloc_fn
+    wop_u 36, wasm_global_index 1
+    wop_u 35, wasm_global_index 1
+    wasm_i32_const 0
+    wasm_i32_const [g_wasm_glob_size add 8]
+    wop 252
+    wb_u32 g_wf_code, 11
+    wb_byte g_wf_code, 0
+    # Shadow stack: 1 MiB unless ZINC_WASM_STACK_KB is set, growing down to its limit.
+    int stack_size = wl_setting 'ZINC_WASM_STACK_KB', 1024, 1048576
+    stack_size = stack_size mul 1024
+    wasm_i32_const stack_size
+    wop_u 16, malloc_fn
+    wop_u 34, g_wf_fp_local
+    wop_u 36, wasm_global_index 3
+    wop_u 32, g_wf_fp_local
+    wasm_i32_const stack_size
+    wop 106
+    wop_u 36, wasm_global_index 2
+    # Global initialisers (scalars and constants; everything else is already zero).
+    int n = str.len g_wasm_glob_inits
+    int start = 0
+    int i = 0
+    while [i lt n] [
+        if [str.at g_wasm_glob_inits, i eq 10] [
+            str line = str.slice g_wasm_glob_inits, start, i
+            int offset = wasm_int ir_record_field line, 0
+            str typ = ir_record_field line, 1
+            str value = ir_record_field line, 2
+            wasm_init_global offset, typ, value
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    # The host may call exported functions after main, so do not end the program then.
+    if [g_wasm_export_count gt 0] [ wop_u 16, wasm_need_runtime 'zinc.keep_alive' ]
+    if [g_wasm_main_args ge 2] [
+        wop_u 16, wasm_need_runtime 'zinc.argc'
+        wop_u 16, wasm_need_runtime 'zinc.argv'
+    ]
+    wop_u 16, wasm_fn_index 'main'
+    if [g_wasm_export_count gt 0] [ wop_u 16, wasm_need_runtime 'zinc.main_done' ]
+    else [ wop_u 16, wasm_need_runtime 'zinc.exit' ]
+    wop 11
+    int body = wb_new [wb_len g_wf_code]
+    wb_u32 body, 1
+    wb_u32 body, 1
+    wb_byte body, 127
+    wb_append body, g_wf_code
+    g_wasm_fn_body[k] = body
+    = k
+]
+
+fn wasm_init_global [int offset, str typ, str value] int [
+    if [str.eq value, '' or str.eq value, '0' or str.eq value, 'null' or str.eq value, 'false' or str.eq value, '$zero'] [ = 0 ]
+    if [str.eq value, '0.0'] [ = 0 ]
+    if [is_aggregate_type typ] [
+        if [str.starts value, '$c:'] [
+            # The already zeroed global itself serves as the frame.
+            wop_u 35, wasm_global_index 1
+            wasm_i32_const offset
+            wop 106
+            wop_u 33, g_wf_fp_local
+            = wasm_store_const_frame 0, typ, value
+        ]
+        = wasm_reject 'unsupported aggregate global initialiser'
+    ]
+    wop_u 35, wasm_global_index 1
+    wasm_i32_const offset
+    wop 106
+    wasm_push value, typ
+    = wasm_store_scalar typ
+]
+
+# Copy a runtime section body unchanged, or with extra entries appended to its vector.
+fn wasm_copy_vector [int out, int id, int added, int extra] int [
+    int start = g_wasm_sec_start[id]
+    int end = g_wasm_sec_end[id]
+    int body = wb_new 256
+    int count = 0
+    int items = start
+    if [end gt 0] [
+        g_wr_pos = start
+        count = wr_u32 g_wasm_rt
+        items = g_wr_pos
+    ]
+    wb_u32 body, [count add added]
+    if [end gt 0] [ wb_append_range body, g_wasm_rt, items, end ]
+    if [extra ge 0] [ wb_append body, extra ]
+    if [count add added gt 0] [ wb_section out, id, body ]
+    = 0
+]
+
+fn wasm_copy_raw [int out, int id] int [
+    int start = g_wasm_sec_start[id]
+    int end = g_wasm_sec_end[id]
+    if [end eq 0] [ = 0 ]
+    wb_byte out, id
+    wb_u32 out, [end sub start]
+    = wb_append_range out, g_wasm_rt, start, end
+]
+
+fn wasm_write_output [str output] int [
+    if [g_fatal_error] [ = 0 ]
+    if [g_wasm_main_seen eq 0] [ = wasm_reject 'main function is required' ]
+    wasm_emit_start 0
+    # Every called program function must have a body.
+    int k = 0
+    while [k lt g_wasm_fn_count] [
+        if [g_wasm_fn_body[k] lt 0] [
+            str missing = ir_list_line g_wasm_fn_names, k
+            str msg = str.concat 'unknown function: ', missing
+            = wasm_reject msg
+        ]
+        k = k add 1
+    ]
+    wl_resolve wasm_fn_index '_start'
+    if [g_fatal_error] [ = 0 ]
+    int out = wb_new 65536
+    wb_byte out, 0
+    wb_byte out, 97
+    wb_byte out, 115
+    wb_byte out, 109
+    wb_byte out, 1
+    wb_byte out, 0
+    wb_byte out, 0
+    wb_byte out, 0
+    wasm_copy_vector out, 1, g_wasm_type_extra, g_wasm_types
+    wl_write_imports out
+    wl_write_functions out
+    wasm_copy_raw out, 4
+    wl_write_memory out
+    int globals = wb_new 32
+    int gi = 0
+    while [gi lt 4] [
+        wb_byte globals, 127
+        wb_byte globals, 1
+        wb_byte globals, 65
+        wb_byte globals, 0
+        wb_byte globals, 11
+        gi = gi add 1
+    ]
+    wasm_copy_vector out, 6, 4, globals
+    int exports = wb_new 32
+    # memory and _start make a WASI command; malloc lets hosts allocate (async input stacks).
+    wb_u32 exports, [g_wasm_export_count add 3]
+    wb_name exports, 'memory'
+    wb_byte exports, 2
+    wb_u32 exports, 0
+    wb_name exports, 'malloc'
+    wb_byte exports, 0
+    wb_u32 exports, g_wl_final[wasm_need_runtime 'zinc.malloc']
+    wb_name exports, '_start'
+    wb_byte exports, 0
+    wb_u32 exports, g_wl_final[wasm_fn_index '_start']
+    k = 0
+    while [k lt g_wasm_export_count] [
+        str public = ir_list_line g_wasm_export_names, k
+        wb_name exports, public
+        wb_byte exports, 0
+        wb_u32 exports, g_wl_final[wasm_fn_index public]
+        k = k add 1
+    ]
+    wb_section out, 7, exports
+    wl_write_elements out
+    int datacount = wb_new 8
+    int data = wb_new [wb_len g_wasm_strings]
+    wb_u32 datacount, wl_write_data data
+    wb_section out, 12, datacount
+    wl_write_code out
+    wb_section out, 11, data
+    wl_write_input_note out
+    if [g_fatal_error] [ = 0 ]
+    bytes final = wb_to_bytes out
+    int ok = fs.write_bytes output, final
+    bytes.free final
+    if [ok eq 0] [ = wasm_reject 'could not write wasm output' ]
+    = 1
+]
+
+fn ir_list_line [str list, int wanted] str [
+    int n = str.len list
+    int line = 0
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or str.at list, i eq 10] [
+            if [line eq wanted] [ = str.slice list, start, i ]
+            line = line add 1
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    = ''
+]

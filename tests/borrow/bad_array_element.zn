@@ -1,0 +1,8 @@
+# expect: cannot release 'p': it was stored or passed on
+fn main [] int [
+    ptr int p = sys.alloc 1
+    arr ptr int 2 a = [null, null]
+    a[0] = p
+    sys.free p
+    = a[0][0]
+]

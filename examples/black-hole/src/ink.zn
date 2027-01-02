@@ -1,0 +1,115 @@
+# A tiny framebuffer font keeps the overlay independent of the window system.
+fn glyph [int code] str [
+    = match code [
+        is 48 [ '.###. #...# #..## #.#.# ##..# #...# .###.' ]
+        is 49 [ '..#.. .##.. ..#.. ..#.. ..#.. ..#.. .###.' ]
+        is 50 [ '.###. #...# ....# ...#. ..#.. .#... #####' ]
+        is 51 [ '####. ....# ....# .###. ....# ....# ####.' ]
+        is 52 [ '...#. ..##. .#.#. #..#. ##### ...#. ...#.' ]
+        is 53 [ '##### #.... #.... ####. ....# ....# ####.' ]
+        is 54 [ '..##. .#... #.... ####. #...# #...# .###.' ]
+        is 55 [ '##### ....# ...#. ..#.. .#... .#... .#...' ]
+        is 56 [ '.###. #...# #...# .###. #...# #...# .###.' ]
+        is 57 [ '.###. #...# #...# .#### ....# ...#. .##..' ]
+        is 65 [ '.###. #...# #...# ##### #...# #...# #...#' ]
+        is 66 [ '####. #...# #...# ####. #...# #...# ####.' ]
+        is 67 [ '.###. #...# #.... #.... #.... #...# .###.' ]
+        is 68 [ '####. #...# #...# #...# #...# #...# ####.' ]
+        is 69 [ '##### #.... #.... ####. #.... #.... #####' ]
+        is 70 [ '##### #.... #.... ####. #.... #.... #....' ]
+        is 71 [ '.###. #...# #.... #.### #...# #...# .####' ]
+        is 72 [ '#...# #...# #...# ##### #...# #...# #...#' ]
+        is 73 [ '.###. ..#.. ..#.. ..#.. ..#.. ..#.. .###.' ]
+        is 74 [ '..### ...#. ...#. ...#. ...#. #..#. .##..' ]
+        is 75 [ '#...# #..#. #.#.. ##... #.#.. #..#. #...#' ]
+        is 76 [ '#.... #.... #.... #.... #.... #.... #####' ]
+        is 77 [ '#...# ##.## #.#.# #.#.# #...# #...# #...#' ]
+        is 78 [ '#...# ##..# ##..# #.#.# #..## #..## #...#' ]
+        is 79 [ '.###. #...# #...# #...# #...# #...# .###.' ]
+        is 80 [ '####. #...# #...# ####. #.... #.... #....' ]
+        is 81 [ '.###. #...# #...# #...# #.#.# #..#. .##.#' ]
+        is 82 [ '####. #...# #...# ####. #.#.. #..#. #...#' ]
+        is 83 [ '.#### #.... #.... .###. ....# ....# ####.' ]
+        is 84 [ '##### ..#.. ..#.. ..#.. ..#.. ..#.. ..#..' ]
+        is 85 [ '#...# #...# #...# #...# #...# #...# .###.' ]
+        is 86 [ '#...# #...# #...# #...# #...# .#.#. ..#..' ]
+        is 87 [ '#...# #...# #...# #.#.# #.#.# #.#.# .#.#.' ]
+        is 88 [ '#...# #...# .#.#. ..#.. .#.#. #...# #...#' ]
+        is 89 [ '#...# #...# .#.#. ..#.. ..#.. ..#.. ..#..' ]
+        is 90 [ '##### ....# ...#. ..#.. .#... #.... #####' ]
+        is 61 [ '..... ..... ##### ..... ##### ..... .....' ]
+        is 46 [ '..... ..... ..... ..... ..... ..... ..#..' ]
+        is 45 [ '..... ..... ..... .###. ..... ..... .....' ]
+        is 47 [ '....# ....# ...#. ..#.. .#... #.... #....' ]
+        else [ '' ]
+    ]
+]
+
+ptr int buffer = null
+int stride = 0
+int alpha = 0
+pub fn overlay [bool enabled] int [
+    alpha = 0
+    if [enabled] [ alpha = 0 sub 16777216 ]
+    = 0
+]
+
+pub fn target [ptr int pixels, int width] int [
+    buffer = pixels
+    stride = width
+    = 0
+]
+
+pub fn box [int x, int y, int w, int h, int color] int [
+    int i = 0
+    int j = 0
+    while [j lt h] [
+        i = 0
+        while [i lt w] [
+            buffer[[y add j] mul stride add x add i] = color bor alpha
+            i = i add 1
+        ]
+        j = j add 1
+    ]
+    = 0
+]
+
+pub fn label [int x, int y, str value, int size, int color] int [
+    int i = 0
+    while [i lt str.len value] [
+        int code = str.at value, i
+        str mask = glyph code
+        int k = 0
+        while [k lt str.len mask] [
+            if [str.at mask, k eq 35] [
+                int px = x add [k mod 6] mul size
+                int py = y add [k div 6] mul size
+                # A single-pixel shadow keeps the glyph legible over the disk.
+                box [px add 1], [py add 1], size, size, 0
+                box px, py, size, size, color
+            ]
+            k = k add 1
+        ]
+        x = x add [6 mul size]
+        i = i add 1
+    ]
+    = x
+]
+
+pub fn number [int x, int y, int n, int size, int color] int [
+    str digits = int.str n
+    int end = label x, y, digits, size, color
+    sys.free digits
+    = end
+]
+
+# Tenths of a millisecond, right-aligned to the text edge.
+pub fn millis [int right, int y, int tenths, int size, int color] int [
+    if [tenths lt 0] [ = label [right sub 12 mul size], y, '--', size, color ]
+    str whole = int.str [tenths div 10]
+    int x = right sub [str.len whole add 2] mul [size mul 6]
+    x = label x, y, whole, size, color
+    sys.free whole
+    x = label x, y, '.', size, color
+    = number x, y, [tenths mod 10], size, color
+]

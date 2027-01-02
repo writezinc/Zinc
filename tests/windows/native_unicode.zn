@@ -1,0 +1,22 @@
+use fs
+use path
+
+fn main [] int [
+    str folder = 'Зэс-試験-🌱'
+    if [not fs.mkdir folder] [ = 1 ]
+    str before = fs.cwd []
+    if [not fs.chdir folder] [ = 2 ]
+    str current = fs.cwd []
+    if [not str.eq [path.basename current], folder] [ = 3 ]
+    str name = 'өгөгдөл-🍎.txt'
+    str other = '更新.txt'
+    if [not fs.write_text name, 'Zinc'] [ = 4 ]
+    if [not fs.exists name] [ = 5 ]
+    if [not str.eq [fs.list '.'], [str.concat name, '\n']] [ = 6 ]
+    if [not fs.rename name, other] [ = 7 ]
+    if [not str.eq [fs.read_text other], 'Zinc'] [ = 8 ]
+    if [not fs.remove other] [ = 9 ]
+    if [not fs.chdir before] [ = 10 ]
+    if [not fs.rmdir folder] [ = 11 ]
+    = 0
+]

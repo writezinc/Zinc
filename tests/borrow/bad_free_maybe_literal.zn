@@ -1,0 +1,10 @@
+# expect: cannot release 's': it may be a string literal
+fn name [int x] str [
+    if [x eq 0] [ = 'zero' ]
+    = int.str x
+]
+fn main [] int [
+    str s = name 0
+    sys.free s
+    = 0
+]

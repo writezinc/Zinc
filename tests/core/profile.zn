@@ -1,0 +1,32 @@
+use io
+fn slow [int n] int [
+    int s = 0
+    int i = 0
+    while [i lt n] [
+        s = [s add i mul i] mod 10007
+        i = i add 1
+    ]
+    = s
+]
+fn quick [int n] int [
+    = slow [n div 4]
+]
+fn fib [int n] int [
+    if [n lt 2] [ = n ]
+    = add_fib n
+]
+fn add_fib [int n] int [
+    = [fib [n sub 1]] add [fib [n sub 2]]
+]
+fn main [] int [
+    int k = 0
+    int t = 0
+    while [k lt 40] [
+        t = t add slow 3000000
+        t = t add quick 3000000
+        k = k add 1
+    ]
+    io.print t
+    io.print fib 32
+    = 0
+]

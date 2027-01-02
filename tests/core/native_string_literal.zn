@@ -1,0 +1,5 @@
+fn main [] int [
+    str text = 'native data'
+    if [not text] [ = 1 ]
+    = 42
+]

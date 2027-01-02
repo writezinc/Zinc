@@ -1,0 +1,211 @@
+# A file whose first declaration is `generic module [T]` is compiled once for
+# each set of types it is used with:
+#
+#   use 'std/list' [Mob] as mobs
+#
+# Each such copy is a module of its own, named `path<types>`, in which `T`
+# means the type given.
+
+fn path_is_instance [str path] bool [
+    int n = str.len path
+    = n gt 0 and str.at path, [n sub 1] eq 62
+]
+
+# The file a module's path names, without the types.
+fn module_file [str path] str [
+    if [not path_is_instance path] [ = path ]
+    int i = 0
+    while [i lt str.len path and str.at path, i ne 60] [ i = i add 1 ]
+    = str.slice path, 0, i
+]
+
+# The type a name means inside a generic module, or ''.
+fn type_parameter [str name] str [
+    if [not path_is_instance g_tok_file] [ = '' ]
+    = map_get g_module_type_bindings, [str.concat [str.concat g_tok_file, '#'], name]
+]
+
+# Where the `[types]` of a use line starts, or -1.
+fn import_type_args_at [str line] int [
+    int n = str.len line
+    int i = 0
+    while [i lt n and str.at line, i ne 39] [ i = i add 1 ]
+    i = i add 1
+    while [i lt n and str.at line, i ne 39] [ i = i add 1 ]
+    i = i add 1
+    while [i lt n and [str.at line, i eq 32 or str.at line, i eq 9]] [ i = i add 1 ]
+    if [i lt n and str.at line, i eq 91] [ = i ]
+    = 0 sub 1
+]
+
+fn import_type_args [str line] str [
+    str clean = source_import_clean line
+    int at = import_type_args_at clean
+    if [at lt 0] [ = '' ]
+    int i = at add 1
+    while [i lt str.len clean and str.at clean, i ne 93] [ i = i add 1 ]
+    if [i ge str.len clean] [ = '' ]
+    = str.trim str.slice clean, [at add 1], i
+]
+
+# The use line as it reads without its types.
+fn import_without_type_args [str line] str [
+    str clean = str.trim line
+    int at = import_type_args_at clean
+    if [at lt 0] [ = line ]
+    int i = at
+    while [i lt str.len clean and str.at clean, i ne 93] [ i = i add 1 ]
+    if [i ge str.len clean] [ = line ]
+    = str.concat [str.slice clean, 0, at], [str.slice clean, [i add 1], [str.len clean]]
+]
+
+# The symbol a type written in a use line of `importer` stands for. `plain`
+# lists the files it imported so far without an alias.
+fn resolve_type_argument [str importer, str text, str plain] str [
+    str name = str.trim text
+    if [str.starts name, 'ptr '] [
+        = str.concat 'ptr ', resolve_type_argument importer, [str.slice name, 4, [str.len name]], plain
+    ]
+    if [str.eq name, 'int' or str.eq name, 'float' or str.eq name, 'str' or str.eq name, 'bytes'] [ = name ]
+    if [str.eq name, 'bool' or str.eq name, 'char'] [ = name ]
+    if [str.eq name, 'long' or str.eq name, 'f32'] [
+        g_uses_wide = true
+        = name
+    ]
+    int dot = 0
+    while [dot lt str.len name and str.at name, dot ne 46] [ dot = dot add 1 ]
+    if [dot lt str.len name] [
+        str alias = str.slice name, 0, dot
+        str member = str.slice name, [dot add 1], [str.len name]
+        str path = map_get g_module_aliases, [module_scope_of importer, alias]
+        if [str.len path] [
+            str kind = map_get g_module_type_names, [str.concat [str.concat path, '#'], member]
+            if [str.eq kind, 'struct'] [ = module_struct_symbol path, member ]
+            if [str.eq kind, 'enum'] [ = 'int' ]
+        ]
+    ]
+    else [
+        str own = map_get g_module_type_names, [str.concat [str.concat importer, '#'], name]
+        if [str.eq own, 'struct'] [ = module_struct_symbol importer, name ]
+        if [str.eq own, 'enum'] [ = 'int' ]
+        int start = 0
+        int i = 0
+        while [i lt str.len plain] [
+            if [str.at plain, i eq 10] [
+                str path = str.slice plain, start, i
+                str kind = map_get g_module_type_names, [str.concat [str.concat path, '#'], name]
+                if [str.eq kind, 'struct'] [ = module_struct_symbol path, name ]
+                if [str.eq kind, 'enum'] [ = 'int' ]
+                start = i add 1
+            ]
+            i = i add 1
+        ]
+    ]
+    str msg = str.concat 'unknown type in use line: ', name
+    module_fail str.concat msg, ' (declare it here, or import the file that declares it above)'
+    = 'int'
+]
+
+# The path of the copy of `child` for the types written in `args`.
+fn instance_module_path [str importer, str child, str args, str plain] str [
+    str resolved = ''
+    int start = 0
+    int i = 0
+    while [i le str.len args] [
+        if [i eq str.len args or str.at args, i eq 44] [
+            if [str.len resolved] [ resolved = str.concat resolved, ',' ]
+            resolved = str.concat resolved, resolve_type_argument importer, [str.slice args, start, i], plain
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    = str.concat [str.concat [str.concat child, '<'], resolved], '>'
+]
+
+# Notes the structs and enums a file declares, for the use lines that name them.
+fn index_module_types [str path, bytes lines] int [
+    int n = bytes.len lines
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i eq n or bytes.at lines, i eq 10] [
+            str line = source_span lines, start, i
+            str text = str.trim line
+            if [str.starts text, 'pub '] [ text = str.trim str.slice text, 4, [str.len text] ]
+            str kind = ''
+            int at = 0
+            if [str.starts text, 'struct '] [
+                kind = 'struct'
+                at = 7
+            ]
+            if [str.starts text, 'enum '] [
+                kind = 'enum'
+                at = 5
+            ]
+            if [str.len kind] [
+                int end = at
+                while [end lt str.len text and import_identifier_char str.at text, end] [ end = end add 1 ]
+                str key = str.concat [str.concat path, '#'], str.slice text, at, end
+                g_module_type_names = map_put g_module_type_names, key, kind
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Checks the `generic module [..]` line of a file against the types it was used
+# with, records what each name means and blanks the line.
+fn bind_module_types [str path, str source] str [
+    int n = str.len source
+    int start = 0
+    int i = 0
+    int from = 0 sub 1
+    int to = 0
+    bytes raw = bytes.from_str source
+    while [i le n and from lt 0] [
+        if [i eq n or bytes.at raw, i eq 10] [
+            str line = str.trim source_span raw, start, i
+            if [str.starts line, 'generic module ['] [
+                from = start
+                to = i
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    bytes.free raw
+    if [from lt 0] [
+        if [path_is_instance path] [ module_fail str.concat 'this module takes no types: ', module_file path ]
+        = source
+    ]
+    if [not path_is_instance path] [
+        module_fail str.concat 'this module needs types, as in use [..] as name: ', path
+        = source
+    ]
+    str header = str.trim str.slice source, from, to
+    int open = 16
+    int close = open
+    while [close lt str.len header and str.at header, close ne 93] [ close = close add 1 ]
+    str names = str.slice header, open, close
+    int file_end = str.len [module_file path]
+    str types = str.slice path, [file_end add 1], [str.len path sub 1]
+    int name_at = 0
+    int type_at = 0
+    while [name_at lt str.len names and type_at lt str.len types] [
+        int name_end = name_at
+        while [name_end lt str.len names and str.at names, name_end ne 44] [ name_end = name_end add 1 ]
+        int type_end = type_at
+        while [type_end lt str.len types and str.at types, type_end ne 44] [ type_end = type_end add 1 ]
+        str name = str.trim str.slice names, name_at, name_end
+        str key = str.concat [str.concat path, '#'], name
+        g_module_type_bindings = map_put g_module_type_bindings, key, [str.slice types, type_at, type_end]
+        name_at = name_end add 1
+        type_at = type_end add 1
+    ]
+    if [name_at lt str.len names or type_at lt str.len types] [
+        module_fail str.concat 'wrong number of types for ', module_file path
+    ]
+    = str.concat [str.slice source, 0, from], [str.slice source, to, n]
+]

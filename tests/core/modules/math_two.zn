@@ -1,0 +1,7 @@
+fn answer [] int [
+    = 22
+]
+
+pub fn imported_value [] int [
+    = answer []
+]

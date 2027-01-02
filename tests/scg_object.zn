@@ -1,0 +1,38 @@
+use '../compiler/src/backend/native/x86_64/object.zn' as object
+
+fn main [int argc, ptr str argv] int [
+    if [argc ne 3] [ = 1 ]
+    bytes code = bytes.alloc 14
+    if [not code] [ = 2 ]
+    # sub rsp,8; call external; add rsp,8; ret
+    bytes.set code, 0, 72
+    bytes.set code, 1, 131
+    bytes.set code, 2, 236
+    bytes.set code, 3, 8
+    bytes.set code, 4, 232
+    bytes.set code, 9, 72
+    bytes.set code, 10, 131
+    bytes.set code, 11, 196
+    bytes.set code, 12, 8
+    bytes.set code, 13, 195
+    if [object.native_object_write argv[1], code, 'native_compute', 'external_compute', 11] [ = 3 ]
+    if [object.native_object_write argv[1], code, 'native_compute', 'native_compute', 5] [ = 4 ]
+    if [not object.native_object_write argv[1], code, 'native_compute', 'external_compute', 5] [ = 5 ]
+    ptr object.ScgRelocation first = sys.alloc 1
+    ptr object.ScgRelocation second = sys.alloc 1
+    if [not first or not second] [ = 8 ]
+    second[0] = object.ScgRelocation ['other', 6, null]
+    first[0] = object.ScgRelocation ['external_compute', 5, second]
+    if [object.native_object_write_many argv[1], code, 'native_compute', first] [ = 9 ]
+    sys.free first
+    sys.free second
+    bytes.free code
+    bytes leaf = bytes.alloc 6
+    if [not leaf] [ = 6 ]
+    bytes.set leaf, 0, 184
+    bytes.set leaf, 1, 42
+    bytes.set leaf, 5, 195
+    if [not object.native_object_write argv[2], leaf, 'external_compute', '', [0 sub 1]] [ = 7 ]
+    bytes.free leaf
+    = 0
+]

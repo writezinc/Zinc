@@ -1,0 +1,6 @@
+fn main [] int [
+    ptr int data = sys.alloc 1
+    sys.free data
+    data = sys.realloc data, 2
+    = 0
+]

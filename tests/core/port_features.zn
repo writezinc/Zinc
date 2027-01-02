@@ -1,0 +1,46 @@
+use io
+
+struct Box [
+    int min
+    int max
+]
+
+fn bump [ptr int p] int [
+    p[0] = p[0] add 1
+    = 0
+]
+
+fn grow [ptr Box b] int [
+    b[0].max = b[0].max add 10
+    = 0
+]
+
+fn main [] int [
+    float small = 1.0e-5
+    float big = 2.5e3
+    float plain = 4e2
+    io.print small mul 100000.0
+    io.print big
+    io.print plain
+    int n = -8
+    io.print n shr 1
+    io.print n ushr 1
+    io.print n ushr 28
+    int s = 2
+    io.print n ushr s
+    arr int 3 a = [10, 20, 30]
+    bump &a[1]
+    io.print a[1]
+    int x = 5
+    bump &x
+    bump &x
+    io.print x
+    Box zero = Box [1, 2]
+    arr Box 2 boxes = [zero, zero]
+    grow &boxes[1]
+    io.print boxes[1].max
+    io.print boxes[0].max
+    bump &boxes[0].min
+    io.print boxes[0].min
+    = 0
+]

@@ -1,0 +1,14 @@
+extern fn memcmp [ptr char left, ptr char right, long count] int
+
+fn main [] int [
+    bytes original = bytes.from_str 'ab'
+    bytes owner_alias = original
+    bytes other = bytes.from_str 'ab'
+    ptr char live = bytes.ptr other
+    ptr char view = bytes.ptr original
+    ptr char alias = view
+    bytes.free owner_alias
+    int compared = memcmp live, alias, 2
+    bytes.free other
+    = compared
+]

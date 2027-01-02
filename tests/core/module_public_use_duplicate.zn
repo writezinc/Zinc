@@ -1,0 +1,5 @@
+use './modules/facade_duplicate.zn' as facade only [value]
+
+fn main [] int [
+    = facade.value [1]
+]

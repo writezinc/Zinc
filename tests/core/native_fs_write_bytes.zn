@@ -1,0 +1,45 @@
+fn main [] int [
+    bytes payload = bytes.alloc 4
+    bytes.set payload, 0, 65
+    bytes.set payload, 1, 0
+    bytes.set payload, 2, 66
+    bytes.set payload, 3, 255
+    int written = fs.write_bytes 'build/native-backend/native-fs-bytes.bin', payload
+    if [written eq 0] [ = 1 ]
+    if [fs.exists 'build/native-backend/native-fs-bytes.bin' eq 0] [ = 2 ]
+    int remove_written = fs.write_bytes 'build/native-backend/native-fs-remove.bin', payload
+    if [remove_written eq 0] [ = 3 ]
+    if [fs.remove 'build/native-backend/native-fs-remove.bin' eq 0] [ = 4 ]
+    if [fs.exists 'build/native-backend/native-fs-remove.bin'] [ = 5 ]
+    if [fs.remove 'build/native-backend/native-fs-remove.bin'] [ = 6 ]
+    int rename_source_written = fs.write_bytes 'build/native-backend/native-fs-rename-src.bin', payload
+    if [rename_source_written eq 0] [ = 7 ]
+    if [fs.rename 'build/native-backend/native-fs-rename-src.bin', 'build/native-backend/native-fs-rename-dst.bin' eq 0] [ = 8 ]
+    if [fs.exists 'build/native-backend/native-fs-rename-src.bin'] [ = 9 ]
+    if [fs.exists 'build/native-backend/native-fs-rename-dst.bin' eq 0] [ = 10 ]
+    if [fs.rename 'build/native-backend/native-fs-missing-src.bin', 'build/native-backend/native-fs-rename-dst.bin'] [ = 11 ]
+    if [fs.remove 'build/native-backend/native-fs-rename-dst.bin' eq 0] [ = 12 ]
+    if [fs.exists 'build/native-backend/native-fs-empty-dir' eq 0] [ = 13 ]
+    if [fs.remove 'build/native-backend/native-fs-empty-dir' eq 0] [ = 14 ]
+    if [fs.exists 'build/native-backend/native-fs-empty-dir'] [ = 15 ]
+    bytes loaded = fs.read_bytes 'build/native-backend/native-fs-bytes.bin'
+    if [not loaded] [ = 16 ]
+    if [bytes.eq payload, loaded eq 0] [ = 17 ]
+    bytes.free loaded
+    bytes.free payload
+    bytes empty = bytes.alloc 0
+    int empty_written = fs.write_bytes 'build/native-backend/native-fs-empty.bin', empty
+    if [empty_written eq 0] [ = 18 ]
+    int directory_write = fs.write_bytes 'build/native-backend', empty
+    if [directory_write ne 0] [ = 19 ]
+    if [fs.exists 'build/native-backend' eq 0] [ = 20 ]
+    bytes.free empty
+    bytes empty_loaded = fs.read_bytes 'build/native-backend/native-fs-empty.bin'
+    if [not empty_loaded] [ = 21 ]
+    if [bytes.len empty_loaded ne 0] [ = 22 ]
+    bytes.free empty_loaded
+    bytes missing = fs.read_bytes 'build/native-backend/native-fs-does-not-exist.bin'
+    if [missing] [ = 23 ]
+    if [fs.exists 'build/native-backend/native-fs-does-not-exist.bin'] [ = 24 ]
+    = 42
+]

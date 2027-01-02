@@ -1,0 +1,9 @@
+# expect: released
+# sbc:new
+extern fn calloc [int count, int size] ptr char
+fn main [] int [
+    ptr char p = calloc 4, 1
+    sys.free p
+    sys.free p
+    = 0
+]

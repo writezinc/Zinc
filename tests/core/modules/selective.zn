@@ -1,0 +1,17 @@
+pub struct Point [
+    pub int x
+]
+
+pub int value = 5
+
+pub fn add [int n] int [
+    = n add value
+]
+
+pub fn subtract [int n] int [
+    = n sub 1
+]
+
+fn hidden [] int [
+    = 0
+]

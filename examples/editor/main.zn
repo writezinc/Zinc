@@ -1,0 +1,14 @@
+use './api' as api
+
+fn offset [api.Coordinate point, int amount] int [
+    int answer = api.sum point.x, amount
+    = answer
+]
+
+fn main [] int [
+    api.Coordinate point = api.origin
+    str greeting = str.concat 'Zinc', ' editor'
+    io.print greeting
+    io.print [offset point, 5]
+    = 0
+]

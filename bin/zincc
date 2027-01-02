@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+
+case $0 in
+  */*) HERE=${0%/*} ;;
+  *) HERE=. ;;
+esac
+ROOT=$(CDPATH= cd -- "$HERE/.." && pwd)
+export ZINC_ROOT="$ROOT"
+COMPILER="$ROOT/build/zincc"
+if [ "${ZINC_NATIVE_HOST:-}" = dynamic ]; then
+  exec "$ROOT/build/zincc-dynamic" "$@"
+elif [ "${ZINC_NATIVE_HOST:-}" = 1 ]; then
+  exec "$ROOT/build/zincc-native" "$@"
+fi
+BUILDER="$ROOT/build/zinc-build"
+SEED="$ROOT/bootstrap/seed/zinc-linux-x86_64"
+
+if [ ! -x "$COMPILER" ]; then
+  if [ -x "$BUILDER" ]; then
+    echo 'Zinc compiler missing; rebuilding with Zinc-native builder...' >&2
+    (cd "$ROOT" && "$BUILDER")
+  elif [ -x "$SEED" ]; then
+    echo 'Zinc compiler missing; trusted seed exists but Zinc-native builder is not built.' >&2
+    echo 'Bootstrap the builder from the trusted seed; Python recovery is disabled.' >&2
+    exit 2
+  else
+    echo 'Zinc compiler is not bootstrapped.' >&2
+    echo 'A trusted Zinc seed is required; Python recovery is disabled.' >&2
+    exit 2
+  fi
+fi
+
+exec "$COMPILER" "$@"

@@ -1,0 +1,198 @@
+# WAD archives: an IWAD and any number of add-on files, where later lumps win.
+struct File [
+    bytes data
+]
+# Names are packed into two ints, so looking one up never compares strings.
+struct Lump [
+    int file
+    int at
+    int size
+    int n1
+    int n2
+]
+
+ptr File files = null
+int file_count = 0
+# sbc:own
+ptr Lump lumps = null
+pub int count = 0
+int room = 0
+int k1 = 0
+int k2 = 0
+
+fn upper [int c] int [
+    if [c ge 97 and c le 122] [ = c sub 32 ]
+    = c
+]
+
+# Pack a name of up to eight characters into k1 and k2.
+fn pack [str name] int [
+    k1 = 0
+    k2 = 0
+    int n = str.len name
+    int i = 0
+    while [i lt 8 and i lt n] [
+        int c = upper [str.at name, i]
+        if [i lt 4] [ k1 = k1 bor [c shl [i mul 8]] ]
+        else [ k2 = k2 bor [c shl [[i sub 4] mul 8]] ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn pack_raw [bytes d, int at] int [
+    k1 = 0
+    k2 = 0
+    int i = 0
+    while [i lt 8] [
+        int c = upper [bytes.at d, [at add i]]
+        if [c eq 0] [ break ]
+        if [i lt 4] [ k1 = k1 bor [c shl [i mul 8]] ]
+        else [ k2 = k2 bor [c shl [[i sub 4] mul 8]] ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn raw32 [bytes d, int at] int [
+    int a = bytes.at d, at
+    int b = bytes.at d, [at add 1]
+    int c = bytes.at d, [at add 2]
+    int e = bytes.at d, [at add 3]
+    = a bor [b shl 8] bor [c shl 16] bor [e shl 24]
+]
+
+# Add a WAD file. Returns 0 if it is missing or damaged.
+pub fn open [str path] int [
+    if [fs.exists path eq 0] [ = 0 ]
+    = add_wad [fs.read_bytes path]
+]
+
+# Add a WAD that is already in memory, and keep using that memory.
+pub fn add_wad [bytes d] int [
+    int size = bytes.len d
+    if [size lt 12] [ = 0 ]
+    if [bytes.at d, 1 ne 87 or bytes.at d, 2 ne 65 or bytes.at d, 3 ne 68] [ = 0 ]
+    int n = raw32 d, 4
+    int dir = raw32 d, 8
+    if [n lt 0 or n gt 100000 or dir lt 12 or dir gt size sub n mul 16] [ = 0 ]
+    if [not files] [ files = sys.alloc 16 ]
+    if [file_count ge 16] [ = 0 ]
+    files[file_count].data = d
+    if [count add n gt room] [
+        room = count add n
+        if [lumps] [ lumps = sys.realloc lumps, room ]
+        else [ lumps = sys.alloc room ]
+    ]
+    int i = 0
+    while [i lt n] [
+        int e = dir add i mul 16
+        int at = raw32 d, e
+        int len = raw32 d, [e add 4]
+        # A lump that points outside the file becomes empty.
+        if [len lt 0 or at lt 0 or at gt size or len gt size sub at] [
+            at = 0
+            len = 0
+        ]
+        pack_raw d, [e add 8]
+        lumps[count].file = file_count
+        lumps[count].at = at
+        lumps[count].size = len
+        lumps[count].n1 = k1
+        lumps[count].n2 = k2
+        count = count add 1
+        i = i add 1
+    ]
+    file_count = file_count add 1
+    = 1
+]
+
+fn search [] int [
+    int i = count sub 1
+    while [i ge 0] [
+        if [lumps[i].n1 eq k1 and lumps[i].n2 eq k2] [ = i ]
+        i = i sub 1
+    ]
+    = 0 sub 1
+]
+
+# Lump number, or -1.
+pub fn find [str name] int [
+    pack name
+    = search []
+]
+
+# Find the lump named by the eight bytes at `at` inside another lump.
+pub fn find_at [int lump, int at] int [
+    name_at lump, at
+    = search []
+]
+
+fn name_at [int lump, int at] int [
+    if [at lt 0 or at add 8 gt lumps[lump].size] [
+        k1 = 0
+        k2 = 0
+        = 0
+    ]
+    int f = lumps[lump].file
+    pack_raw files[f].data, [lumps[lump].at add at]
+    = 0
+]
+
+# The packed halves of a name inside a lump, for tables that keep their own names.
+pub fn name1 [int lump, int at] int [
+    name_at lump, at
+    = k1
+]
+
+pub fn name2 [int lump, int at] int [
+    name_at lump, at
+    = k2
+]
+
+pub fn text1 [str name] int [
+    pack name
+    = k1
+]
+
+pub fn text2 [str name] int [
+    pack name
+    = k2
+]
+
+pub fn lump1 [int lump] int [ = lumps[lump].n1 ]
+pub fn lump2 [int lump] int [ = lumps[lump].n2 ]
+
+pub fn size [int lump] int [
+    if [lump lt 0] [ = 0 ]
+    = lumps[lump].size
+]
+
+# Little-endian reads. Anything outside the lump reads as zero.
+pub fn u8 [int lump, int at] int [
+    if [at lt 0 or at ge lumps[lump].size] [ = 0 ]
+    int f = lumps[lump].file
+    = bytes.at files[f].data, [lumps[lump].at add at]
+]
+
+# Where a byte of a lump really is, for whoever plays or copies it whole.
+pub fn file_of [int lump] bytes [ = files[lumps[lump].file].data ]
+pub fn place_of [int lump] int [ = lumps[lump].at ]
+
+pub fn u16 [int lump, int at] int [
+    int a = u8 lump, at
+    int b = u8 lump, [at add 1]
+    = a bor [b shl 8]
+]
+
+pub fn i16 [int lump, int at] int [
+    int v = u16 lump, at
+    if [v ge 32768] [ = v sub 65536 ]
+    = v
+]
+
+pub fn i32 [int lump, int at] int [
+    int a = u16 lump, at
+    int b = u16 lump, [at add 2]
+    = a bor [b shl 16]
+]

@@ -1,0 +1,114 @@
+# Channels: a queue that threads send values through.
+#
+#   use 'std/channel' [int] as numbers
+#
+#   ptr numbers.Channel c = numbers.new 16
+#   numbers.send c, 42                  # waits while the channel is full
+#   int v = 0
+#   while [numbers.receive c, &v] [ ... ]   # false once closed and empty
+#   numbers.close c
+#
+# A struct is received into heap memory: ptr Job job = sys.alloc 1, then
+# jobs.receive c, job.
+
+generic module [T]
+
+use './sync.zn' as sync
+
+pub struct Channel [
+    # sbc:own
+    ptr T items
+    int capacity
+    int head
+    int count
+    bool closed
+    # sbc:own
+    ptr sync.Mutex mutex
+    # sbc:own
+    ptr sync.Cond not_empty
+    # sbc:own
+    ptr sync.Cond not_full
+]
+
+pub fn new [int capacity] ptr Channel [
+    if [capacity lt 1] [ sys.panic 'channel: the capacity must be at least 1' ]
+    ptr Channel c = sys.alloc 1
+    ptr T items = sys.alloc capacity
+    c.items = items
+    c.capacity = capacity
+    c.head = 0
+    c.count = 0
+    c.closed = false
+    c.mutex = sync.mutex []
+    c.not_empty = sync.cond []
+    c.not_full = sync.cond []
+    = c
+]
+
+# Waits for room. False, and nothing sent, when the channel is closed.
+pub fn send [ptr Channel c, T value] bool [
+    sync.lock c.mutex
+    while [c.count eq c.capacity and not c.closed] [ sync.wait c.not_full, c.mutex ]
+    if [c.closed] [
+        sync.unlock c.mutex
+        = false
+    ]
+    int at = [c.head add c.count] mod c.capacity
+    c.items[at] = value
+    c.count = c.count add 1
+    sync.signal c.not_empty
+    sync.unlock c.mutex
+    = true
+]
+
+# Takes the oldest value; the caller holds the lock and knows there is one.
+fn take [ptr Channel c, ptr T out] bool [
+    out[0] = c.items[c.head]
+    c.head = [c.head add 1] mod c.capacity
+    c.count = c.count sub 1
+    sync.signal c.not_full
+    sync.unlock c.mutex
+    = true
+]
+
+# Waits for a value and puts it in `out`. False once the channel is closed and
+# everything sent has been taken.
+pub fn receive [ptr Channel c, ptr T out] bool [
+    sync.lock c.mutex
+    while [c.count eq 0 and not c.closed] [ sync.wait c.not_empty, c.mutex ]
+    if [c.count eq 0] [
+        sync.unlock c.mutex
+        = false
+    ]
+    = take c, out
+]
+
+# Takes a value only if one is waiting.
+pub fn try_receive [ptr Channel c, ptr T out] bool [
+    sync.lock c.mutex
+    if [c.count eq 0] [
+        sync.unlock c.mutex
+        = false
+    ]
+    = take c, out
+]
+
+# No more sends; receivers drain what is left. Wakes everyone waiting.
+pub fn close [ptr Channel c] int [
+    sync.lock c.mutex
+    c.closed = true
+    sync.broadcast c.not_empty
+    sync.broadcast c.not_full
+    sync.unlock c.mutex
+    = 0
+]
+
+# Only once no thread uses the channel any more.
+pub fn free [ptr Channel c] int [
+    sync.free_cond c.not_empty
+    sync.free_cond c.not_full
+    sync.free c.mutex
+    sys.free c.items
+    sys.free c
+    = 0
+]

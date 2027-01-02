@@ -1,0 +1,23 @@
+fn slice [str source, int start, int end] str [
+    = str.slice source, start, end
+]
+
+fn main [] int [
+    str middle = slice 'Zinc compiler', 1, 4
+    if [str.eq middle, 'inc' ne 1] [ = 1 ]
+
+    int negative = 0
+    negative = negative sub 3
+    str from_negative = slice 'Zinc compiler', negative, 4
+    if [str.eq from_negative, 'Zinc' ne 1] [ = 2 ]
+
+    str tail = slice 'Zinc compiler', 5, 999
+    if [str.eq tail, 'compiler' ne 1] [ = 3 ]
+
+    str empty = slice 'Zinc compiler', 8, 3
+    if [str.eq empty, '' ne 1] [ = 4 ]
+
+    str null_empty = slice null, 0, 9
+    if [str.eq null_empty, '' ne 1] [ = 5 ]
+    = 42
+]

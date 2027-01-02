@@ -1,0 +1,161 @@
+# Breakout. Move with the arrow keys, a mouse or a finger. Click or press Space to start.
+extern fn canvas_size [int width, int height]
+extern fn canvas_color [int red, int green, int blue]
+extern fn canvas_rect [float x, float y, float width, float height]
+extern fn canvas_circle [float x, float y, float radius]
+# sbc:borrow
+extern fn canvas_text [str text, float x, float y, float size]
+# sbc:borrow
+extern fn key_down [str key] int
+extern fn pointer_x [] float
+extern fn pointer_down [] int
+
+int columns = 10
+int rows = 6
+ptr int bricks = null
+int left = 0
+int score = 0
+int lives = 3
+bool playing = false
+str score_text = ''
+str lives_text = ''
+
+float paddle = 240.0
+float ball_x = 0.0
+float ball_y = 0.0
+float speed_x = 0.0
+float speed_y = 0.0
+float last_time = 0.0
+float last_pointer = 0.0
+
+fn update_text [] int [
+    score_text = 'Score [score]'
+    lives_text = 'Lives [lives]'
+    = 0
+]
+
+fn new_ball [] int [
+    ball_x = paddle
+    ball_y = 334.0
+    speed_x = 150.0
+    speed_y = -260.0
+    playing = false
+    update_text []
+    = 0
+]
+
+fn new_game [] int [
+    int i = 0
+    while [i lt columns mul rows] [
+        bricks[i] = 1
+        i = i add 1
+    ]
+    left = columns mul rows
+    score = 0
+    lives = 3
+    = new_ball []
+]
+
+fn move_paddle [float step] int [
+    if [key_down 'ArrowLeft'] [ paddle = paddle sub [420.0 mul step] ]
+    if [key_down 'ArrowRight'] [ paddle = paddle add [420.0 mul step] ]
+    # Follow the pointer only while it moves, so that the keys work too.
+    float pointer = pointer_x []
+    if [pointer ne last_pointer] [
+        paddle = pointer
+        last_pointer = pointer
+    ]
+    if [paddle lt 40.0] [ paddle = 40.0 ]
+    if [paddle gt 440.0] [ paddle = 440.0 ]
+    = 0
+]
+
+fn hit_brick [] int [
+    if [ball_y lt 50.0 or ball_y ge 170.0] [ = 0 ]
+    if [ball_x lt 0.0 or ball_x ge 480.0] [ = 0 ]
+    int column = [ball_x div 48.0] as int
+    int row = [[ball_y sub 50.0] div 20.0] as int
+    int at = row mul columns add column
+    if [bricks[at] eq 0] [ = 0 ]
+    bricks[at] = 0
+    left = left sub 1
+    score = score add 10
+    update_text []
+    speed_y = 0.0 sub speed_y
+    if [left eq 0] [
+        io.print 'You won with [lives] lives left!'
+        new_game []
+    ]
+    = 0
+]
+
+fn move_ball [float step] int [
+    ball_x = ball_x add [speed_x mul step]
+    ball_y = ball_y add [speed_y mul step]
+    if [ball_x lt 7.0 and speed_x lt 0.0] [ speed_x = 0.0 sub speed_x ]
+    if [ball_x gt 473.0 and speed_x gt 0.0] [ speed_x = 0.0 sub speed_x ]
+    if [ball_y lt 7.0 and speed_y lt 0.0] [ speed_y = 0.0 sub speed_y ]
+
+    # The further from the middle of the paddle, the steeper the ball leaves.
+    float offset = ball_x sub paddle
+    if [speed_y gt 0.0 and ball_y gt 336.0 and ball_y lt 352.0 and offset gt -46.0 and offset lt 46.0] [
+        speed_y = 0.0 sub speed_y
+        speed_x = offset mul 7.0
+    ]
+    if [ball_y gt 380.0] [
+        lives = lives sub 1
+        if [lives eq 0] [
+            io.print 'Game over. Score: [score]'
+            new_game []
+        ]
+        else [ new_ball [] ]
+        = 0
+    ]
+    = hit_brick []
+]
+
+fn draw [] int [
+    canvas_color 18, 18, 24
+    canvas_rect 0.0, 0.0, 480.0, 360.0
+    int i = 0
+    while [i lt columns mul rows] [
+        int row = i div columns
+        int column = i mod columns
+        if [bricks[i]] [
+            canvas_color [240 sub [row mul 30]], [90 add [row mul 25]], [110 add [row mul 24]]
+            canvas_rect [column mul 48.0 add 2.0], [row mul 20.0 add 52.0], 44.0, 16.0
+        ]
+        i = i add 1
+    ]
+    canvas_color 235, 235, 240
+    canvas_rect [paddle sub 40.0], 342.0, 80.0, 8.0
+    canvas_circle ball_x, ball_y, 6.0
+    canvas_text score_text, 12.0, 28.0, 16.0
+    canvas_text lives_text, 410.0, 28.0, 16.0
+    if [not playing] [ canvas_text 'Click or press Space', 165.0, 240.0, 16.0 ]
+    = 0
+]
+
+# The playground calls this before every screen refresh.
+pub fn frame [float time] [
+    float step = time sub last_time
+    last_time = time
+    # After a pause, for example in a hidden tab, do not jump.
+    if [step gt 0.05] [ step = 0.05 ]
+    move_paddle step
+    if [playing] [ move_ball step ]
+    else [
+        ball_x = paddle
+        if [key_down 'Space' or pointer_down []] [ playing = true ]
+    ]
+    draw []
+    = 0
+]
+
+fn main [] int [
+    canvas_size 480, 360
+    bricks = sys.alloc [columns mul rows]
+    new_game []
+    io.print 'Break all the bricks!'
+    = 0
+]

@@ -1,0 +1,95 @@
+name: CI
+
+# Changes that no check here covers do not start a run.
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'screenshots/**'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'screenshots/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only the newest commit of a branch matters.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make clang python3 bubblewrap util-linux coreutils libcurl4-openssl-dev libssl-dev openssl
+          sudo apt-get install -y xvfb xdotool imagemagick libx11-dev libxfixes-dev
+      - name: Let Bubblewrap create its sandbox
+        # Ubuntu 24.04 blocks unprivileged user namespaces, which zinc run needs.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Require bundled trusted seed
+        run: |
+          SEED=bootstrap/seed/zinc-linux-x86_64
+          test -f "$SEED" || {
+            echo 'bootstrap/seed/zinc-linux-x86_64 is required'
+            exit 1
+          }
+          chmod +x "$SEED"
+          echo "ZINC_SEED=$SEED" >> "$GITHUB_ENV"
+      - name: Build, test and verify Zinc
+        run: make -j2 test ZINC_SEED="$ZINC_SEED"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test the language server and editor support
+        run: |
+          npm ci --ignore-scripts --prefix editors/vscode
+          ZINC_TEST_COMPILER="$PWD/build/zincc" make lsp-release-check
+      - name: Install the WASI SDK
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wasi-sdk.tar.gz" \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
+          echo "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4  $RUNNER_TEMP/wasi-sdk.tar.gz" | sha256sum -c -
+          mkdir -p build/toolchains
+          tar xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C build/toolchains
+          echo "WASI_SDK_PATH=$PWD/build/toolchains/wasi-sdk-34.0-x86_64-linux" >> "$GITHUB_ENV"
+      - name: Test the WebAssembly backend
+        run: make wasm-backend-check wasm-selfhost-check ZINC_SEED="$ZINC_SEED"
+      - name: Export verified Zinc seed
+        run: build/zinc-seed
+      - name: Upload bootstrap diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zinc-bootstrap-diagnostics-${{ github.sha }}
+          path: |
+            build/zincc.zn
+            build/zincc-stage*.ll
+          if-no-files-found: ignore
+      - name: Record seed SHA-256
+        run: |
+          cd bootstrap/seed
+          sha256sum zinc-linux-x86_64 > SHA256SUMS
+      - name: Upload verified seed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zinc-seed-linux-x86_64-${{ github.sha }}
+          path: |
+            bootstrap/seed/zinc-linux-x86_64
+            bootstrap/seed/manifest.txt
+            bootstrap/seed/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

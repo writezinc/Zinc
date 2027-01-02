@@ -1,0 +1,5 @@
+use './modules/selective.zn' as math only [add, Point]
+
+fn main [] int [
+    = math.subtract [4]
+]

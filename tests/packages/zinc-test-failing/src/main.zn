@@ -1,0 +1,17 @@
+use 'zinc-test' as t
+
+# Every other check fails on purpose; tests/test_package.sh compares the output.
+fn main [] int [
+    ptr t.Suite s = t.suite 'failing'
+    t.verbose s, true
+    t.eq_int s, 'int ok', 2, 2
+    t.eq_int s, 'int bad', 2, 3
+    t.group s, 'text'
+    t.eq_str s, 'str bad', 'abc', 'abd'
+    t.contains s, 'contains bad', 'hello', 'xyz'
+    t.ne_str s, 'ne bad', 'same', 'same'
+    t.group s, ''
+    t.not_ok s, 'not_ok bad', true
+    t.fail s, 'custom', 'explicit failure'
+    = t.finish s
+]

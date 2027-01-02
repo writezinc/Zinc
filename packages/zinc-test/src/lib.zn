@@ -1,0 +1,136 @@
+# Minimal unit testing: named checks, failure details and a summary exit code.
+pub struct Suite [
+    str name
+    str group
+    int passed
+    int failed
+    bool verbose
+]
+
+pub fn suite [str name] ptr Suite [
+    ptr Suite s = sys.alloc 1
+    if [not s] [ = null ]
+    s[0] = Suite [name, '', 0, 0, false]
+    = s
+]
+
+# Prints every passing check too, not just failures.
+pub fn verbose [ptr Suite s, bool on] int [
+    s[0].verbose = on
+    = 0
+]
+
+# Prefixes later check names with `name: `. Pass '' to clear it.
+pub fn group [ptr Suite s, str name] int [
+    s[0].group = name
+    = 0
+]
+
+fn label [ptr Suite s, str name] str [
+    if [str.len s[0].group eq 0] [ = name ]
+    str prefix = str.concat s[0].group, ': '
+    = str.concat prefix, name
+]
+
+fn pass [ptr Suite s, str name] bool [
+    s[0].passed = s[0].passed add 1
+    if [s[0].verbose] [
+        str shown = label s, name
+        io.print 'ok    [shown]'
+    ]
+    = true
+]
+
+# Records a failure with a free-form detail line.
+pub fn fail [ptr Suite s, str name, str detail] bool [
+    s[0].failed = s[0].failed add 1
+    str shown = label s, name
+    io.print 'FAIL  [shown]'
+    if [str.len detail gt 0] [ io.print '      [detail]' ]
+    = false
+]
+
+pub fn ok [ptr Suite s, str name, bool condition] bool [
+    if [condition] [ = pass s, name ]
+    = fail s, name, 'expected true'
+]
+
+pub fn not_ok [ptr Suite s, str name, bool condition] bool [
+    if [not condition] [ = pass s, name ]
+    = fail s, name, 'expected false'
+]
+
+fn quoted [str value] str [
+    str open = str.concat '\'', value
+    = str.concat open, '\''
+]
+
+fn mismatch [str expected, str actual] str [
+    str head = str.concat 'expected ', expected
+    str tail = str.concat ', got ', actual
+    = str.concat head, tail
+]
+
+pub fn eq_int [ptr Suite s, str name, int actual, int expected] bool [
+    if [actual eq expected] [ = pass s, name ]
+    str e = int.str expected
+    str a = int.str actual
+    = fail s, name, mismatch e, a
+]
+
+pub fn ne_int [ptr Suite s, str name, int actual, int unexpected] bool [
+    if [actual ne unexpected] [ = pass s, name ]
+    str u = int.str unexpected
+    = fail s, name, str.concat 'expected anything but ', u
+]
+
+pub fn eq_str [ptr Suite s, str name, str actual, str expected] bool [
+    if [str.eq actual, expected] [ = pass s, name ]
+    str e = quoted expected
+    str a = quoted actual
+    = fail s, name, mismatch e, a
+]
+
+pub fn ne_str [ptr Suite s, str name, str actual, str unexpected] bool [
+    if [not str.eq actual, unexpected] [ = pass s, name ]
+    str u = quoted unexpected
+    = fail s, name, str.concat 'expected anything but ', u
+]
+
+fn find [str haystack, str needle] int [
+    int n = str.len haystack
+    int m = str.len needle
+    int i = 0
+    while [i add m le n] [
+        str part = str.slice haystack, i, [i add m]
+        if [str.eq part, needle] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+pub fn contains [ptr Suite s, str name, str haystack, str needle] bool [
+    int at = find haystack, needle
+    if [at ge 0] [ = pass s, name ]
+    str h = quoted haystack
+    str n = quoted needle
+    str head = str.concat h, ' to contain '
+    = fail s, name, str.concat 'expected ', str.concat head, n
+]
+
+pub fn passed [ptr Suite s] int [ = s[0].passed ]
+pub fn failed [ptr Suite s] int [ = s[0].failed ]
+
+# Prints the summary, frees the suite and returns a process exit code.
+pub fn finish [ptr Suite s] int [
+    str name = s[0].name
+    int p = s[0].passed
+    int f = s[0].failed
+    sys.free s
+    if [f gt 0] [
+        io.print '[name]: [p] passed, [f] failed'
+        = 1
+    ]
+    io.print '[name]: [p] passed'
+    = 0
+]

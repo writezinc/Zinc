@@ -1,0 +1,132 @@
+# A release build of a large program compiles it in parts. This uses what has to
+# hold together across them: globals and their initial values, struct values,
+# calls in both directions, temp blocks and string literals.
+struct Pair [
+    int left
+    int right
+]
+
+struct Named [
+    str name
+    arr int 3 scores
+]
+
+int g_calls = 0
+str g_last = 'none'
+arr int 5 g_table = [3, 1, 4, 1, 5]
+arr str 3 g_words = ['alpha', 'beta', 'gamma']
+Pair g_pair = Pair [10, 20]
+arr Named 2 g_named = [Named ['first', [1, 2, 3]], Named ['second', [4, 5, 6]]]
+
+fn swap [Pair p] Pair [
+    = Pair [p.right, p.left]
+]
+
+fn count_call [str who] int [
+    g_calls = g_calls add 1
+    g_last = who
+    = g_calls
+]
+
+fn even [int n] bool [
+    if [n eq 0] [ = true ]
+    = odd [n sub 1]
+]
+
+fn odd [int n] bool [
+    if [n eq 0] [ = false ]
+    = even [n sub 1]
+]
+
+fn table_sum [int from] int [
+    count_call 'table'
+    if [from ge 5] [ = 0 ]
+    = [g_table[from] add table_sum [from add 1]]
+]
+
+fn word [int i] str [
+    count_call 'word'
+    = g_words[[i mod 3]]
+]
+
+fn joined [int n] str [
+    str out = ''
+    temp [
+        int i = 0
+        while [i lt n] [
+            out = str.concat out, word i
+            i = i add 1
+        ]
+    ]
+    = out
+]
+
+fn score [int who] int [
+    count_call 'score'
+    Named n = g_named[who]
+    = [[n.scores[0] add n.scores[1]] add n.scores[2]]
+]
+
+# Long enough that no module copies it to inline.
+fn long_one [int x] int [
+    int t = x
+    t = [t mul 3] mod 1000
+    t = [t add 7] mod 1000
+    t = [t mul 5] mod 1000
+    t = [t add 11] mod 1000
+    t = [t mul 7] mod 1000
+    t = [t add 13] mod 1000
+    t = [t mul 11] mod 1000
+    t = [t add 17] mod 1000
+    t = [t mul 13] mod 1000
+    t = [t add 19] mod 1000
+    t = [t mul 17] mod 1000
+    t = [t add 23] mod 1000
+    t = [t mul 19] mod 1000
+    t = [t add 29] mod 1000
+    t = [t mul 23] mod 1000
+    t = [t add 31] mod 1000
+    t = [t mul 29] mod 1000
+    t = [t add 37] mod 1000
+    t = [t mul 31] mod 1000
+    t = [t add 41] mod 1000
+    t = [t mul 37] mod 1000
+    t = [t add 43] mod 1000
+    t = [t mul 41] mod 1000
+    t = [t add 47] mod 1000
+    t = [t mul 43] mod 1000
+    t = [t add 53] mod 1000
+    t = [t mul 47] mod 1000
+    t = [t add 59] mod 1000
+    t = [t mul 53] mod 1000
+    t = [t add 61] mod 1000
+    count_call 'long'
+    = t
+]
+
+fn main [] int [
+    Pair p = swap g_pair
+    g_pair = swap p
+    int left = p.left
+    int right = p.right
+    io.print 'pair [left] [right]'
+    left = g_pair.left
+    io.print 'pair back [left]'
+    if [even 10 and odd 7] [ io.print 'parity ok' ]
+    int total = table_sum 0
+    io.print 'table [total]'
+    str words = joined 7
+    io.print words
+    int first = score 0
+    int second = score 1
+    io.print 'scores [first] [second]'
+    str name = g_named[1].name
+    io.print name
+    first = long_one 5
+    second = long_one 500
+    io.print 'long [first] [second]'
+    int calls = g_calls
+    str last = g_last
+    io.print 'calls [calls] last [last]'
+    = 0
+]

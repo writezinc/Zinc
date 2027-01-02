@@ -1,0 +1,334 @@
+# Everything drawn over the world: status bar, messages, automap, menus and the tally.
+use './num.zn' as num
+use './wad.zn' as wad
+use './gfx.zn' as gfx
+use './level.zn' as level
+use './things.zn' as th
+use './player.zn' as player
+use './render.zn' as render
+use './game.zn' as game
+
+arr int 10 big = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+arr int 10 small = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+arr int 10 dull = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+arr int 10 tally = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+arr int 9 key_pics = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+ptr int letters = null
+int bar = 0
+int arms = 0
+int percent = 0
+int border = 0
+int face = 0
+int face_left = 0
+int last_health = 100
+int last_guns = 0
+
+fn numbered [str name, int n] int [ = gfx.named [str.concat name, int.str n] ]
+
+pub fn setup [] int [
+    int i = 0
+    while [i lt 10] [
+        big[i] = numbered 'STTNUM', i
+        small[i] = numbered 'STYSNUM', i
+        dull[i] = numbered 'STGNUM', i
+        tally[i] = numbered 'WINUM', i
+        i = i add 1
+    ]
+    i = 0
+    while [i lt 9] [
+        key_pics[i] = numbered 'STKEYS', i
+        i = i add 1
+    ]
+    letters = sys.alloc 128
+    i = 0
+    while [i lt 128] [
+        letters[i] = 0
+        if [i ge 33 and i le 95] [ letters[i] = numbered 'STCFN0', i ]
+        i = i add 1
+    ]
+    bar = gfx.named 'STBAR'
+    arms = gfx.named 'STARMS'
+    percent = gfx.named 'STTPRCNT'
+    str flat = 'FLOOR7_2'
+    if [not game.episodic] [ flat = 'GRNROCK' ]
+    int lump = wad.find flat
+    border = gfx.flat_of lump
+    = 0
+]
+
+fn number [int n, float x, float y, int font, int width] int [
+    # Right-aligned at x.
+    if [n lt 0] [ n = 0 ]
+    int guard = 0
+    while [guard lt 6] [
+        x = x sub width
+        int digit = n mod 10
+        int p = big[digit]
+        if [font eq 1] [ p = small[digit] ]
+        if [font eq 2] [ p = tally[digit] ]
+        render.draw_pic p, x, y
+        n = n div 10
+        if [n eq 0] [ break ]
+        guard = guard add 1
+    ]
+    = 0
+]
+
+fn letter [int c] int [
+    if [c ge 97 and c le 122] [ c = c sub 32 ]
+    if [c lt 0 or c gt 127] [ = 0 ]
+    = letters[c]
+]
+
+pub fn text_width [str s] int [
+    int n = str.len s
+    int w = 0
+    int i = 0
+    while [i lt n] [
+        int p = letter [str.at s, i]
+        if [p] [ w = w add gfx.pics[p].w ]
+        else [ w = w add 4 ]
+        i = i add 1
+    ]
+    = w
+]
+
+pub fn text [str s, float x, float y] int [
+    int n = str.len s
+    int i = 0
+    while [i lt n] [
+        int p = letter [str.at s, i]
+        if [p] [
+            render.draw_pic p, x, y
+            x = x add gfx.pics[p].w
+        ] else [ x = x add 4.0 ]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn text_centred [str s, float y] int [ = text s, [160.0 sub text_width s div 2.0], y ]
+
+# ---- Status bar -----------------------------------------------------------------------------
+fn count_guns [] int [
+    int n = 0
+    int i = 0
+    while [i lt 9] [
+        if [th.owned[i]] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = n
+]
+
+# The marine's face follows his health and what just happened to him.
+pub fn tick [] int [
+    int hp = game.health
+    if [th.player] [ hp = th.all[th.player].health ]
+    int guns = count_guns []
+    int pain = [[100 sub num.min_int 100, hp] mul 5] div 101
+    if [hp le 0] [
+        face = gfx.named 'STFDEAD0'
+        last_health = hp
+        = 0
+    ]
+    face_left = face_left sub 1
+    if [guns gt last_guns and last_guns gt 0] [
+        face = numbered 'STFEVL', pain
+        face_left = 70
+    ]
+    if [hp lt last_health] [
+        face = numbered 'STFKILL', pain
+        if [last_health sub hp gt 20] [ face = numbered 'STFOUCH', pain ]
+        face_left = 35
+    ]
+    if [face_left le 0] [
+        face = numbered 'STFST', [pain mul 10 add game.tics div 17 mod 3]
+        if [pain eq 0] [ face = numbered 'STFST0', [game.tics div 17 mod 3] ]
+        if [th.god or th.invulnerable gt 0] [ face = gfx.named 'STFGOD0' ]
+        face_left = 17
+    ]
+    last_health = hp
+    last_guns = guns
+    = 0
+]
+
+pub fn reset [] int [
+    last_health = game.health
+    last_guns = count_guns []
+    face_left = 0
+    = 0
+]
+
+pub fn draw_bar [] int [
+    int y0 = render.view_h
+    if [y0 ge render.h] [ = 0 ]
+    if [render.w mul 3 gt render.h mul 4] [ render.tile border, y0, render.h ]
+    render.draw_pic bar, 0.0, 168.0
+    render.draw_pic arms, 104.0, 168.0
+    int a = player.ammo_kind []
+    if [a ge 0] [ number th.ammo[a], 44.0, 171.0, 0, 14 ]
+    int hp = num.max_int 0, th.all[th.player].health
+    number hp, 90.0, 171.0, 0, 14
+    render.draw_pic percent, 90.0, 171.0
+    number th.armor, 221.0, 171.0, 0, 14
+    render.draw_pic percent, 221.0, 171.0
+    int i = 0
+    while [i lt 6] [
+        int have = th.owned[i add 1]
+        if [i eq 1 and th.owned[8]] [ have = 1 ]
+        int p = dull[i add 2]
+        if [have] [ p = small[i add 2] ]
+        render.draw_pic p, [111.0 add [i mod 3] mul 12.0], [172.0 add [i div 3] mul 10.0]
+        i = i add 1
+    ]
+    render.draw_pic face, 143.0, 168.0
+    i = 0
+    while [i lt 3] [
+        int k = th.keys[i]
+        float y = 171.0 add i mul 10.0
+        if [k band 1] [ render.draw_pic key_pics[i], 239.0, y ]
+        if [k band 2] [ render.draw_pic key_pics[i add 3], 239.0, y ]
+        i = i add 1
+    ]
+    # Bullets, shells, rockets, cells from top to bottom.
+    arr float 4 row = [173.0, 179.0, 191.0, 185.0]
+    i = 0
+    while [i lt 4] [
+        number th.ammo[i], 288.0, row[i], 1, 4
+        number th.most[i], 314.0, row[i], 1, 4
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn draw_message [] int [
+    if [th.message_tics gt 0] [ text th.message, 2.0, 2.0 ]
+    = 0
+]
+
+# ---- Automap ----------------------------------------------------------------------------------
+pub float zoom = 0.2
+
+pub fn draw_map [] int [
+    render.fill 0, 0, render.w, render.view_h, 0
+    int p = th.player
+    float s = zoom mul render.h div 480.0
+    float mx = render.w div 2.0
+    float my = render.view_h div 2.0
+    float ox = th.all[p].x
+    float oy = th.all[p].y
+    int i = 0
+    while [i lt level.line_count] [
+        int color = 0 sub 1
+        if [level.lines[i].mapped or th.has_map] [
+            if [level.lines[i].back lt 0 or level.lines[i].flags band 32] [ color = 15138816 ]
+            else [
+                int f = level.lines[i].front
+                int b = level.lines[i].back
+                if [level.sectors[f].floor ne level.sectors[b].floor] [ color = 11561012 ]
+                else [ if [level.sectors[f].ceil ne level.sectors[b].ceil] [ color = 15132416 ] ]
+            ]
+            if [not level.lines[i].mapped and color ge 0] [ color = 7105644 ]
+            if [level.lines[i].flags band 128] [ color = 0 sub 1 ]
+        ]
+        if [color ge 0] [
+            int x0 = [mx add [level.lines[i].x1 sub ox] mul s] as int
+            int y0 = [my sub [level.lines[i].y1 sub oy] mul s] as int
+            int x1 = [mx add [level.lines[i].x2 sub ox] mul s] as int
+            int y1 = [my sub [level.lines[i].y2 sub oy] mul s] as int
+            render.draw_line x0, y0, x1, y1, color
+        ]
+        i = i add 1
+    ]
+    # An arrow for the player.
+    float c = num.cos th.all[p].angle mul 10.0
+    float d = num.sin th.all[p].angle mul 10.0
+    int tx = [mx add c] as int
+    int ty = [my sub d] as int
+    render.draw_line [[mx sub c] as int], [[my add d] as int], tx, ty, 16777215
+    render.draw_line tx, ty, [[mx add c mul 0.3 sub d mul 0.5] as int], [[my sub d mul 0.3 sub c mul 0.5] as int], 16777215
+    render.draw_line tx, ty, [[mx add c mul 0.3 add d mul 0.5] as int], [[my sub d mul 0.3 add c mul 0.5] as int], 16777215
+    text [game.map_name game.episode, game.map], 2.0, 158.0
+    = 0
+]
+
+# ---- Full screens -------------------------------------------------------------------------------
+pub fn backdrop [str name] int [
+    render.fill 0, 0, render.w, render.h, 0
+    int p = gfx.named name
+    render.draw_pic p, 0.0, 0.0
+    = 0
+]
+
+arr str 5 skills = ['M_JKILL', 'M_ROUGH', 'M_HURT', 'M_ULTRA', 'M_NMARE']
+
+# page: 0 main, 1 episode, 2 skill
+pub fn draw_menu [int page, int row, int tics, int episodes] int [
+    render.dim render.h
+    float y = 64.0
+    int rows = 2
+    if [page eq 0] [
+        render.draw_pic [gfx.named 'M_DOOM'], 94.0, 2.0
+        render.draw_pic [gfx.named 'M_NGAME'], 97.0, 64.0
+        render.draw_pic [gfx.named 'M_QUITG'], 97.0, 80.0
+    ]
+    if [page eq 1] [
+        render.draw_pic [gfx.named 'M_EPISOD'], 54.0, 38.0
+        int i = 0
+        while [i lt episodes] [
+            render.draw_pic [numbered 'M_EPI', [i add 1]], 48.0, [63.0 add i mul 16.0]
+            i = i add 1
+        ]
+    ]
+    if [page eq 2] [
+        render.draw_pic [gfx.named 'M_NEWG'], 96.0, 14.0
+        render.draw_pic [gfx.named 'M_SKILL'], 54.0, 38.0
+        int i = 0
+        while [i lt 5] [
+            render.draw_pic [gfx.named skills[i]], 48.0, [63.0 add i mul 16.0]
+            i = i add 1
+        ]
+    ]
+    float x = 16.0
+    if [page eq 0] [ x = 65.0 ]
+    render.draw_pic [numbered 'M_SKULL', [1 add tics div 8 mod 2]], x, [58.0 add row mul 16.0]
+    = 0
+]
+
+fn share [int got, int total, float y] int [
+    int n = 100
+    if [total gt 0] [ n = got mul 100 div total ]
+    number n, 262.0, y, 2, 14
+    render.draw_pic [gfx.named 'WIPCNT'], 262.0, y
+    = 0
+]
+
+pub fn draw_tally [] int [
+    str back = 'INTERPIC'
+    if [game.episodic] [ if [wad.find 'INTERPIC' lt 0] [ back = 'TITLEPIC' ] ]
+    backdrop back
+    int name = 0
+    if [game.episodic] [ name = numbered [str.concat 'WILV', int.str [game.episode sub 1]], [game.map sub 1] ]
+    else [
+        str base = 'CWILV'
+        if [game.map le 10] [ base = 'CWILV0' ]
+        name = numbered base, [game.map sub 1]
+    ]
+    if [name] [ render.draw_pic name, [[320 sub gfx.pics[name].w] div 2.0], 4.0 ]
+    int done = gfx.named 'WIF'
+    if [done] [ render.draw_pic done, [[320 sub gfx.pics[done].w] div 2.0], 24.0 ]
+    render.draw_pic [gfx.named 'WIOSTK'], 50.0, 60.0
+    share th.kills, th.kill_total, 60.0
+    render.draw_pic [gfx.named 'WIOSTI'], 50.0, 82.0
+    share th.items, th.item_total, 82.0
+    render.draw_pic [gfx.named 'WISCRT2'], 50.0, 104.0
+    share th.secrets, th.secret_total, 104.0
+    render.draw_pic [gfx.named 'WITIME'], 50.0, 140.0
+    int seconds = game.tics div 35
+    number [seconds mod 60], 262.0, 140.0, 2, 14
+    if [seconds mod 60 lt 10] [ render.draw_pic tally[0], 234.0, 140.0 ]
+    render.draw_pic [gfx.named 'WICOLON'], 226.0, 140.0
+    number [seconds div 60], 224.0, 140.0, 2, 14
+    text_centred 'press fire or enter to go on', 180.0
+    = 0
+]

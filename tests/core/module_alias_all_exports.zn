@@ -1,0 +1,8 @@
+use './modules/selective.zn' as api
+
+fn main [] int [
+    api.Point p = api.Point [api.add [7]]
+    if [p.x ne 12] [ = 1 ]
+    if [api.value ne 5] [ = 2 ]
+    = 0
+]

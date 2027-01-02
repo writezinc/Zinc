@@ -1,0 +1,12 @@
+fn down [ptr int p, int n] int [
+    if [n eq 0] [
+        sys.free p
+        = 0
+    ]
+    p[0] = n
+    = down p, [n sub 1]
+]
+fn main [] int [
+    ptr int p = sys.alloc 1
+    = down p, 100
+]

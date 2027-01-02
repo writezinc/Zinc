@@ -1,0 +1,31 @@
+fn main [] int [
+    bytes payload = bytes.alloc 4
+    if [bytes.set payload, 0, 65 eq 0] [ = 1 ]
+    if [bytes.set payload, 1, 0 eq 0] [ = 2 ]
+    if [bytes.set payload, 2, 66 eq 0] [ = 3 ]
+    if [bytes.set payload, 3, 255 eq 0] [ = 4 ]
+
+    str source = '/sandbox/zinc-wasi-bytes.bin'
+    str renamed = '/sandbox/zinc-wasi-bytes-renamed.bin'
+    if [fs.write_bytes source, payload eq 0] [ = 5 ]
+    if [not fs.exists source] [ = 6 ]
+    if [not fs.copy source, source] [ = 19 ]
+    str copied_path = '/sandbox/zinc-wasi-copy.bin'
+    if [not fs.copy source, copied_path] [ = 16 ]
+    bytes copied = fs.read_bytes copied_path
+    if [not bytes.eq copied, payload] [ = 17 ]
+    if [not fs.remove copied_path] [ = 18 ]
+    if [not fs.rename source, renamed] [ = 7 ]
+    bytes loaded = fs.read_bytes renamed
+    if [not loaded] [ = 8 ]
+    if [bytes.len loaded ne 4] [ = 9 ]
+    if [bytes.at loaded, 1 ne 0] [ = 10 ]
+    if [bytes.at loaded, 3 ne 255] [ = 11 ]
+    if [not bytes.eq payload, loaded] [ = 12 ]
+    if [not fs.remove renamed] [ = 13 ]
+    if [fs.exists renamed] [ = 14 ]
+    bytes.free loaded
+    bytes.free payload
+    io.print 'WASI binary file: passed'
+    = 0
+]

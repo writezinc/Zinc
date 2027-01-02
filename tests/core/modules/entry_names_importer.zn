@@ -1,0 +1,8 @@
+use './entry_names_imported.zn' only [Size, measure]
+
+pub fn check_imported [] int [
+    if [measure 1 ne 2] [ = 20 ]
+    Size size = Size [30]
+    if [size.wide ne 30] [ = 21 ]
+    = 0
+]

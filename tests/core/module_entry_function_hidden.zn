@@ -1,0 +1,5 @@
+use './modules/uses_entry_function.zn' as module
+
+fn only_in_entry [int n] int [ = n ]
+
+fn main [] int [ = module.call_entry [] ]

@@ -1,0 +1,26 @@
+# Functions JavaScript calls and functions JavaScript provides. tests/wasm_host.mjs runs it.
+extern fn js_add [int a, float b] float
+extern fn js_double [long value] long
+extern fn js_log [str text]
+struct Pair [ int x int y ]
+int calls = 0
+
+fn unused_helper [int x] int [ = x ]
+
+pub fn tick [float time] int [
+    calls = calls add 1
+    io.print 'tick [calls] at [time]'
+    = calls
+]
+pub fn half [int value] float [ = value div 2.0 ]
+pub fn greeting [] str [ = 'hello from Zinc' ]
+pub fn length [str text] int [ = str.len text ]
+pub fn takes_struct [Pair p] int [ = p.x ]
+
+fn main [] int [
+    float sum = js_add 2, 0.5
+    int twice = js_double -21
+    js_log 'text from main'
+    io.print '[sum] [twice]'
+    = 0
+]

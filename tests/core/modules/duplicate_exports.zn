@@ -1,0 +1,7 @@
+pub fn value [] int [
+    = 1
+]
+
+pub fn value [] int [
+    = 2
+]

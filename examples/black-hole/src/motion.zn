@@ -1,0 +1,885 @@
+use './lattice' as space
+use './torus' as gas
+use './volume' as volume
+# Screen-space ray mesh for interaction. Interpolate physical coordinates,
+# not rendered pixels. Each window pixel samples the moving texture itself.
+# Relaxed 32-bit fetch-add only allocates unique strip indices. The
+# socket messages provide the publication barrier for the completed frame.
+link 'atomic'
+# sbc:borrow
+extern fn __atomic_fetch_add_4 [ptr int address, int step, int order] int
+# sbc:borrow
+extern fn __atomic_fetch_or_4 [ptr int address, int bits, int order] int
+# sbc:borrow
+extern fn __atomic_load_4 [ptr int address, int order] int
+use './kerr' as kr
+use './light' as light
+use './physics' as gr
+use 'zinc-math' as m
+
+pub struct Camera [
+    pub float ci
+    pub float si
+    pub float cr
+    pub float sr
+    pub float scale
+    pub bool disk
+    pub bool shifts
+    pub bool rain
+    pub float yaw
+    pub float psi
+    pub float distance
+    pub bool preview
+]
+
+struct Node [
+    float row
+    float angle
+    float delay
+    float travel
+    float flux
+    float u
+    float v
+    float wire
+]
+
+pub struct Tile [
+    int start
+    int size
+    Node a
+    Node b
+    Node c
+    Node d
+]
+
+ptr Node lattice = null
+ptr int published = null
+int ready_rows = 0
+ptr int ticket = null
+ptr int image = null
+ptr float signal = null
+ptr float profile = null
+# sbc:own
+ptr int sky = null
+float phase = 0.0
+float gain = 1.0
+int hits = 0
+# sbc:own
+ptr Node vertices = null
+# sbc:own
+ptr Node reflected = null
+bool paired = false
+bool lower = false
+# sbc:own
+ptr int stamps = null
+int serial = 0
+int origin_x = 0
+int origin_y = 0
+
+pub fn target [ptr int frame, ptr float energy] int [
+    image = frame
+    signal = energy
+    = 0
+]
+
+pub fn prepare [ptr float table, ptr int counter, ptr int grid, ptr int flags] int [
+    lattice = grid as ptr Node
+    published = flags
+    ticket = counter
+    profile = table
+    # Periodic equirectangular lookup in the same sky coordinates as
+    # the exact renderer. The texture is shared read-only after fork.
+    sky = sys.alloc [2048 mul 1024]
+    vertices = sys.alloc 825
+    reflected = sys.alloc 825
+    stamps = sys.alloc 825
+    if [not sky or not vertices or not reflected or not stamps] [ = 0 ]
+    int k = 0
+    while [k lt 825] [
+        stamps[k] = 0
+        k = k add 1
+    ]
+    int i = 0
+    while [i lt 2048 mul 1024] [
+        float u = [m.to_float [i band 2047] add 0.5] mul gr.pi div 1024.0
+        float v = [m.to_float [i shr 11] add 0.5] div 512.0
+        sky[i] = light.sky_uv u, v, 1.0, false
+        i = i add 1
+    ]
+    = 1
+]
+
+pub fn release [] int [
+    sys.free reflected
+    reflected = null
+    sys.free vertices
+    vertices = null
+    sys.free stamps
+    stamps = null
+    sys.free sky
+    sky = null
+    = 0
+]
+
+pub fn animation [float time, float exposure] int [
+    phase = time div 81.0
+    if [gas.mode gt 0] [
+        gain = exposure
+        = 0
+    ]
+    gain = exposure
+    if [kr.inner lt 6.0] [
+        float ratio = kr.inner div 6.0
+        gain = gain mul ratio mul m.sqrt ratio
+    ]
+    = 0
+]
+
+# Share only strip edges. Interior vertices stay in the local cache.
+# Each 48px band has a horizontal row plus eleven vertical edge rows.
+int edge_step = 8
+bool symmetry = false
+fn edge_index [int x, int y] int [
+    int row = y mod 48
+    int base = [y div 48] mul 552
+    if [row eq 0] [ = base add x div 4 ]
+    = base add 321 add [row div 4 sub 1] mul 21 add x div 64
+]
+
+fn trace_edges [int group, Camera cam] int [
+    int y = group mul 48
+    int end = y add 48
+    if [end gt 721] [ end = 721 ]
+    if [symmetry and end gt 361] [ end = 361 ]
+    while [y lt end] [
+        int delta = 64
+        if [y mod 48 eq 0] [ delta = edge_step ]
+        int x = 0
+        while [x le 1280] [
+            Node sample = endpoint [m.to_float x], [m.to_float y], cam
+            lattice[edge_index x, y] = sample
+            if [symmetry and y lt 360] [ lattice[edge_index x, [720 sub y]] = opposite sample ]
+            x = x add delta
+        ]
+        y = y add edge_step
+    ]
+    = 0
+]
+
+fn vertex [int i, int j, Camera cam] Node [
+    # Subdivision shares edge midpoints across neighboring cells.
+    if [space.tracing] [
+        if [[i mod 64 eq 0 or j mod 48 eq 0] and i mod edge_step eq 0 and j mod edge_step eq 0] [
+            int band_y = j
+            if [symmetry and j gt 360] [ band_y = 720 sub j ]
+            if [[ready_rows band [1 shl [band_y div 48]]] ne 0] [ = lattice[edge_index i, j] ]
+        ]
+    ]
+    int sample_y = j
+    if [lower] [ sample_y = 720 sub j ]
+    int index = [[sample_y sub origin_y] div 2] mul 33 add [i sub origin_x] div 2
+    if [stamps[index] ne serial] [
+        stamps[index] = serial
+        vertices[index] = endpoint [m.to_float i], [m.to_float sample_y], cam
+        if [paired] [ reflected[index] = opposite vertices[index] ]
+    ]
+    if [lower] [ = reflected[index] ]
+    = vertices[index]
+]
+
+# Reflection about the equator changes only the sign of the source z.
+# Reuse the geodesic, never the color of the opposite sky hemisphere.
+float source_x = 0.0
+float source_y = 0.0
+float source_z = 0.0
+
+fn opposite [Node sample] Node [
+    if [space.isolated] [
+        int sky_color = 0
+        if [volume.grid_x ne 0.0 or volume.grid_y ne 0.0 or volume.grid_z ne 0.0] [
+            sky_color = light.sky volume.grid_x, volume.grid_y, [0.0 sub volume.grid_z], 0.65, false
+        ]
+        sample.angle = m.to_float [space.tint sky_color, sample.wire]
+        = sample
+    ]
+    if [sample.row eq 0.0 sub 1.0 or sample.v gt 0.0] [
+        float phi = m.atan2 [0.86 mul source_y sub 0.510294 mul source_z], [0.0 sub source_x]
+        sample.u = [phi add gr.pi] mul [1024.0 div gr.pi]
+        sample.v = [1.0 sub 0.86 mul source_z sub 0.510294 mul source_y] mul 512.0
+        if [sample.row ge 0.0] [ sample.v = sample.v add 1.0 ]
+    ]
+    = sample
+]
+
+fn endpoint [float i, float j, Camera cam] Node [
+    float dx = [i sub 640.0] mul cam.scale
+    float dy = [360.0 sub j] mul cam.scale
+    float x = dx mul cam.cr add dy mul cam.sr
+    float y = dy mul cam.cr sub dx mul cam.sr
+    if [space.isolated] [
+        int color = volume.grid_pixel x, y, cam.ci, cam.si, cam.distance, 0.125
+        = Node [0.0 sub 4.0, [m.to_float color], 0.0, 0.0, 0.0, 0.0, 0.0, space.brightness]
+    ]
+    if [gas.mode gt 0 and cam.disk] [
+        int tint = volume.pixel x, y, cam.ci, cam.si, cam.distance, gain, 0.125, true
+        = Node [0.0 sub 3.0, [m.to_float tint], volume.opacity, 0.0, 0.0, volume.u, volume.v, space.brightness]
+    ]
+    kr.Launch start = kr.launch x, y, cam.ci, cam.si, cam.distance
+    kr.Ray ray = kr.integrate start, cam.ci, cam.si, cam.disk, 0.125
+    float wire = space.brightness
+    float r = ray.radius
+    if [r gt 0.0] [
+        hits = hits add 1
+        float index = [r sub kr.inner] mul 6000.0 div [36.0 sub kr.inner]
+        int at = m.clamp_int [index as int], 0, 5999
+        float flux = m.lerp profile[at], profile[at add 1], [index sub m.to_float at]
+        if [cam.shifts] [
+            float g = [kr.shift r, [0.0 sub start.x mul cam.si]] div start.energy
+            flux = flux mul g mul g mul g mul g
+        ]
+        float row = light.disk_row r
+        float units = 512.0 div gr.pi
+        # Sample the escaping sky behind the same transparent outer
+        # rim as the detailed pass. Preserve direction across the patch.
+        float sky_u = 0.0
+        float sky_v = 0.0
+        if [r gt 26.0] [
+            kr.Ray far = kr.integrate start, cam.ci, cam.si, false, 0.125
+            if [far.sx ne 0.0 or far.sy ne 0.0 or far.sz ne 0.0] [
+                source_x = far.sx
+                source_y = far.sy
+                source_z = far.sz
+                float phi = m.atan2 [0.86 mul far.sy add 0.510294 mul far.sz], [0.0 sub far.sx]
+                sky_u = [phi add gr.pi] mul [1024.0 div gr.pi]
+                sky_v = [1.0 add 0.86 mul far.sz sub 0.510294 mul far.sy] mul 512.0 add 1.0
+            ]
+        ]
+        = Node [row, ray.angle mul units, ray.delay div 81.0, 81.0 mul units mul [kr.omega r], flux, sky_u, sky_v, wire]
+    ]
+    if [ray.sx eq 0.0 and ray.sy eq 0.0 and ray.sz eq 0.0] [
+        = Node [0.0 sub 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, space.brightness]
+    ]
+    source_x = ray.sx
+    source_y = ray.sy
+    source_z = ray.sz
+    float longitude = m.atan2 [0.86 mul ray.sy add 0.510294 mul ray.sz], [0.0 sub ray.sx]
+    float latitude = 0.86 mul ray.sz sub 0.510294 mul ray.sy
+    = Node [0.0 sub 1.0, 0.0, 0.0, 0.0, 0.0, [longitude add gr.pi] mul [1024.0 div gr.pi], [latitude add 1.0] mul 512.0, space.brightness]
+]
+
+fn unwrap [float a, float b, float period] float [
+    if [b sub a gt period mul 0.5] [ = b sub period ]
+    if [a sub b gt period mul 0.5] [ = b add period ]
+    = b
+]
+
+fn filtered [float u, float v] int [
+    if [light.coordinates] [ = light.coordinate_color [u mul gr.pi div 1024.0], [v div 512.0] ]
+    float y = m.clamp [v sub 0.5], 0.0, 1022.999
+    float x = u add 2047.5
+    int i = x as int
+    int j = y as int
+    int off = j mul 2048 add [i band 2047]
+    int next = j mul 2048 add [[i add 1] band 2047]
+    int a = sky[off]
+    int b = sky[next]
+    int c = sky[off add 2048]
+    int d = sky[next add 2048]
+    if [a eq b and a eq c and a eq d] [ = a ]
+    int tx = [[x sub m.to_float i] mul 256.0] as int
+    int ty = [[y sub m.to_float j] mul 256.0] as int
+    = blend [blend a, b, tx], [blend c, d, tx], ty
+]
+
+# Keep sky and bolometric intensity separate until the common glow
+# and tone-mapping pass. Only blend radiance at visibility changes.
+fn sky_color [Node p] int [
+    int sky = source_color p
+    if [space.overlay] [ = space.tint sky, p.wire ]
+    = sky
+]
+
+fn source_color [Node p] int [
+    if [space.isolated] [ = p.angle as int ]
+    if [p.row ge 0.0 and p.v gt 0.0] [
+        float radius = 6.0 mul m.exp [[p.row sub 330.0] mul 0.00351325386123]
+        float weight = m.smoothstep [m.clamp [[radius sub 26.0] mul 0.1], 0.0, 1.0]
+        = blend 0, [filtered p.u, [p.v sub 1.0]], [[weight mul 256.0] as int]
+    ]
+    if [p.row eq 0.0 sub 1.0] [ = filtered p.u, p.v ]
+    = 0
+]
+
+fn energy_at [Node p] float [
+    if [p.row lt 0.0] [ = 0.0 ]
+    int j = p.row as int
+    float noise = light.emission [j mul 1024], [p.row sub m.to_float j], p.angle, p.travel, [phase sub p.delay]
+    = gain mul p.flux mul noise
+]
+
+# Interpolate only the diagnostic brightness. The underlying disk
+# flux, volume and lensed sky keep their normal sampling paths.
+fn wires [Tile t] int [
+    if [t.a.wire add t.b.wire add t.c.wire add t.d.wire le 0.0] [ = 0 ]
+    float inv = 1.0 div m.to_float t.size
+    int j = 0
+    while [j lt t.size] [
+        float y = [m.to_float j add 0.5] mul inv
+        float left = m.lerp t.a.wire, t.c.wire, y
+        float right = m.lerp t.b.wire, t.d.wire, y
+        int pos = t.start add j mul 1280
+        int i = 0
+        while [i lt t.size] [
+            float x = [m.to_float i add 0.5] mul inv
+            image[pos] = space.tint image[pos], [m.lerp left, right, x]
+            pos = pos add 1
+            i = i add 1
+        ]
+        j = j add 1
+    ]
+    = 0
+]
+
+# Interpolate across a smooth patch. Keep the azimuth and longitude
+# continuous at their respective wrap boundaries.
+fn raster [Tile tile] int [
+    Node a = tile.a
+    Node b = tile.b
+    Node c = tile.c
+    Node d = tile.d
+    bool rim = a.row ge 0.0 and a.v gt 0.0 and b.v gt 0.0 and c.v gt 0.0 and d.v gt 0.0
+    if [rim] [
+        b.u = unwrap a.u, b.u, 2048.0
+        c.u = unwrap a.u, c.u, 2048.0
+        d.u = unwrap a.u, d.u, 2048.0
+    ]
+    int n = tile.size
+    float inv = 1.0 div m.to_float n
+    # Estimate the footprint across the narrow direction of the gas
+    # streaks. Average along it only when the disk is minified. All taps
+    # use the same emission time model, with no previous-frame history.
+    float rx = [b.row sub a.row add d.row sub c.row] mul 0.5 mul inv
+    float ry = [c.row sub a.row add d.row sub b.row] mul 0.5 mul inv
+    # Project all derivatives along the continuous radial gradient.
+    # Choosing x or y abruptly used to switch taps on diagonal arcs.
+    float footprint = m.sqrt [rx mul rx add ry mul ry]
+    float radial = footprint
+    float factor = 0.5 mul inv div [m.max 0.000001, footprint]
+    float azimuth = factor mul [rx mul [b.angle sub a.angle add d.angle sub c.angle] add ry mul [c.angle sub a.angle add d.angle sub b.angle]]
+    float velocity = factor mul [rx mul [b.travel sub a.travel add d.travel sub c.travel] add ry mul [c.travel sub a.travel add d.travel sub b.travel]]
+    float lag = factor mul [rx mul [b.delay sub a.delay add d.delay sub c.delay] add ry mul [c.delay sub a.delay add d.delay sub b.delay]]
+    float offset = 0.185 mul m.clamp [footprint sub 2.0], 0.0, 1.0
+    float keep = 1.0 div [1.0 add 0.001 mul footprint mul footprint]
+    radial = radial mul offset
+    azimuth = azimuth mul offset
+    velocity = velocity mul offset
+    lag = lag mul offset
+    int j = 0
+    while [j lt n] [
+        float v = [m.to_float j add 0.5] mul inv
+        int pos = tile.start add j mul 1280
+        int end = pos add n
+        if [a.row ge 0.0] [
+            float sky_x = m.lerp a.u, c.u, v
+            float sky_y = m.lerp a.v, c.v, v
+            float su = [[m.lerp b.u, d.u, v] sub sky_x] mul inv
+            float sv = [[m.lerp b.v, d.v, v] sub sky_y] mul inv
+            sky_x = sky_x add 0.5 mul su
+            sky_y = sky_y add 0.5 mul sv sub 1.0
+            float row = m.lerp a.row, c.row, v
+            float angle = m.lerp a.angle, c.angle, v
+            float travel = m.lerp a.travel, c.travel, v
+            float delay = m.lerp a.delay, c.delay, v
+            float power = m.lerp a.flux, c.flux, v
+            float dr = [[m.lerp b.row, d.row, v] sub row] mul inv
+            float da = [[m.lerp b.angle, d.angle, v] sub angle] mul inv
+            float dt = [[m.lerp b.travel, d.travel, v] sub travel] mul inv
+            float dd = [[m.lerp b.delay, d.delay, v] sub delay] mul inv
+            float dp = [[m.lerp b.flux, d.flux, v] sub power] mul inv
+            row = row add 0.5 mul dr
+            angle = angle add 0.5 mul da
+            travel = travel add 0.5 mul dt
+            delay = delay add 0.5 mul dd
+            power = power add 0.5 mul dp
+            while [pos lt end] [
+                float noise = 0.0
+                if [offset gt 0.0] [
+                    float lo = m.clamp [row sub radial], 0.0, 840.0
+                    float hi = m.clamp [row add radial], 0.0, 840.0
+                    int l = lo as int
+                    int r = hi as int
+                    float first = light.emission [l mul 1024], [lo sub m.to_float l], [angle sub azimuth], [travel sub velocity], [phase sub delay add lag]
+                    float last = light.emission [r mul 1024], [hi sub m.to_float r], [angle add azimuth], [travel add velocity], [phase sub delay sub lag]
+                    # The texture is normalized to a unit mean per annulus.
+                    noise = 1.0 add keep mul [[first add last] mul 0.5 sub 1.0]
+                ] else [
+                    int k = row as int
+                    noise = light.emission [k mul 1024], [row sub m.to_float k], angle, travel, [phase sub delay]
+                ]
+                if [rim] [
+                    float radius = 6.0 mul m.exp [[row sub 330.0] mul 0.00351325386123]
+                    float opacity = m.smoothstep [m.clamp [[radius sub 26.0] mul 0.1], 0.0, 1.0]
+                    image[pos] = blend 0, [filtered sky_x, sky_y], [[opacity mul 256.0] as int]
+                    sky_x = sky_x add su
+                    sky_y = sky_y add sv
+                ] else [ image[pos] = 0 ]
+                signal[pos] = gain mul power mul noise
+                row = row add dr
+                angle = angle add da
+                delay = delay add dd
+                travel = travel add dt
+                power = power add dp
+                pos = pos add 1
+            ]
+        ] else [
+            if [a.row eq 0.0 sub 1.0] [
+                float u = m.lerp a.u, c.u, v
+                float y = m.lerp a.v, c.v, v
+                float du = [[m.lerp b.u, d.u, v] sub u] mul inv
+                float dy = [[m.lerp b.v, d.v, v] sub y] mul inv
+                # The lensed sky can sweep many texels across one pixel.
+                # Use the principal direction of the projected pixel.
+                # Magnified stars use the same analytic profiles as stills.
+                float vu = [c.u sub a.u add d.u sub b.u] mul 0.5 mul inv
+                float vy = [c.v sub a.v add d.v sub b.v] mul 0.5 mul inv
+                float xx = du mul du add vu mul vu
+                float yy = dy mul dy add vy mul vy
+                float xy = du mul dy add vu mul vy
+                float gap = m.sqrt [[xx sub yy] mul [xx sub yy] add 4.0 mul xy mul xy]
+                float width2 = 0.5 mul [xx add yy add gap]
+                float tap = 0.25 mul m.clamp [[width2 sub 2.25] mul 0.25], 0.0, 1.0
+                float detail = m.smoothstep [m.clamp [[0.04 sub width2] mul 40.0], 0.0, 1.0]
+                if [tap gt 0.0] [
+                    vu = tap mul m.sqrt [width2 mul [0.5 add 0.5 mul [xx sub yy] div [m.max gap, 0.00000001]]]
+                    vy = tap mul m.sqrt [m.max 0.0, [width2 sub [vu div tap] mul [vu div tap]]]
+                    if [xy lt 0.0] [ vy = 0.0 sub vy ]
+                ]
+                u = u add du mul 0.5
+                y = y add dy mul 0.5
+                while [pos lt end] [
+                    signal[pos] = 0.0
+                    if [detail gt 0.0] [
+                        float wrap = u
+                        if [wrap lt 0.0] [ wrap = wrap add 2048.0 ]
+                        if [wrap ge 2048.0] [ wrap = wrap sub 2048.0 ]
+                        int exact = light.sky_uv [wrap mul gr.pi div 1024.0], [y div 512.0], 1.0, false
+                        if [detail lt 1.0] [ exact = blend [filtered u, y], exact, [[detail mul 256.0] as int] ]
+                        image[pos] = exact
+                    ] else [
+                        if [tap gt 0.0] [
+                            float spread = m.clamp [[width2 sub 9.0] div 14.0], 0.0, 1.0
+                            float x1 = vu mul [1.0 sub 0.5 mul spread]
+                            float y1 = vy mul [1.0 sub 0.5 mul spread]
+                            int pair = blend [filtered [u sub x1], [y sub y1]], [filtered [u add x1], [y add y1]], 128
+                            if [spread gt 0.0] [
+                                float x2 = 2.0 mul vu sub x1
+                                float y2 = 2.0 mul vy sub y1
+                                int outer = blend [filtered [u sub x2], [y sub y2]], [filtered [u add x2], [y add y2]], 128
+                                pair = blend pair, outer, 128
+                            ]
+                            image[pos] = pair
+                        ] else [ image[pos] = filtered u, y ]
+                    ]
+                    u = u add du
+                    y = y add dy
+                    pos = pos add 1
+                ]
+            ] else [
+                while [pos lt end] [
+                    signal[pos] = 0.0
+                    image[pos] = 0
+                    pos = pos add 1
+                ]
+            ]
+        ]
+        j = j add 1
+    ]
+    = 0
+]
+
+# A visibility change is a discontinuity in ray endpoints. Never
+# interpolate a disk radius through the shadow or across image orders.
+# Integrate pairs symmetrically within each pixel, in linear light.
+# The same sample locations are used on every frame.
+fn centers [Tile t, Tile partner] int [
+    int pos = t.start
+    image[pos] = blend [sky_color t.a], [sky_color partner.a], 128
+    image[pos add 1] = blend [sky_color t.b], [sky_color partner.b], 128
+    image[pos add 1280] = blend [sky_color t.c], [sky_color partner.c], 128
+    image[pos add 1281] = blend [sky_color t.d], [sky_color partner.d], 128
+    signal[pos] = 0.5 mul [[energy_at t.a] add [energy_at partner.a]]
+    signal[pos add 1] = 0.5 mul [[energy_at t.b] add [energy_at partner.b]]
+    signal[pos add 1280] = 0.5 mul [[energy_at t.c] add [energy_at partner.c]]
+    signal[pos add 1281] = 0.5 mul [[energy_at t.d] add [energy_at partner.d]]
+    = 0
+]
+
+fn mixed [Tile t] int [
+    int a = sky_color t.a
+    float pa = energy_at t.a
+    int b = sky_color t.b
+    float pb = energy_at t.b
+    int c = sky_color t.c
+    float pc = energy_at t.c
+    int d = sky_color t.d
+    float pd = energy_at t.d
+    int j = 0
+    int n = t.size
+    while [j lt n] [
+        int i = 0
+        while [i lt n] [
+            int x = [i mul 2 add 1] mul 128 div n
+            int y = [j mul 2 add 1] mul 128 div n
+            int pos = t.start add j mul 1280 add i
+            float u = m.to_float x div 256.0
+            float v = m.to_float y div 256.0
+            signal[pos] = m.lerp [m.lerp pa, pb, u], [m.lerp pc, pd, u], v
+            image[pos] = blend [blend a, b, x], [blend c, d, x], y
+            i = i add 1
+        ]
+        j = j add 1
+    ]
+    = 0
+]
+
+fn blend [int a, int b, int f] int [
+    int rb = [a band 16711935] mul [256 sub f] add [b band 16711935] mul f
+    int green = [a band 65280] mul [256 sub f] add [b band 65280] mul f
+    = [[rb shr 8] band 16711935] bor [[green shr 8] band 65280]
+]
+
+# Fade in curvature corrections as smooth disk cells subdivide. A
+# newly inserted midpoint begins on its parent's interpolation surface.
+# Never interpolate between the sky, capture and disk branches.
+fn midpoint [Node a, Node b, Node exact, float weight] Node [
+    if [exact.row lt 0.0 or exact.v ne 0.0] [ = exact ]
+    float angle = [a.angle add b.angle] mul 0.5
+    float value = unwrap angle, exact.angle, 1024.0
+    if [m.fabs [value sub angle] gt 120.0] [ = exact ]
+    float row = m.lerp [[a.row add b.row] mul 0.5], exact.row, weight
+    float delay = m.lerp [[a.delay add b.delay] mul 0.5], exact.delay, weight
+    float travel = m.lerp [[a.travel add b.travel] mul 0.5], exact.travel, weight
+    float flux = m.lerp [[a.flux add b.flux] mul 0.5], exact.flux, weight
+    = Node [row, [m.lerp angle, value, weight], delay, travel, flux, 0.0, 0.0, exact.wire]
+]
+
+# Keep high-frequency stars separate from the smoothly varying volume.
+fn volume_patch [Tile t] int [
+    int n = t.size
+    float inv = 1.0 div m.to_float n
+    int j = 0
+    Node a = t.a
+    Node b = t.b
+    Node c = t.c
+    Node d = t.d
+    b.u = unwrap a.u, b.u, 2048.0
+    c.u = unwrap a.u, c.u, 2048.0
+    d.u = unwrap a.u, d.u, 2048.0
+    bool sky = a.delay gt 0.0 and b.delay gt 0.0 and c.delay gt 0.0 and d.delay gt 0.0
+    while [j lt n] [
+        int iy = [j mul 2 add 1] mul 128 div n
+        float y = m.to_float iy div 256.0
+        int left = blend [a.angle as int], [c.angle as int], iy
+        int right = blend [b.angle as int], [d.angle as int], iy
+        float u = m.lerp a.u, c.u, y
+        float v = m.lerp a.v, c.v, y
+        float pass = m.lerp a.delay, c.delay, y
+        float du = [[m.lerp b.u, d.u, y] sub u] mul inv
+        float dv = [[m.lerp b.v, d.v, y] sub v] mul inv
+        float dp = [[m.lerp b.delay, d.delay, y] sub pass] mul inv
+        int i = 0
+        while [i lt n] [
+            int pos = t.start add 1280 mul j add i
+            int result = blend left, right, [[i mul 2 add 1] mul 128 div n]
+            if [sky and pass gt 0.002] [
+                int base = filtered [u add 0.5 mul du], [v add 0.5 mul dv]
+                int star = blend 0, base, [[[pass add 0.5 mul dp] mul 256.0] as int]
+                int r = m.clamp_int [[result shr 16] add [star shr 16]], 0, 255
+                int g = m.clamp_int [[[result shr 8] band 255] add [[star shr 8] band 255]], 0, 255
+                int bl = m.clamp_int [[result band 255] add [star band 255]], 0, 255
+                result = [r shl 16] bor [g shl 8] bor bl
+            ]
+            image[pos] = result
+            signal[pos] = 0.0
+            u = u add du
+            v = v add dv
+            pass = pass add dp
+            i = i add 1
+        ]
+        j = j add 1
+    ]
+    = 0
+]
+
+fn patch [int x, int y, int n, Node a, Node b, Node c, Node d, Camera cam] int [
+    float lo = m.min [m.min a.row, b.row], [m.min c.row, d.row]
+    float hi = m.max [m.max a.row, b.row], [m.max c.row, d.row]
+    if [space.isolated and n le 4] [ = mixed [Tile [y mul 1280 add x, n, a, b, c, d]] ]
+    bool refine_wires = false
+    if [space.overlay and n gt 4] [
+        # Keep the regular 8-pixel probe, then resolve individual wires.
+        # Smooth magnified regions need no extra geodesics.
+        float low = m.min [m.min a.wire, b.wire], [m.min c.wire, d.wire]
+        float high = m.max [m.max a.wire, b.wire], [m.max c.wire, d.wire]
+        refine_wires = n gt 8 or high sub low gt 0.035
+    ]
+    if [lo eq 0.0 sub 3.0 and not refine_wires] [
+        float swing = m.max [m.fabs [a.delay sub d.delay]], [m.fabs [b.delay sub c.delay]]
+        int range = m.clamp_int [[a.angle as int] band 255], 0, 255
+        int r1 = [b.angle as int] band 255
+        int r2 = [c.angle as int] band 255
+        int r3 = [d.angle as int] band 255
+        float variation = m.max [m.fabs [m.to_float [range sub r3]]], [m.fabs [m.to_float [r1 sub r2]]]
+        if [n le 2 or [n le 8 and swing lt 0.5 and variation lt 75.0] or [swing lt 0.08 and variation lt 16.0]] [
+            Tile volume_tile = Tile [y mul 1280 add x, n, a, b, c, d]
+            volume_patch volume_tile
+            if [space.overlay] [ wires volume_tile ]
+            = 0
+        ]
+    ]
+    bool edge = lo lt 0.0 and lo ne hi
+    if [lo ge 0.0] [
+        b.angle = unwrap a.angle, b.angle, 1024.0
+        c.angle = unwrap a.angle, c.angle, 1024.0
+        d.angle = unwrap a.angle, d.angle, 1024.0
+        if [m.fabs [a.angle sub b.angle] gt 160.0 or m.fabs [a.angle sub c.angle] gt 160.0 or m.fabs [a.angle sub d.angle] gt 160.0] [ edge = true ]
+    ]
+    # The same camera must generate the same rays regardless of CPU
+    # load. Switching refinement thresholds with timing causes flicker.
+    bool boundary = [edge and lo ne 0.0 sub 1.0] or [hi sub lo gt 220.0 and lo ge 0.0]
+    # A sky-to-disk cell at the ring can contain a saturated subpixel ray.
+    # Force the same integration on either side of a tile boundary.
+    if [edge and cam.rain and cam.ci eq 0.0 and cam.distance lt 0.1 and [a.flux gt 1.0 or b.flux gt 1.0 or c.flux gt 1.0 or d.flux gt 1.0]] [ boundary = true ]
+    float variation = 112.0
+    # The secondary disk image can pass entirely between four sky
+    # samples. Probe the critical region even when their types agree.
+    # This bound selects extra rays only. Capture still comes from trace.
+    bool probe = space.isolated or refine_wires or lo eq 0.0 sub 3.0
+    if [not cam.rain and n gt 2 and lo eq hi and hi eq 0.0 sub 1.0 and cam.disk] [
+        float dx = [m.to_float [x add n div 2 sub 640]] mul cam.scale
+        float dy = [m.to_float [360 sub y sub n div 2]] mul cam.scale
+        float offset = 2.0 mul kr.a mul cam.si
+        dx = dx sub offset mul cam.cr
+        dy = dy sub offset mul cam.sr
+        float radius = m.sqrt [dx mul dx add dy mul dy]
+        float margin = 0.71 mul m.to_float n mul cam.scale
+        # At finite radius a pinhole projects b to r*tan(alpha).
+        # Expand the search band only. Ray capture uses the exact launch.
+        float outer = 6.4
+        if [cam.distance gt 0.0] [
+            float lapse2 = 1.0 sub 2.0 div cam.distance
+            outer = outer mul m.sqrt [lapse2 div [1.0 sub outer mul outer mul lapse2 div [cam.distance mul cam.distance]]]
+        ]
+        probe = radius gt 4.3 sub margin and radius lt outer add margin
+        if [n eq 4] [ probe = probe and radius gt 4.7 sub margin and radius lt 5.9 add margin ]
+    ]
+    if [n gt 4 and lo eq hi and hi eq 0.0 sub 1.0] [
+        # Highly magnified sky patches can straddle the longitude seam.
+        float limit = 6.0 mul m.to_float n
+        if [m.fabs [a.v sub d.v] gt limit or m.fabs [b.v sub c.v] gt limit or m.fabs [[unwrap a.u, d.u, 2048.0] sub a.u] gt limit or m.fabs [[unwrap b.u, c.u, 2048.0] sub b.u] gt limit] [ probe = true ]
+    ]
+    if [probe or [n gt 4 and [edge or hi sub lo gt variation]] or [n gt 2 and boundary]] [
+        int h = n div 2
+        Node center = vertex [x add h], [y add h], cam
+        Node top = vertex [x add h], y, cam
+        Node left = vertex x, [y add h], cam
+        Node right = vertex [x add n], [y add h], cam
+        Node bottom = vertex [x add h], [y add n], cam
+        # Grid probes also split flat disk tiles. Keep their measured
+        # rays. Extrapolating smoothstep below zero amplified tiny
+        # changes in flux into a checkerboard of false disk edges.
+        if [not refine_wires and lo ge 0.0 and not edge and n gt 4 and hi sub lo lt variation add 40.0] [
+            float weight = m.smoothstep [m.clamp [[hi sub lo sub variation] div 40.0], 0.0, 1.0]
+            top = midpoint a, b, top, weight
+            bottom = midpoint c, d, bottom, weight
+            left = midpoint a, c, left, weight
+            right = midpoint b, d, right, weight
+            if [top.row ge 0.0 and bottom.row ge 0.0] [
+                center = midpoint top, bottom, center, weight
+            ]
+        ]
+        patch x, y, h, a, top, left, center, cam
+        patch [x add h], y, h, top, b, center, right, cam
+        patch x, [y add h], h, left, center, c, bottom, cam
+        patch [x add h], [y add h], h, center, right, bottom, d, cam
+        = 0
+    ]
+    if [lo eq 0.0 sub 1.0 and lo eq hi] [
+        b.u = unwrap a.u, b.u, 2048.0
+        c.u = unwrap a.u, c.u, 2048.0
+        d.u = unwrap a.u, d.u, 2048.0
+    ]
+    Tile t = Tile [y mul 1280 add x, n, a, b, c, d]
+    # A highly blueshifted image can fit between both center samples.
+    # Integrate its projected width before applying the tone curve.
+    if [n eq 2 and edge and cam.rain and cam.disk and cam.ci eq 0.0 and cam.distance lt 0.1] [
+        float px = m.to_float x add 0.5
+        float py = m.to_float y add 0.5
+        float plane_y = [360.0 sub py] mul cam.scale
+        if [kr.line_samples [[px sub 640.0] mul cam.scale], plane_y, cam.distance, cam.scale gt 1 or kr.line_samples [[px sub 639.0] mul cam.scale], plane_y, cam.distance, cam.scale gt 1] [
+            int j = 0
+            while [j lt 4] [
+                float col = px add m.to_float [j band 1]
+                float row = py add m.to_float [j div 2]
+                int pos = t.start add [j band 1] add 1280 mul [j div 2]
+                int samples = kr.line_samples [[col sub 640.0] mul cam.scale], [[360.0 sub row] mul cam.scale], cam.distance, cam.scale
+                float weight = 1.0 div m.to_float samples
+                float total = 0.0
+                int k = 0
+                while [k lt samples] [
+                    Node ray = endpoint [col sub 0.5 add [m.to_float k add 0.5] mul weight], row, cam
+                    total = total add energy_at ray
+                    if [k eq samples div 2] [ image[pos] = sky_color ray ]
+                    k = k add 1
+                ]
+                signal[pos] = total mul weight
+                j = j add 1
+            ]
+            = 0
+        ]
+    ]
+    if [n eq 2 and boundary and hi ge 0.0 and [lo lt 0.0 or hi sub lo gt 450.0]] [
+        # Integrate across the dominant local gradient. Arching disk
+        # images can be narrower than the distance between pixel centers.
+        float px = m.to_float x add 0.5
+        float py = m.to_float y add 0.5
+        float dx = b.row sub a.row add d.row sub c.row
+        float dy = c.row sub a.row add d.row sub b.row
+        float length = m.sqrt [dx mul dx add dy mul dy]
+        if [length gt 0.001] [
+            dx = 0.25 mul dx div length
+            dy = 0.25 mul dy div length
+        ] else [
+            dx = 0.18
+            dy = 0.18
+        ]
+        Tile other = t
+        other.a = endpoint [px sub dx], [py sub dy], cam
+        other.b = endpoint [px add 1.0 sub dx], [py sub dy], cam
+        other.c = endpoint [px sub dx], [py add 1.0 sub dy], cam
+        other.d = endpoint [px add 1.0 sub dx], [py add 1.0 sub dy], cam
+        t.a = endpoint [px add dx], [py add dy], cam
+        t.b = endpoint [px add 1.0 add dx], [py add dy], cam
+        t.c = endpoint [px add dx], [py add 1.0 add dy], cam
+        t.d = endpoint [px add 1.0 add dx], [py add 1.0 add dy], cam
+        t.size = 0
+        centers t, other
+        hi = 1.0
+    ] else [
+        if [edge or hi sub lo gt 235.0] [
+            mixed t
+            t.size = 0 sub n
+        ] else [
+            raster t
+            if [space.overlay] [ wires t ]
+        ]
+    ]
+    = 0
+]
+
+# Coarse rays are shared across block boundaries. A release publishes
+# two completed rows at once. A late worker never blocks the others:
+# missing rows use the same local solver and coordinates.
+fn primary [int x, int y, Camera cam] Node [
+    if [space.tracing] [ = vertex x, y, cam ]
+    if [[ready_rows band [1 shl [y div 32]]] ne 0] [
+        = lattice[[y div 16] mul 81 add x div 16]
+    ]
+    = vertex x, y, cam
+]
+
+pub fn trace [Camera cam] int [
+    hits = 0
+    int group = __atomic_fetch_add_4 ticket, 1, 0
+    int groups = 23
+    symmetry = [space.isolated or gas.mode eq 0] and cam.rain and cam.ci eq 0.0 and cam.sr eq 0.0
+    if [symmetry] [ groups = 12 ]
+    if [space.tracing] [
+        edge_step = 8
+        if [space.isolated] [ edge_step = 4 ]
+        groups = 16
+        if [symmetry] [ groups = 8 ]
+        while [group lt groups] [
+            trace_edges group, cam
+            __atomic_fetch_or_4 published, [1 shl group], 3
+            group = __atomic_fetch_add_4 ticket, 1, 0
+        ]
+    ]
+    while [group lt groups] [
+        int index = group mul 162
+        int stop = index add 162
+        if [groups eq 12 and group eq 11] [ stop = index add 81 ]
+        while [index lt stop] [
+            lattice[index] = endpoint [m.to_float [[index mod 81] mul 16]], [m.to_float [[index div 81] mul 16]], cam
+            if [groups eq 12] [
+                int mirror = [45 sub index div 81] mul 81 add [index mod 81]
+                lattice[mirror] = opposite lattice[index]
+            ]
+            index = index add 1
+        ]
+        int bits = 1 shl group
+        if [groups eq 12] [ bits = bits bor [1 shl [22 sub group]] ]
+        __atomic_fetch_or_4 published, bits, 3
+        group = __atomic_fetch_add_4 ticket, 1, 0
+    ]
+    group = group sub groups
+    int blocks = 300
+    if [symmetry and space.tracing] [ blocks = 160 ]
+    while [group lt blocks] [
+        ready_rows = __atomic_load_4 published, 2
+        # 64x48 blocks share boundary rays in both directions. Start
+        # near the center where strong bending makes the rays costliest.
+        int band_index = group div 20
+        int sign = 1 sub 2 mul [band_index band 1]
+        int x = [group mod 20] mul 64
+        int y = [7 add sign mul [[band_index add 1] div 2]] mul 48
+        if [blocks eq 160] [ y = [7 sub band_index] mul 48 ]
+        origin_x = x
+        origin_y = y
+        # Stamps are only compared within one strip. Clear before
+        # this long-lived per-worker counter can overflow.
+        if [serial ge 2000000000] [
+            int k = 0
+            while [k lt 825] [
+                stamps[k] = 0
+                k = k add 1
+            ]
+            serial = 0
+        ]
+        serial = serial add 1
+        # Equatorial symmetry preserves the disk and lattice. Reproject
+        # sky directions independently, including patches refined on
+        # only one side of the sky texture seam.
+        lower = false
+        paired = blocks eq 160 and y lt 336
+        strip y, cam
+        if [paired] [
+            lower = true
+            strip [672 sub y], cam
+            lower = false
+        ]
+        group = [__atomic_fetch_add_4 ticket, 1, 0] sub groups
+    ]
+    = hits
+]
+
+fn strip [int y, Camera cam] int [
+    int x = origin_x
+    int bottom = y add 48
+    int end = x add 64
+    while [y lt bottom] [
+        x = origin_x
+        Node a = primary x, y, cam
+        Node c = primary x, [y add 16], cam
+        while [x lt end] [
+            Node b = primary [x add 16], y, cam
+            Node d = primary [x add 16], [y add 16], cam
+            patch x, y, 16, a, b, c, d, cam
+            a = b
+            c = d
+            x = x add 16
+        ]
+        y = y add 16
+    ]
+    = 0
+]

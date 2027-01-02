@@ -1,0 +1,9 @@
+# expect: cannot let foreign code keep 's'
+# sbc:keep
+extern fn putenv [ptr char s] int
+fn main [] int [
+    str s = str.concat 'A=', 'b'
+    putenv s as ptr char
+    sys.free s
+    = 0
+]

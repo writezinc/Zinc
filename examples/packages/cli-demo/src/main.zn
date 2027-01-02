@@ -1,0 +1,46 @@
+use 'zinc-cli' as cli
+
+fn main [int argc, ptr str argv] int [
+    ptr cli.Parser p = cli.new_parser 'greet', 'Greets someone a number of times.'
+    cli.flag p, 'help', 'h', 'show this help'
+    cli.flag p, 'loud', 'l', 'shout the greeting'
+    cli.option p, 'times', 't', 'N', 'how many greetings', '1'
+    cli.positional p, 'name', 'who to greet'
+    bool ok = cli.parse_args p, argc, argv
+    if [cli.has p, 'help'] [
+        str text = cli.help p
+        io.print '[text]'
+        cli.close p
+        = 0
+    ]
+    if [not ok] [
+        str message = cli.error p
+        str text = cli.help p
+        io.print 'error: [message]'
+        io.print '[text]'
+        cli.close p
+        = 2
+    ]
+    str greeting = str.concat 'hello, ', cli.arg p, 0
+    if [cli.has p, 'loud'] [ greeting = str.concat greeting, '!!!' ]
+    str times = cli.value p, 'times'
+    int count = 0
+    int i = 0
+    while [i lt str.len times] [
+        count = count mul 10 add [str.at times, i sub 48]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt count] [
+        io.print '[greeting]'
+        i = i add 1
+    ]
+    int extra = 1
+    while [extra lt cli.arg_count p] [
+        str item = cli.arg p, extra
+        io.print 'extra: [item]'
+        extra = extra add 1
+    ]
+    cli.close p
+    = 0
+]

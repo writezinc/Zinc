@@ -1,0 +1,5 @@
+fn main [] int [
+    float d = 0.5
+    f32 a = d
+    = a as int
+]

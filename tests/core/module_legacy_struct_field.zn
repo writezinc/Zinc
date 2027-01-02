@@ -1,0 +1,6 @@
+use './modules/legacy_point.zn' as legacy
+
+fn main [] int [
+    if [legacy.make_point [].x ne 42] [ = 1 ]
+    = 0
+]

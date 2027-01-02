@@ -1,0 +1,45 @@
+use './lattice' as space
+use './kerr' as kr
+use './torus' as gas
+use './light' as light
+pub float u = 0.0
+pub float v = 0.0
+pub float opacity = 0.0
+use 'zinc-math' as m
+use './physics' as gr
+
+pub fn pixel [float x, float y, float ci, float si, float distance, float exposure, float step, bool mesh] int [
+    gas.begin []
+    kr.Launch start = kr.launch x, y, ci, si, distance
+    kr.Ray ray = kr.integrate start, ci, si, false, step
+    int sky = 0
+    opacity = 0.0
+    u = 0.0
+    v = 0.0
+    if [gas.band eq 0 and [ray.sx ne 0.0 or ray.sy ne 0.0 or ray.sz ne 0.0]] [
+        if [mesh] [
+            float phi = m.atan2 [0.86 mul ray.sy add 0.510294 mul ray.sz], [0.0 sub ray.sx]
+            u = [phi add gr.pi] mul [1024.0 div gr.pi]
+            v = [1.0 add 0.86 mul ray.sz sub 0.510294 mul ray.sy] mul 512.0
+            opacity = gas.transmission 4
+        ] else [ sky = light.sky ray.sx, ray.sy, ray.sz, 1.0, false ]
+    ]
+    = gas.color sky, exposure
+]
+
+pub float grid_x = 0.0
+pub float grid_y = 0.0
+pub float grid_z = 0.0
+
+pub fn grid_pixel [float x, float y, float ci, float si, float distance, float step] int [
+    kr.Launch start = kr.launch x, y, ci, si, distance
+    kr.Ray ray = kr.integrate start, ci, si, false, step
+    grid_x = ray.sx
+    grid_y = ray.sy
+    grid_z = ray.sz
+    int sky = 0
+    if [ray.sx ne 0.0 or ray.sy ne 0.0 or ray.sz ne 0.0] [
+        sky = light.sky ray.sx, ray.sy, ray.sz, 0.65, false
+    ]
+    = space.tint sky, space.brightness
+]

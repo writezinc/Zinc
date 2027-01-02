@@ -1,0 +1,3 @@
+pub str text = 'other'
+pub int alias = 4
+pub fn shown [] str [ = text ]

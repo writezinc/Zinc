@@ -1,0 +1,2 @@
+generic T [int, float] fn pair [T a, T b] T [ = a ]
+fn main [] int [ = pair 1, 2.5 ]

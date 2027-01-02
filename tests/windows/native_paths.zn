@@ -1,0 +1,18 @@
+use path
+
+fn main [] int [
+    if [not str.eq [path.dirname 'C:\\file'], 'C:\\'] [ = 1 ]
+    if [not str.eq [path.dirname 'D:/'], 'D:/'] [ = 2 ]
+    if [not str.eq [path.basename 'D:/'], ''] [ = 3 ]
+    if [not str.eq [path.dirname 'C:relative'], 'C:'] [ = 4 ]
+    if [not str.eq [path.basename 'C:relative'], 'relative'] [ = 5 ]
+    str unc = path.normalize '\\\\server\\share\\\\dir//file.txt'
+    if [not str.eq unc, '//server/share/dir/file.txt'] [ = 6 ]
+    if [not str.eq [path.dirname unc], '//server/share/dir'] [ = 7 ]
+    if [not str.eq [path.dirname '//server/share/file'], '//server/share'] [ = 8 ]
+    if [not str.eq [path.dirname '//server/share/'], '//server/share'] [ = 9 ]
+    if [not str.eq [path.basename '//server/share'], ''] [ = 10 ]
+    if [not str.eq [path.dirname 'relative//file'], 'relative'] [ = 11 ]
+    if [not str.eq [path.basename 'relative/file/'], 'file'] [ = 12 ]
+    = 0
+]

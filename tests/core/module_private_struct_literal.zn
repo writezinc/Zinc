@@ -1,0 +1,6 @@
+use './modules/field_visibility.zn' as record
+
+fn main [] int [
+    record.Record value = record.Record [7, 99]
+    = value.code
+]

@@ -1,0 +1,7 @@
+pub fn add [int n] int [
+    = n add 1
+]
+
+pub fn sum [int n] int [
+    = n add 2
+]

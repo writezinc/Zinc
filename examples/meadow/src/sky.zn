@@ -1,0 +1,384 @@
+# Daylight: single scattering through a curved atmosphere and ray-marched
+# cumulus. Rows are shared between forked workers, stored as linear light in a
+# float texture and drawn as a distant screen that surrounds the framing.
+use './vec.zn' as v
+use './noise.zn' as n
+use './shots.zn' as look
+use './team.zn' as team
+use './gl.zn'
+use './gl.zn' as gl
+use 'zinc-math' as m
+
+int columns = 1600
+int rows = 900
+pub int rays = 3
+float margin = 1.18
+ptr int store = null
+# Two skies a moment apart. Frames between them blend both, each shifted along
+# the wind so the clouds line up.
+int early = 0
+int late = 0
+int key = 0
+float hold = 0.3333333333
+float between = 0.0
+float slide = 0.0
+float drift = 0.0
+float boil = 0.0
+ptr v.V axis_x = null
+ptr v.V axis_y = null
+ptr v.V axis_z = null
+
+# ---- Clear air -------------------------------------------------------------------
+# Kilometres. Radiance is relative to the sun_light scale of the turf, which is
+# irradiance over pi.
+fn sunlight_at [float h, float air] v.V [
+    float r = m.exp [0.0 sub h div 8.0] mul 8.0 mul air
+    float a = m.exp [0.0 sub h div 1.2] mul 1.2 mul air mul 0.018
+    float o = 0.0 sub a
+    = v.of [m.exp [o sub 0.0058 mul r sub 0.006 mul air]], [m.exp [o sub 0.0135 mul r sub 0.012 mul air]], [m.exp [o sub 0.0331 mul r sub 0.002 mul air]]
+]
+
+pub fn clear [v.V d] v.V [
+    v.V sun = look.sun[0]
+    float c = v.dot d, sun
+    float e = d.y
+    if [e lt 0.0] [ e = 0.0 ]
+    float ray = 0.1875 mul [1.0 add c mul c]
+    float g = 0.76
+    float q = 1.0 add g mul g sub 2.0 mul g mul c
+    float mie = 0.25 mul [1.0 sub g mul g] div [q mul m.sqrt q]
+    float air = 1.0 div [sun.y add 0.02]
+    float tr = 0.0
+    float ta = 0.0
+    v.V sum = v.of 0.0, 0.0, 0.0
+    float s0 = 0.0
+    int i = 1
+    while [i le 28] [
+        float f = [i as float] div 28.0
+        float s1 = 320.0 mul f mul f mul f
+        float s = [s0 add s1] mul 0.5
+        float ds = s1 sub s0
+        float h = s mul e add s mul s mul [1.0 sub e mul e] div 12742.0
+        float dr = m.exp [0.0 sub h div 8.0]
+        float da = m.exp [0.0 sub h div 1.2]
+        tr = tr add dr mul ds mul 0.5
+        ta = ta add da mul ds mul 0.5 mul 0.018
+        v.V t = v.of [m.exp [0.0 sub 0.0058 mul tr sub ta]], [m.exp [0.0 sub 0.0135 mul tr sub ta]], [m.exp [0.0 sub 0.0331 mul tr sub ta]]
+        tr = tr add dr mul ds mul 0.5
+        ta = ta add da mul ds mul 0.5 mul 0.018
+        v.V l = sunlight_at h, air
+        # The constant stands in for light scattered more than once.
+        float r = dr mul ds mul [ray add 0.075]
+        float a = da mul ds mul 0.0165 mul [mie add 0.10]
+        sum = v.plus sum, v.of [t.x mul l.x mul [0.0058 mul r add a]], [t.y mul l.y mul [0.0135 mul r add a]], [t.z mul l.z mul [0.0331 mul r add a]]
+        s0 = s1
+        i = i add 1
+    ]
+    = v.scale sum, 13.2
+]
+
+# ---- Cumulus ---------------------------------------------------------------------
+# Density at a point in kilometres. h runs from 0 at the base to 1 at the top.
+fn tower [float x, float z, float cx, float cz, float r, float top] float [
+    float a = [x sub cx] div r
+    float b = [z sub cz] div r
+    = top mul [1.0 sub a mul a sub b mul b]
+]
+
+fn cover [float x, float z] float [
+    x = x sub drift
+    if [look.towers] [
+        # The composed sky: a great cloud on either side, small ones between.
+        float c = tower x, z, [0.0 sub 4.15], [0.0 sub 12.2], 2.0, 0.33
+        c = m.max c, [tower x, z, [0.0 sub 5.9], [0.0 sub 13.2], 1.9, 0.13]
+        c = m.max c, [tower x, z, [0.0 sub 2.05], [0.0 sub 12.8], 0.85, 0.14]
+        c = m.max c, [tower x, z, 5.55, [0.0 sub 12.4], 2.1, 0.26]
+        c = m.max c, [tower x, z, 1.75, [0.0 sub 13.5], 0.85, 0.17]
+        c = m.max c, [tower x, z, 2.9, [0.0 sub 14.2], 1.1, 0.12]
+        c = c add 0.20 mul [n.fbm [x mul 0.75], 0.41, [z mul 0.75], 3, look.cloud_seed]
+        if [z lt [0.0 sub 17.0]] [
+            float far = 1.3 mul [n.fbm [x mul 0.16], 0.41, [z mul 0.16], 3, [look.cloud_seed add 5]] add 0.02
+            c = m.max c, [far mul 0.75 sub 0.9 mul [1.0 sub v.ramp [0.0 sub 17.0], [0.0 sub 24.0], z]]
+        ]
+        = c
+    ]
+    float wide = n.fbm [x mul look.cloud_scale], 0.41, [z mul look.cloud_scale], 3, look.cloud_seed
+    float ridge = n.flat [x mul 0.071], [z mul 0.071], [look.cloud_seed add 40]
+    = wide mul 1.5 add ridge mul 0.35 add look.cloud_cover
+]
+
+fn puff [float x, float y, float z, float h, float c, int fine] float [
+    x = x sub drift
+    y = y sub boil
+    float rise = 1.0 sub h div [0.10 add 1.05 mul v.sat [c mul 1.7]]
+    float body = c mul 1.5 add 0.55 mul rise sub 0.30
+    body = body sub 0.7 mul [1.0 sub v.ramp 0.0, 0.10, h]
+    if [body lt [0.0 sub 0.55]] [ = 0.0 ]
+    float b = 0.60 sub n.cells [x mul 1.15], [y mul 1.25], [z mul 1.15], 5
+    body = body add 0.85 mul b
+    if [fine gt 0 and body gt [0.0 sub 0.30] and body lt 0.75] [
+        float b2 = 0.60 sub n.cells [x mul 3.1 add b mul 0.5], [y mul 3.1], [z mul 3.1], 6
+        body = body add 0.42 mul b2
+        if [fine gt 1] [
+            float b3 = n.fbm [x mul 7.7], [y mul 7.7 add b2], [z mul 7.7], fine, 60
+            body = body add 0.34 mul b3
+        ]
+    ]
+    if [body le 0.0] [ = 0.0 ]
+    = v.sat [body mul 5.0]
+]
+
+float base = 1.25
+float deep = 1.9
+
+fn dens [v.V p, int fine] float [
+    float y = p.y add [p.x mul p.x add p.z mul p.z] div 12742.0
+    float h = [y sub base] div deep
+    if [h le 0.0 or h ge 1.0] [ = 0.0 ]
+    float c = cover p.x, p.z
+    if [c le 0.0] [ = 0.0 ]
+    = puff p.x, y, p.z, h, c, fine
+]
+
+fn lobe [float c, float g] float [
+    float q = 1.0 add g mul g sub 2.0 mul g mul c
+    = 0.25 mul [1.0 sub g mul g] div [q mul m.sqrt q]
+]
+
+fn cumulus [v.V d, v.V air, float dither] v.V [
+    if [d.y lt 0.004] [ = air ]
+    # Shell entry and exit on a round planet.
+    float k = 6371.0 mul d.y
+    float t = m.sqrt [k mul k add 12742.0 mul base] sub k
+    float stop = m.sqrt [k mul k add 12742.0 mul [base add deep]] sub k
+    if [t gt 75.0] [ = air ]
+    if [stop gt 85.0] [ stop = 85.0 ]
+    v.V sun = look.sun[0]
+    float c = v.dot d, sun
+    float thick = 42.0
+    v.V light = v.scale [sunlight_at 2.0, [1.0 div sun.y]], 3.75
+    v.V above = v.of 0.30, 0.46, 0.80
+    v.V below = v.of 0.26, 0.31, 0.27
+    float clear_way = 1.0
+    v.V sum = v.of 0.0, 0.0, 0.0
+    float reach = 0.0
+    float weight = 0.0
+    float p0 = 0.72 mul [lobe c, 0.80] add 0.28 mul lobe c, [0.0 sub 0.25]
+    float p1 = 0.72 mul [lobe c, 0.40] add 0.28 mul lobe c, [0.0 sub 0.12]
+    float p2 = 0.0796
+    float wide = 0.05 add t mul 0.0030
+    float tight = 0.014 add t mul 0.0014
+    float step = wide
+    int near = 0
+    t = t add dither mul step
+    while [t lt stop and clear_way gt 0.01] [
+        v.V p = v.scale d, t
+        float y = p.y add [p.x mul p.x add p.z mul p.z] div 12742.0
+        float h = [y sub base] div deep
+        float cv = cover p.x, p.z
+        wide = 0.05 add t mul 0.0030
+        tight = 0.014 add t mul 0.0014
+        if [cv le 0.0] [
+            # Clear columns are wide, cross them in strides.
+            near = 0
+            step = wide mul [1.0 add 5.0 mul v.sat [0.0 sub cv mul 3.0]]
+            t = t add step
+        ] else [
+            int fine = 4
+            if [t gt 18.0] [ fine = 3 ]
+            if [t gt 34.0] [ fine = 2 ]
+            float r = puff p.x, y, p.z, h, cv, fine
+            if [r gt 0.0 and near eq 0] [
+                # Just crossed a surface: go back and walk in slowly.
+                near = 9
+                t = t sub step mul [0.90 add 0.08 mul dither]
+                step = tight
+            ] else [
+                if [r gt 0.0] [
+                    near = 9
+                    float tau = 0.0
+                    float s = 0.030
+                    float walked = 0.012
+                    float shift = n.unit n.hash [[t mul 4000.0] as int], [[dither mul 9999.0] as int], 6
+                    int i = 0
+                    while [i lt 6] [
+                        v.V l = v.along p, sun, [walked add s mul shift]
+                        int f2 = 1
+                        if [i lt 3] [ f2 = 2 ]
+                        tau = tau add s mul thick mul dens l, f2
+                        walked = walked add s
+                        s = s mul 1.75
+                        i = i add 1
+                    ]
+                    float lit = p0 mul [m.exp [0.0 sub tau]] add 0.70 mul p1 mul [m.exp [0.0 sub 0.30 mul tau]] add 0.80 mul p2 mul m.exp [0.0 sub 0.07 mul tau]
+                    lit = lit mul 6.4
+                    float open = 0.45 add 0.55 mul v.sat h
+                    open = open mul [1.0 sub 0.35 mul r]
+                    v.V glow = v.plus [v.scale light, lit], [v.plus [v.scale above, [open mul 1.45]], [v.scale below, [0.55 mul [1.0 sub v.sat h]]]]
+                    float pass = m.exp [0.0 sub r mul thick mul step]
+                    float got = clear_way mul [1.0 sub pass]
+                    sum = v.along sum, glow, got
+                    reach = reach add got mul t
+                    weight = weight add got
+                    clear_way = clear_way mul pass
+                ] else [
+                    if [near gt 0] [ near = near sub 1 ]
+                ]
+                step = wide
+                if [near gt 0] [ step = tight ]
+                t = t add step
+            ]
+        ]
+    ]
+    if [weight le 0.0005] [ = air ]
+    reach = reach div weight
+    # Air between here and the cloud.
+    float veil = 1.0 sub m.exp [0.0 sub reach mul look.cloud_veil]
+    v.V seen = v.scale sum, [1.0 div weight]
+    seen = v.of [seen.x add [air.x sub seen.x] mul veil mul 0.80], [seen.y add [air.y sub seen.y] mul veil mul 0.92], [seen.z add [air.z sub seen.z] mul veil]
+    = v.mix air, seen, weight
+]
+
+# High ice, thin and stretched by the wind.
+fn cirrus [v.V d, v.V under] v.V [
+    if [look.cirrus le 0.0 or d.y lt 0.02] [ = under ]
+    float t = 9.0 div [d.y add 0.03]
+    float x = d.x mul t
+    float z = d.z mul t
+    float bendy = n.fbm [x mul 0.05], 0.2, [z mul 0.05], 3, 81
+    float a = n.fbm [x mul 0.05 add z mul 0.02 add bendy], 0.7, [z mul 0.21 sub x mul 0.08 add bendy mul 1.6], 6, 82
+    float f = v.ramp 0.0, 0.6, a
+    f = f mul look.cirrus mul v.ramp 0.02, 0.2, d.y
+    = v.mix under, [v.of 1.55, 1.62, 1.72], f
+]
+
+pub fn ray [v.V d, float dither] v.V [
+    v.V air = clear d
+    # A graded print: deeper blue, less white near the ground.
+    if [look.azure gt 0.0] [
+        float up = v.ramp 0.0, 0.26, d.y
+        v.V film = v.mix [v.of 0.130, 0.480, 1.22], [v.of 0.012, 0.225, 1.08], up
+        air = v.mix air, film, [look.azure mul 0.90]
+    ]
+    air = cirrus d, air
+    if [look.cloud_cover le [0.0 sub 0.9]] [ = air ]
+    = cumulus d, air, dither
+]
+
+pub fn haze_colour [v.V ahead] v.V [
+    v.V flat = v.unit [v.of ahead.x, 0.035, ahead.z]
+    v.V air = clear flat
+    = v.mix air, [v.of 0.07, 0.44, 0.86], [look.azure mul 0.8]
+]
+
+pub fn build [v.V right, v.V up, v.V ahead, float tx, float ty] int [
+    if [not store] [
+        store = team.shared [columns mul rows mul 3]
+        axis_x = sys.alloc 1
+        axis_y = sys.alloc 1
+        axis_z = sys.alloc 1
+        early = gl.texture []
+        late = gl.texture []
+        gl.sampling early, 9729, 9729, 33071, 33071
+        gl.sampling late, 9729, 9729, 33071, 33071
+    ]
+    axis_x[0] = v.scale right, [tx mul margin]
+    axis_y[0] = v.scale up, [ty mul margin]
+    axis_z[0] = ahead
+    slide = look.cloud_speed mul hold div [look.cloud_reach mul 2.0 mul tx mul margin]
+    key = 0 sub 1
+    = 1
+]
+
+# March every ray at one moment and store the result in a texture.
+fn capture [int image, float t] int [
+    drift = look.cloud_speed mul t
+    boil = look.cloud_boil mul t
+    base = look.cloud_base
+    deep = look.cloud_deep
+    if [team.split [] ge 0] [
+        int y = team.claim []
+        while [y lt rows] [
+            float b = [[y as float] add 0.5] mul 2.0 div [rows as float] sub 1.0
+            int at = y mul columns mul 3
+            int x = 0
+            while [x lt columns] [
+                float a = [[x as float] add 0.5] mul 2.0 div [columns as float] sub 1.0
+                v.V c = v.of 0.0, 0.0, 0.0
+                int k = 0
+                while [k lt rays] [
+                    float a1 = a add [[n.chance x, y, [k add 20]] sub 0.5] mul 2.0 div [columns as float]
+                    float b1 = b add [[n.chance x, y, [k add 40]] sub 0.5] mul 2.0 div [rows as float]
+                    v.V d = v.unit [v.along [v.along axis_z[0], axis_x[0], a1], axis_y[0], b1]
+                    if [d.y gt [0.0 sub 0.02]] [ c = v.plus c, ray d, [[[k as float] add n.chance x, y, k] div [rays as float]] ]
+                    k = k add 1
+                ]
+                c = v.scale c, [1.0 div [rays as float]]
+                store[at] = gl.single c.x
+                store[at add 1] = gl.single c.y
+                store[at add 2] = gl.single c.z
+                at = at add 3
+                x = x add 1
+            ]
+            y = team.claim []
+        ]
+        team.leave []
+    ]
+    int ok = team.join []
+    glBindTexture 3553, image
+    glPixelStorei 3317, 4
+    glTexImage2D 3553, 0, 34837, columns, rows, 0, 6407, 5126, store
+    = ok
+]
+
+# Bring the sky to t seconds into the take.
+pub fn advance [float t, bool moving] int [
+    if [not moving] [
+        between = 0.0
+        if [key lt 0] [ capture early, t ]
+        key = 0
+        = 1
+    ]
+    int k = m.floor_int [t div hold add 0.0001]
+    between = v.sat [t div hold sub [k as float]]
+    if [k eq key] [ = 1 ]
+    if [key ge 0 and k eq key add 1] [
+        int old = early
+        early = late
+        late = old
+    ] else [ capture early, [[k as float] mul hold] ]
+    key = k
+    = capture late, [[[k add 1] as float] mul hold]
+]
+
+fn corner [v.V eye, float a, float b, float shift] int [
+    v.V p = v.along [v.along [v.along eye, axis_z[0], 3000.0], axis_x[0], [3000.0 mul a]], axis_y[0], [3000.0 mul b]
+    glTexCoord2d [a mul 0.5 add 0.5 sub shift], [b mul 0.5 add 0.5]
+    = glVertex3d p.x, p.y, p.z
+]
+
+fn screen [v.V eye, int image, float weight, float shift] int [
+    glBindTexture 3553, image
+    glColor4d weight, weight, weight, weight
+    glBegin 7
+    corner eye, [0.0 sub 1.0], [0.0 sub 1.0], shift
+    corner eye, 1.0, [0.0 sub 1.0], shift
+    corner eye, 1.0, 1.0, shift
+    corner eye, [0.0 sub 1.0], 1.0, shift
+    = glEnd []
+]
+
+pub fn draw [v.V eye] int [
+    glDisable 2929
+    glEnable 3553
+    glTexEnvi 8960, 8704, 8448
+    float f = between
+    screen eye, early, [1.0 sub f], [slide mul f]
+    if [f gt 0.0] [
+        glEnable 3042
+        glBlendFunc 1, 1
+        screen eye, late, f, [slide mul [f sub 1.0]]
+        glDisable 3042
+    ]
+    = glColor4d 1.0, 1.0, 1.0, 1.0
+]

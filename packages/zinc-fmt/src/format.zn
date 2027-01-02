@@ -1,0 +1,243 @@
+# Line-based formatter: bracket-depth indentation, comma spacing and blank lines.
+# Lines that start or end inside a multi-line string are kept byte-for-byte.
+int INDENT = 4
+
+fn leading_closers [str line] int [
+    int n = str.len line
+    int count = 0
+    int i = 0
+    while [i lt n] [
+        int c = str.at line, i
+        if [c eq 93] [ count = count add 1 ]
+        else [ if [c ne 32 and c ne 9] [ = count ] ]
+        i = i add 1
+    ]
+    = count
+]
+
+fn space_at [str line, int i] bool [
+    int c = str.at line, i
+    = c eq 32 or c eq 9
+]
+
+fn rtrim [str line] str [
+    int end = str.len line
+    while [end gt 0 and space_at line, [end sub 1]] [ end = end sub 1 ]
+    = str.slice line, 0, end
+]
+
+fn ltrim [str line] str [
+    int n = str.len line
+    int start = 0
+    while [start lt n and space_at line, start] [ start = start add 1 ]
+    = str.slice line, start, n
+]
+
+# One space after commas and none before them, outside strings and comments.
+fn space_commas [str line] str [
+    int n = str.len line
+    str out = ''
+    int run = 0
+    bool quoted = false
+    int i = 0
+    while [i lt n] [
+        int c = str.at line, i
+        if [quoted] [
+            if [c eq 92 and i add 1 lt n] [
+                i = i add 1
+            ]
+            else [ if [c eq 39] [ quoted = false ] ]
+            i = i add 1
+            continue
+        ]
+        if [c eq 35] [
+            str head = str.slice line, run, i
+            out = str.concat out, head
+            str tail = str.slice line, i, n
+            = str.concat out, tail
+        ]
+        if [c eq 39] [ quoted = true ]
+        if [c eq 44] [
+            str head = str.slice line, run, i
+            head = rtrim head
+            out = str.concat out, str.concat head, ','
+            int next = i add 1
+            while [next lt n and space_at line, next] [ next = next add 1 ]
+            if [next lt n] [ out = str.concat out, ' ' ]
+            run = next
+            i = next
+            continue
+        ]
+        i = i add 1
+    ]
+    str rest = str.slice line, run, n
+    = str.concat out, rest
+]
+
+fn indent_text [int width] str [
+    str out = ''
+    int i = 0
+    while [i lt width] [
+        out = str.concat out, ' '
+        i = i add 1
+    ]
+    = out
+]
+
+int MAX_DEPTH = 512
+
+# Open brackets: the indent of the line that opened each one and of its contents.
+struct Stack [
+    # sbc:own
+    ptr int opener
+    # sbc:own
+    ptr int inner
+    int depth
+]
+
+fn push [ptr Stack st, int opener, int inner] int [
+    int d = st[0].depth
+    if [d lt MAX_DEPTH] [
+        ptr int o = st[0].opener
+        ptr int c = st[0].inner
+        o[d] = opener
+        c[d] = inner
+    ]
+    st[0].depth = d add 1
+    = 0
+]
+
+# Pops one bracket and returns the indent of the line that opened it.
+fn pop [ptr Stack st] int [
+    int d = st[0].depth
+    if [d eq 0] [ = 0 ]
+    d = d sub 1
+    st[0].depth = d
+    if [d ge MAX_DEPTH] [ = 0 ]
+    ptr int o = st[0].opener
+    = o[d]
+]
+
+fn content_indent [ptr Stack st] int [
+    int d = st[0].depth
+    if [d eq 0] [ = 0 ]
+    if [d gt MAX_DEPTH] [ d = MAX_DEPTH ]
+    ptr int c = st[0].inner
+    = c[d sub 1]
+]
+
+# Applies brackets from pos onward; returns true if the line ends inside a string.
+fn scan [ptr Stack st, str line, int pos, bool quoted, int indent, bool chained] bool [
+    int n = str.len line
+    int base = st[0].depth
+    while [pos lt n] [
+        int c = str.at line, pos
+        if [quoted] [
+            if [c eq 92] [ pos = pos add 1 ]
+            else [ if [c eq 39] [ quoted = false ] ]
+        ]
+        else [
+            if [c eq 35] [ = false ]
+            if [c eq 39] [ quoted = true ]
+            if [c eq 91] [
+                int inner = indent add INDENT
+                # `else [ if ...` stays flat while its else bracket is open.
+                if [chained and st[0].depth eq base] [ inner = indent ]
+                push st, indent, inner
+            ]
+            if [c eq 93] [ pop st ]
+        ]
+        pos = pos add 1
+    ]
+    = quoted
+]
+
+pub fn format_source [str source] str [
+    = format_text source, false
+]
+
+# Keep each line's terminator, including inside multi-line strings. The
+# Windows console expands LF to CRLF itself when writing through puts.
+pub fn format_text [str source, bool console_lf] str [
+    ptr Stack st = sys.alloc 1
+    ptr int opener = sys.alloc MAX_DEPTH
+    ptr int inner = sys.alloc MAX_DEPTH
+    st[0] = Stack [opener, inner, 0]
+    int n = str.len source
+    str out = ''
+    str chunk = ''
+    int chunk_lines = 0
+    int pending_blank = 0
+    str ending = '\n'
+    bool started = false
+    bool quoted = false
+    int start = 0
+    int i = 0
+    while [i le n] [
+        if [i lt n and str.at source, i ne 10] [
+            i = i add 1
+            continue
+        ]
+        if [i eq n and start eq n] [ break ]
+        int end = i
+        if [i lt n] [
+            ending = '\n'
+            if [i gt start and str.at source, [i sub 1] eq 13] [
+                end = i sub 1
+                if [not console_lf] [ ending = str.concat [str.chr 13], '\n' ]
+            ]
+        ]
+        str raw = str.slice source, start, end
+        start = i add 1
+        i = i add 1
+        str line = raw
+        if [quoted] [
+            int inside = content_indent st
+            quoted = scan st, raw, 0, true, inside, false
+        ]
+        else [
+            str body = ltrim raw
+            body = rtrim body
+            if [str.len body eq 0] [
+                if [started] [ pending_blank = 1 ]
+                continue
+            ]
+            int indent = content_indent st
+            int closers = leading_closers body
+            int k = 0
+            while [k lt closers] [
+                indent = pop st
+                k = k add 1
+            ]
+            int skip = 0
+            int seen = 0
+            while [seen lt closers] [
+                if [str.at body, skip eq 93] [ seen = seen add 1 ]
+                skip = skip add 1
+            ]
+            bool chained = str.starts body, 'else [ if ' or str.starts body, 'else [if '
+            quoted = scan st, body, skip, false, indent, chained
+            if [quoted] [
+                # Keep the original tail of a line that opens a multi-line string.
+                body = ltrim raw
+            ]
+            else [ body = space_commas body ]
+            str pad = indent_text indent
+            line = str.concat pad, body
+        ]
+        if [pending_blank] [ chunk = str.concat chunk, ending ]
+        pending_blank = 0
+        started = true
+        chunk = str.concat chunk, str.concat line, ending
+        chunk_lines = chunk_lines add 1
+        if [chunk_lines ge 64] [
+            out = str.concat out, chunk
+            chunk = ''
+            chunk_lines = 0
+        ]
+    ]
+    sys.free opener
+    sys.free inner
+    sys.free st
+    = str.concat out, chunk
+]

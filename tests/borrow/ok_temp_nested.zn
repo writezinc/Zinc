@@ -1,0 +1,15 @@
+str g_last = ''
+fn main [] int [
+    str kept = ''
+    temp [
+        str a = str.concat 'x', 'y'
+        temp [
+            kept = str.concat a, 'z'
+            g_last = int.str 42
+        ]
+        io.print a
+    ]
+    io.print kept
+    io.print g_last
+    = 0
+]

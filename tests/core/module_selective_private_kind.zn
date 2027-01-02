@@ -1,0 +1,9 @@
+use './modules/public_function_private_type.zn' only [Shared]
+
+fn private_type_leak [Shared hidden] int [
+    = 0
+]
+
+fn main [] int [
+    = 0
+]

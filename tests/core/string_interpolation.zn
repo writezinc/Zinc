@@ -1,0 +1,45 @@
+# [name] in any string puts in the variable. Other brackets stay as they are.
+struct Point [ int x int y ]
+int total = 3
+str heading = 'constant [total]'
+
+fn shout [str text] str [ = str.concat text, '!' ]
+fn label [int count] str [ = '[count] items' ]
+
+fn main [] int [
+    int score = 40
+    bool ready = true
+    str who = 'Zoe'
+    str empty = ''
+
+    str text = 'Score [score], [ready], [who], [total]'
+    io.print text
+    io.print shout 'Hi [who]'
+    io.print str.concat [label 2], ' of [total]'
+    io.print str.concat '[who]', '[who][score]'
+    io.print str.concat '<[empty]>', heading
+
+    # A copy, so it can be freed and does not change with the variable.
+    str copy = '[who]'
+    who = 'Max'
+    io.print copy
+    sys.free copy
+
+    if [str.eq 'v[score]', 'v40'] [ io.print 'equal' ]
+    str picked = match score [
+        is 40 [ 'forty [who]' ]
+        else [ 'other [who]' ]
+    ]
+    io.print picked
+    Point p = Point [[str.len '[who]'], 2]
+    io.print p.x
+
+    # None of these names a variable.
+    str other = '[package] [[score]] [] [0:v] [score ] [missing] [who'
+    io.print other
+    # A backslash keeps the brackets, in io.print as well.
+    str escaped = '\[who] \\[who] [who] é\[who]'
+    io.print escaped
+    io.print '\[who] = [who]\n\[0]'
+    = 0
+]

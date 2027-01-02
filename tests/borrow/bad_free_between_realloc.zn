@@ -1,0 +1,13 @@
+# expect: 'r' may already have been released
+fn main [] int [
+    ptr int p = sys.alloc 1
+    ptr int r = sys.alloc 1
+    ptr int q = sys.realloc p, 8
+    sys.free r
+    if [not q] [
+        sys.free p
+        = r[0]
+    ]
+    sys.free q
+    = 0
+]

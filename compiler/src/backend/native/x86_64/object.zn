@@ -1,0 +1,412 @@
+# Minimal ELF64 relocatable object writer for one externally visible x86-64
+# function and an optional PC-relative call to an undefined symbol. It does
+# not yet expose the native compiler's internal code buffer or runtime.
+
+extern fn mkstemp [str path] int
+extern fn close [int descriptor] int
+extern fn rename [str old, str new] int
+extern fn unlink [str path] int
+
+fn object_align8 [int n] int [ = [n add 7] band [0 sub 8] ]
+
+fn object_u [bytes out, int pos, int value, int width] int [
+    int i = 0
+    while [i lt width] [
+        bytes.set out, [pos add i], [value band 255]
+        value = value shr 8
+        i = i add 1
+    ]
+    = 0
+]
+
+fn object_string [bytes out, int pos, str value] int [
+    int i = 0
+    while [i lt str.len value] [
+        bytes.set out, [pos add i], [str.at value, i]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn object_symbol_valid [str name] bool [
+    if [not name or str.len name eq 0] [ = false ]
+    int i = 0
+    while [i lt str.len name] [
+        int c = str.at name, i
+        if [c le 32 or c ge 127] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+fn object_section [bytes out, int at, int name, int kind, int flags, int offset, int size, int link, int info, int alignment, int entry_size] int [
+    object_u out, at, name, 4
+    object_u out, [at add 4], kind, 4
+    object_u out, [at add 8], flags, 8
+    object_u out, [at add 24], offset, 8
+    object_u out, [at add 32], size, 8
+    object_u out, [at add 40], link, 4
+    object_u out, [at add 44], info, 4
+    object_u out, [at add 48], alignment, 8
+    object_u out, [at add 56], entry_size, 8
+    = 0
+]
+
+# Each relocation refers to a four-byte call displacement in .text.
+pub struct ScgRelocation [
+    pub str symbol
+    pub int offset
+    pub ptr ScgRelocation next
+]
+
+# Function records borrow symbol names; code and relocations belong to the
+# caller. Batches are bounded so temporary symbol lookup stays predictable.
+pub struct ScgObjectFunction [
+    pub str symbol
+    pub bytes code
+    pub ptr ScgRelocation relocations
+    pub ptr ScgObjectFunction next
+]
+
+pub fn native_object_write_batch [str output, ptr ScgObjectFunction functions] bool [
+    if [not output or not functions] [ = false ]
+    ptr str names = sys.alloc 2112
+    ptr int starts = sys.alloc 64
+    ptr int sizes = sys.alloc 64
+    if [not names or not starts or not sizes] [
+        if [names] [ sys.free names ]
+        if [starts] [ sys.free starts ]
+        if [sizes] [ sys.free sizes ]
+        = false
+    ]
+    int defined = 0
+    int text_length = 0
+    int string_size = 1
+    bool valid = true
+    ptr ScgObjectFunction item = functions
+    while [item and valid] [
+        if [defined ge 64 or not object_symbol_valid item.symbol or str.len item.symbol gt 1024 or not item.code] [ valid = false ]
+        if [valid] [
+            int length = bytes.len item.code
+            if [length le 0 or length gt 16777216 sub text_length] [ valid = false ]
+            int i = 0
+            while [i lt defined] [
+                if [str.eq names[i], item.symbol] [ valid = false ]
+                i = i add 1
+            ]
+            if [valid] [
+                names[defined] = item.symbol
+                starts[defined] = text_length
+                sizes[defined] = length
+                defined = defined add 1
+                text_length = text_length add length
+                string_size = string_size add str.len item.symbol add 1
+            ]
+        ]
+        item = item.next
+    ]
+    int total_names = defined
+    int relocation_count = 0
+    item = functions
+    while [item and valid] [
+        ptr ScgRelocation relocation = item.relocations
+        int local_count = 0
+        while [relocation and valid] [
+            int length = bytes.len item.code
+            if [local_count ge 32 or relocation_count ge 2048 or not object_symbol_valid relocation.symbol or str.len relocation.symbol gt 1024 or relocation.offset lt 0 or relocation.offset gt length sub 4] [ valid = false ]
+            ptr ScgRelocation previous = item.relocations
+            while [previous ne relocation] [
+                int distance = previous.offset sub relocation.offset
+                if [distance gt [0 sub 4] and distance lt 4] [ valid = false ]
+                previous = previous.next
+            ]
+            int index = 0
+            while [index lt total_names] [
+                if [str.eq names[index], relocation.symbol] [ break ]
+                index = index add 1
+            ]
+            if [valid and index eq total_names] [
+                names[total_names] = relocation.symbol
+                total_names = total_names add 1
+                string_size = string_size add str.len relocation.symbol add 1
+            ]
+            relocation_count = relocation_count add 1
+            local_count = local_count add 1
+            relocation = relocation.next
+        ]
+        item = item.next
+    ]
+    if [not valid] [ sys.free names
+        sys.free starts
+        sys.free sizes
+        = false ]
+    int text_offset = 64
+    int rela_offset = object_align8 [text_offset add text_length]
+    int rela_size = relocation_count mul 24
+    int sym_offset = object_align8 [rela_offset add rela_size]
+    int sym_size = [2 add total_names] mul 24
+    int str_offset = sym_offset add sym_size
+    int shstr_offset = str_offset add string_size
+    int sections_offset = object_align8 [shstr_offset add 60]
+    bytes image = bytes.alloc [sections_offset add 448]
+    if [not image] [ sys.free names
+        sys.free starts
+        sys.free sizes
+        = false ]
+    bytes.set image, 0, 127
+    bytes.set image, 1, 69
+    bytes.set image, 2, 76
+    bytes.set image, 3, 70
+    bytes.set image, 4, 2
+    bytes.set image, 5, 1
+    bytes.set image, 6, 1
+    object_u image, 16, 1, 2
+    object_u image, 18, 62, 2
+    object_u image, 20, 1, 4
+    object_u image, 40, sections_offset, 8
+    object_u image, 52, 64, 2
+    object_u image, 58, 64, 2
+    object_u image, 60, 7, 2
+    object_u image, 62, 5, 2
+    int function_index = 0
+    int relocation_index = 0
+    item = functions
+    while [item] [
+        int i = 0
+        while [i lt sizes[function_index]] [
+            bytes.set image, [text_offset add starts[function_index] add i], bytes.at item.code, i
+            i = i add 1
+        ]
+        ptr ScgRelocation relocation = item.relocations
+        while [relocation] [
+            int symbol_index = 0
+            while [not str.eq names[symbol_index], relocation.symbol] [ symbol_index = symbol_index add 1 ]
+            int offset = rela_offset add [relocation_index mul 24]
+            object_u image, offset, [starts[function_index] add relocation.offset], 8
+            object_u image, [offset add 8], 4, 4
+            object_u image, [offset add 12], [symbol_index add 2], 4
+            bytes.set image, [offset add 16], 252
+            int j = 17
+            while [j lt 24] [ bytes.set image, [offset add j], 255
+                j = j add 1 ]
+            relocation_index = relocation_index add 1
+            relocation = relocation.next
+        ]
+        function_index = function_index add 1
+        item = item.next
+    ]
+    bytes.set image, [sym_offset add 28], 3
+    object_u image, [sym_offset add 30], 1, 2
+    int name_offset = 1
+    int i = 0
+    while [i lt total_names] [
+        int symbol = sym_offset add [[i add 2] mul 24]
+        object_u image, symbol, name_offset, 4
+        if [i lt defined] [
+            bytes.set image, [symbol add 4], 18
+            object_u image, [symbol add 6], 1, 2
+            object_u image, [symbol add 8], starts[i], 8
+            object_u image, [symbol add 16], sizes[i], 8
+        ] else [ bytes.set image, [symbol add 4], 16 ]
+        object_string image, [str_offset add name_offset], names[i]
+        name_offset = name_offset add str.len names[i] add 1
+        i = i add 1
+    ]
+    object_string image, [shstr_offset add 1], '.text'
+    object_string image, [shstr_offset add 7], '.rela.text'
+    object_string image, [shstr_offset add 18], '.symtab'
+    object_string image, [shstr_offset add 26], '.strtab'
+    object_string image, [shstr_offset add 34], '.shstrtab'
+    object_string image, [shstr_offset add 44], '.note.GNU-stack'
+    object_section image, [sections_offset add 64], 1, 1, 6, text_offset, text_length, 0, 0, 16, 0
+    object_section image, [sections_offset add 128], 7, 4, 0, rela_offset, rela_size, 3, 1, 8, 24
+    object_section image, [sections_offset add 192], 18, 2, 0, sym_offset, sym_size, 4, 2, 8, 24
+    object_section image, [sections_offset add 256], 26, 3, 0, str_offset, string_size, 0, 0, 1, 0
+    object_section image, [sections_offset add 320], 34, 3, 0, shstr_offset, 60, 0, 0, 1, 0
+    object_section image, [sections_offset add 384], 44, 1, 0, 0, 0, 0, 0, 1, 0
+    bool wrote = fs.write_bytes output, image ne 0
+    bytes.free image
+    sys.free names
+    sys.free starts
+    sys.free sizes
+    = wrote
+]
+
+fn scg_relocations_close [ptr ScgRelocation list] int [
+    while [list] [
+        ptr ScgRelocation next = list.next
+        sys.free list.symbol
+        sys.free list
+        list = next
+    ]
+    = 0
+]
+
+pub fn native_object_write_many [str output, bytes code, str symbol, ptr ScgRelocation relocations] bool [
+    if [not output or not code or not object_symbol_valid symbol] [ = false ]
+    int length = bytes.len code
+    if [length le 0 or length gt 16777216 or str.len symbol gt 1024] [ = false ]
+    ptr str names = sys.alloc 256
+    if [not names] [ = false ]
+    ptr ScgRelocation cursor = relocations
+    int reloc_count = 0
+    int external_count = 0
+    int str_size = 2 add str.len symbol
+    bool valid = true
+    while [cursor and valid] [
+        if [reloc_count ge 256 or not object_symbol_valid cursor.symbol or str.len cursor.symbol gt 1024 or str.eq symbol, cursor.symbol] [ valid = false ]
+        if [cursor.offset lt 0 or length lt 4 or cursor.offset gt length sub 4] [ valid = false ]
+        ptr ScgRelocation previous = relocations
+        while [previous ne cursor] [
+            int distance = previous.offset sub cursor.offset
+            if [distance gt [0 sub 4] and distance lt 4] [ valid = false ]
+            previous = previous.next
+        ]
+        int index = 0
+        while [index lt external_count] [
+            if [str.eq names[index], cursor.symbol] [ break ]
+            index = index add 1
+        ]
+        if [valid and index eq external_count] [
+            names[external_count] = cursor.symbol
+            external_count = external_count add 1
+            str_size = str_size add [str.len cursor.symbol] add 1
+        ]
+        reloc_count = reloc_count add 1
+        cursor = cursor.next
+    ]
+    if [not valid] [ sys.free names
+        = false ]
+    int text_offset = 64
+    int rela_offset = object_align8 [text_offset add length]
+    int rela_size = reloc_count mul 24
+    int sym_offset = object_align8 [rela_offset add rela_size]
+    int symbol_count = 3 add external_count
+    int sym_size = symbol_count mul 24
+    int str_offset = sym_offset add sym_size
+    int shstr_offset = str_offset add str_size
+    # Section names include a non-executable GNU stack marker.
+    int shstr_size = 60
+    int sections_offset = object_align8 [shstr_offset add shstr_size]
+    int image_size = sections_offset add 448
+    bytes image = bytes.alloc image_size
+    if [not image] [ sys.free names
+        = false ]
+    bytes.set image, 0, 127
+    bytes.set image, 1, 69
+    bytes.set image, 2, 76
+    bytes.set image, 3, 70
+    bytes.set image, 4, 2
+    bytes.set image, 5, 1
+    bytes.set image, 6, 1
+    object_u image, 16, 1, 2
+    object_u image, 18, 62, 2
+    object_u image, 20, 1, 4
+    object_u image, 40, sections_offset, 8
+    object_u image, 52, 64, 2
+    object_u image, 58, 64, 2
+    object_u image, 60, 7, 2
+    object_u image, 62, 5, 2
+    int i = 0
+    while [i lt length] [
+        bytes.set image, [text_offset add i], [bytes.at code, i]
+        i = i add 1
+    ]
+    cursor = relocations
+    i = 0
+    while [cursor] [
+        int index = 0
+        while [index lt external_count] [
+            if [str.eq names[index], cursor.symbol] [ break ]
+            index = index add 1
+        ]
+        int relocation = rela_offset add [i mul 24]
+        object_u image, relocation, cursor.offset, 8
+        object_u image, [relocation add 8], 4, 4
+        object_u image, [relocation add 12], [index add 3], 4
+        bytes.set image, [relocation add 16], 252
+        int j = 17
+        while [j lt 24] [ bytes.set image, [relocation add j], 255
+            j = j add 1 ]
+        i = i add 1
+        cursor = cursor.next
+    ]
+    # Local section symbol, then global function, then optional undefined symbol.
+    bytes.set image, [sym_offset add 28], 3
+    object_u image, [sym_offset add 30], 1, 2
+    object_u image, [sym_offset add 48], 1, 4
+    bytes.set image, [sym_offset add 52], 18
+    object_u image, [sym_offset add 54], 1, 2
+    object_u image, [sym_offset add 64], length, 8
+    object_string image, [str_offset add 1], symbol
+    int name_offset = str.len symbol add 2
+    i = 0
+    while [i lt external_count] [
+        int sym = sym_offset add [[i add 3] mul 24]
+        object_u image, sym, name_offset, 4
+        bytes.set image, [sym add 4], 16
+        object_string image, [str_offset add name_offset], names[i]
+        name_offset = name_offset add [str.len names[i]] add 1
+        i = i add 1
+    ]
+    sys.free names
+    object_string image, [shstr_offset add 1], '.text'
+    object_string image, [shstr_offset add 7], '.rela.text'
+    object_string image, [shstr_offset add 18], '.symtab'
+    object_string image, [shstr_offset add 26], '.strtab'
+    object_string image, [shstr_offset add 34], '.shstrtab'
+    object_string image, [shstr_offset add 44], '.note.GNU-stack'
+    object_section image, [sections_offset add 64], 1, 1, 6, text_offset, length, 0, 0, 16, 0
+    object_section image, [sections_offset add 128], 7, 4, 0, rela_offset, rela_size, 3, 1, 8, 24
+    object_section image, [sections_offset add 192], 18, 2, 0, sym_offset, sym_size, 4, 2, 8, 24
+    object_section image, [sections_offset add 256], 26, 3, 0, str_offset, str_size, 0, 0, 1, 0
+    object_section image, [sections_offset add 320], 34, 3, 0, shstr_offset, shstr_size, 0, 0, 1, 0
+    object_section image, [sections_offset add 384], 44, 1, 0, 0, 0, 0, 0, 1, 0
+    bool wrote = fs.write_bytes output, image ne 0
+    bytes.free image
+    = wrote
+]
+
+# Compatibility helper for a single relocation (or -1 for none).
+pub fn native_object_write [str output, bytes code, str symbol, str external, int relocation_offset] bool [
+    if [relocation_offset eq [0 sub 1]] [ = native_object_write_many output, code, symbol, null ]
+    if [relocation_offset lt 0] [ = false ]
+    ptr ScgRelocation relocation = sys.alloc 1
+    if [not relocation] [ = false ]
+    relocation[0] = ScgRelocation [external, relocation_offset, null]
+    bool wrote = native_object_write_many output, code, symbol, relocation
+    sys.free relocation
+    = wrote
+]
+
+# Publish a complete object only after the writer succeeds. The temporary file
+# lives beside its destination so the final rename stays on one filesystem.
+fn native_object_publish [str output, bytes code, str symbol, ptr ScgRelocation relocations] bool [
+    str temporary = str.concat output, '.scg-XXXXXX'
+    if [not temporary] [ = false ]
+    int descriptor = mkstemp temporary
+    if [descriptor lt 0] [
+        sys.free temporary
+        = false
+    ]
+    bool ok = close descriptor eq 0
+    if [ok] [ ok = native_object_write_many temporary, code, symbol, relocations ]
+    if [ok] [ ok = rename temporary, output eq 0 ]
+    if [not ok] [ unlink temporary ]
+    sys.free temporary
+    = ok
+]
+
+fn native_object_publish_batch [str output, ptr ScgObjectFunction functions] bool [
+    str temporary = str.concat output, '.scg-XXXXXX'
+    if [not temporary] [ = false ]
+    int descriptor = mkstemp temporary
+    if [descriptor lt 0] [ sys.free temporary
+        = false ]
+    bool ok = close descriptor eq 0
+    if [ok] [ ok = native_object_write_batch temporary, functions ]
+    if [ok] [ ok = rename temporary, output eq 0 ]
+    if [not ok] [ unlink temporary ]
+    sys.free temporary
+    = ok
+]

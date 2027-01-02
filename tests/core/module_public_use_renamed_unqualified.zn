@@ -1,0 +1,8 @@
+use './modules/facade_rename.zn' only [sum, base_value, Coord]
+
+fn main [] int [
+    Coord p = Coord [sum [7]]
+    if [p.x ne 12] [ = 1 ]
+    if [base_value ne 5] [ = 2 ]
+    = 0
+]

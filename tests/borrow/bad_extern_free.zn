@@ -1,0 +1,8 @@
+# expect: 'p' may already have been released
+# sbc:free
+extern fn free [ptr char p]
+fn main [] int [
+    ptr char p = sys.alloc 4
+    free p
+    = p[0] as int
+]

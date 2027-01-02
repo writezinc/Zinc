@@ -1,0 +1,5 @@
+use './modules/facade_duplicate_global.zn' as facade only [setting]
+
+fn main [] int [
+    = 0
+]

@@ -1,0 +1,83 @@
+# Fork and join. `split` returns a lane number in each child process and -1 in
+# the parent. Children inherit every table built so far, claim work with
+# `claim`, write results into `shared` memory and finish with `leave`.
+link 'atomic'
+# sbc:borrow
+extern fn __atomic_fetch_add_4 [ptr int address, int step, int order] int
+# sbc:borrow
+extern fn __atomic_store_4 [ptr int address, int value, int order] int
+# sbc:borrow
+extern fn __atomic_load_4 [ptr int address, int order] int
+# sbc:borrow
+extern fn mmap [ptr int base, long size, int protection, int flags, int fd, long offset] ptr int
+# sbc:borrow
+extern fn madvise [ptr int base, long size, int advice] int
+extern fn fork [] int
+# sbc:borrow
+extern fn waitpid [int pid, ptr int status, int options] int
+extern fn _exit [int code] int
+extern fn get_nprocs [] int
+extern fn nice [int step] int
+extern fn usleep [int micros] int
+
+ptr int ticket = null
+ptr int children = null
+ptr int status = null
+pub int lanes = 1
+
+# Zero-filled pages shared with every later child.
+pub fn shared [int words] ptr int [
+    ptr int p = null
+    # The byte count can pass 2 GiB, so round up in whole pages first.
+    int size = [words add 1023] div 1024 mul 4096
+    p = mmap null, size, 3, 33, [0 sub 1], 0
+    if [madvise p, size, 0 ne 0] [ = null ]
+    = p
+]
+
+pub fn init [int limit] int [
+    lanes = get_nprocs []
+    if [limit gt 0 and lanes gt limit] [ lanes = limit ]
+    if [lanes gt 32] [ lanes = 32 ]
+    if [lanes lt 1] [ lanes = 1 ]
+    ticket = shared 1024
+    children = sys.alloc 32
+    status = sys.alloc 1
+    if [not ticket or not children or not status] [ = 0 ]
+    = 1
+]
+
+pub fn split [] int [
+    __atomic_store_4 ticket, 0, 5
+    int i = 0
+    while [i lt lanes] [
+        int pid = fork []
+        if [pid eq 0] [
+            nice 5
+            = i
+        ]
+        children[i] = pid
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+# The next unclaimed unit of work.
+pub fn claim [] int [ = __atomic_fetch_add_4 ticket, 1, 5 ]
+pub fn claimed [] int [ = __atomic_load_4 ticket, 5 ]
+pub fn leave [] int [ = _exit 0 ]
+
+# Wait for all children. Returns 1 when each of them finished cleanly.
+pub fn join [] int [
+    int ok = 1
+    int i = 0
+    while [i lt lanes] [
+        if [children[i] le 0] [ ok = 0 ]
+        else [
+            waitpid children[i], status, 0
+            if [status[0] ne 0] [ ok = 0 ]
+        ]
+        i = i add 1
+    ]
+    = ok
+]

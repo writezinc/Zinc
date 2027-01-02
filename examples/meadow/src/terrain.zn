@@ -1,0 +1,74 @@
+# Ground heights for the five places. Metres, y up, the opening camera looks
+# towards -z.
+use './vec.zn' as v
+use './noise.zn' as n
+use 'zinc-math' as m
+
+pub int place = 1
+
+fn bump [float x, float z, float cx, float cz, float rx, float rz, float h] float [
+    float a = [x sub cx] div rx
+    float b = [z sub cz] div rz
+    float d = a mul a add b mul b
+    if [d gt 14.0] [ = 0.0 ]
+    = h mul m.exp [0.0 sub d]
+]
+
+pub fn height [float x, float z] float [
+    # Uneven soil everywhere, a few centimetres.
+    float rough = 0.022 mul [n.flat [x mul 0.71], [z mul 0.71], 3] add 0.05 mul [n.flat [x mul 0.19], [z mul 0.19], 4]
+    if [place eq 1] [
+        # A shallow bowl. The main crest runs across the frame just under the
+        # eye line, a fold opens on the left and one far hill rises behind.
+        float h = [bump x, z, 15.0, [0.0 sub 74.0], 38.0, 25.0, 2.75]
+        h = h add [bump x, z, [0.0 sub 27.0], [0.0 sub 50.0], 13.0, 15.0, 2.35]
+        h = h add [bump x, z, [0.0 sub 26.0], [0.0 sub 128.0], 60.0, 30.0, 2.60]
+        h = h add [bump x, z, 118.0, [0.0 sub 235.0], 72.0, 60.0, 13.0]
+        h = h add [bump x, z, [0.0 sub 150.0], [0.0 sub 260.0], 90.0, 60.0, 3.0]
+        h = h sub bump x, z, [0.0 sub 9.0], [0.0 sub 38.0], 11.0, 9.0, 0.55
+        float away = v.ramp [0.0 sub 18.0], [0.0 sub 50.0], z
+        h = h add away mul 0.42 mul n.flat [x mul 0.045], [z mul 0.06], 5
+        = h add rough mul 0.45 add 0.05 mul n.flat [x mul 0.07], [z mul 0.12], 6
+    ]
+    if [place eq 2] [
+        # A soft rise whose crest hides everything behind the figure.
+        float q = z add 6.0
+        float crest = 0.0 sub 0.0045 mul q mul q
+        if [q lt 0.0] [ crest = 0.0 sub 0.012 mul q mul q ]
+        if [crest lt [0.0 sub 9.0]] [ crest = 0.0 sub 9.0 ]
+        = crest add rough mul 1.5 add 0.05 mul n.flat [x mul 0.33], [z mul 0.33], 6
+    ]
+    if [place eq 3] [
+        float far = v.ramp [0.0 sub 18.0], [0.0 sub 95.0], z
+        float h = [bump x, z, [0.0 sub 62.0], [0.0 sub 112.0], 62.0, 34.0, 11.5]
+        h = h add [bump x, z, 96.0, [0.0 sub 176.0], 92.0, 46.0, 11.0]
+        h = h add [bump x, z, 6.0, [0.0 sub 236.0], 74.0, 52.0, 13.5]
+        h = h add [bump x, z, [0.0 sub 150.0], [0.0 sub 268.0], 96.0, 62.0, 21.0]
+        h = h add [bump x, z, 210.0, [0.0 sub 330.0], 130.0, 80.0, 18.0]
+        h = h add far mul 1.6 mul n.flat [x mul 0.012], [z mul 0.012], 7
+        h = h add far mul 0.45 mul n.flat [x mul 0.041], [z mul 0.041], 8
+        = h add rough add 0.09 mul n.flat [x mul 0.08], [z mul 0.08], 9
+    ]
+    if [place eq 4] [
+        # A long flank falling to the right. It rises away from the camera and
+        # rolls over a crest, so the skyline is the line the riders follow.
+        float back = 0.0 sub z
+        float lift = 0.0
+        if [back gt 0.0] [
+            lift = 0.40 mul back sub 0.0072 mul back mul back
+            if [back gt 28.0] [ lift = 5.555 sub 0.013 mul [back sub 28.0] mul [back sub 28.0] ]
+        ] else [ lift = 0.40 mul back ]
+        float side = 0.0 sub 0.338 mul x
+        side = side sub 0.0016 mul x mul x
+        if [side lt [0.0 sub 70.0]] [ side = 0.0 sub 70.0 ]
+        if [lift lt [0.0 sub 40.0]] [ lift = 0.0 sub 40.0 ]
+        = side add lift add rough add 0.12 mul n.flat [x mul 0.11], [z mul 0.11], 10
+    ]
+    = rough mul 0.8 add 0.12 mul n.flat [x mul 0.05], [z mul 0.05], 11
+]
+
+pub fn normal [float x, float z, float e] v.V [
+    float a = [height [x sub e], z] sub height [x add e], z
+    float b = [height x, [z sub e]] sub height x, [z add e]
+    = v.unit [v.of a, [2.0 mul e], b]
+]

@@ -1,0 +1,117 @@
+use 'zinc-json' as json
+
+# Round up in decimal, including sub-millisecond tails and JSON exponents.
+# No floating point, locale, or native networking operation is involved.
+pub fn seconds_ms [str seconds] json.Integer [
+    json.Integer invalid = json.Integer [false, 0]
+    if [str.len seconds gt 128 or not str.eq [json.kind seconds], 'number'] [ = invalid ]
+    str value = str.trim seconds
+    json.Integer result = milliseconds value
+    sys.free value
+    = result
+]
+
+fn milliseconds [str value] json.Integer [
+    json.Integer invalid = json.Integer [false, 0]
+    if [str.at value, 0 eq 45] [ = invalid ]
+    int n = str.len value
+    int point = n
+    int end = n
+    int i = 0
+    while [i lt n] [
+        int c = str.at value, i
+        if [c eq 46] [ point = i ]
+        if [c eq 69 or c eq 101] [
+            end = i
+            if [point gt end] [ point = end ]
+            break
+        ]
+        i = i add 1
+    ]
+    int exponent = 0
+    if [end lt n] [
+        i = end add 1
+        int sign = str.at value, i
+        if [sign eq 43 or sign eq 45] [ i = i add 1 ]
+        # Beyond this magnitude every nonzero 128-byte input either
+        # exceeds a day or rounds up to exactly one millisecond.
+        while [i lt n and exponent lt 256] [
+            exponent = exponent mul 10 add [[str.at value, i] sub 48]
+            i = i add 1
+        ]
+        if [sign eq 45] [ exponent = 0 sub exponent ]
+    ]
+    int places = point add exponent add 3
+    int ms = 0
+    bool tail = false
+    i = 0
+    while [i lt end] [
+        int c = str.at value, i
+        if [c ne 46] [
+            if [places gt 0] [
+                ms = ms mul 10 add [c sub 48]
+                if [ms gt 86400000] [ = invalid ]
+                places = places sub 1
+            ]
+            else [ if [c ne 48] [ tail = true ] ]
+        ]
+        i = i add 1
+    ]
+    while [places gt 0 and ms gt 0] [
+        ms = ms mul 10
+        if [ms gt 86400000] [ = invalid ]
+        places = places sub 1
+    ]
+    if [tail] [ ms = ms add 1 ]
+    = json.Integer [ms le 86400000, ms]
+]
+
+pub struct Headers [
+    pub bool ok
+    pub int retry_ms
+    pub int reset_ms
+    pub int remaining
+    pub str bucket
+    pub bool global
+]
+
+fn number [str headers, str key, bool seconds] int [
+    json.Text raw = json.member headers, key
+    if [not raw.ok] [ = 0 sub 1 ]
+    json.Text value = json.text raw.value
+    sys.free raw.value
+    if [not value.ok] [ = 0 sub 2 ]
+    json.Integer parsed = json.Integer [false, 0]
+    if [seconds] [ parsed = seconds_ms value.value ]
+    else [ parsed = json.unsigned_int value.value ]
+    sys.free value.value
+    if [not parsed.ok] [ = 0 sub 2 ]
+    = parsed.value
+]
+
+pub fn parse [str headers] Headers [
+    Headers result = Headers [false, 0, 0, 0, '', false]
+    if [not str.eq [json.kind headers], 'object'] [ = result ]
+    result.retry_ms = number headers, 'retry-after', true
+    result.reset_ms = number headers, 'x-ratelimit-reset-after', true
+    result.remaining = number headers, 'x-ratelimit-remaining', false
+    if [result.retry_ms lt [0 sub 1] or result.reset_ms lt [0 sub 1] or result.remaining lt [0 sub 1]] [ = result ]
+    json.Text bucket = json.member headers, 'x-ratelimit-bucket'
+    if [bucket.ok] [
+        json.Text id = json.text bucket.value
+        sys.free bucket.value
+        if [not id.ok or str.len id.value eq 0 or str.len id.value gt 128] [ = result ]
+        result.bucket = id.value
+    ]
+    json.Text global = json.member headers, 'x-ratelimit-global'
+    if [global.ok] [
+        if [not str.eq global.value, '"true"' and not str.eq global.value, '"false"'] [ = result ]
+        result.global = str.eq global.value, '"true"'
+        sys.free global.value
+    ]
+    json.Text scope = json.member headers, 'x-ratelimit-scope'
+    if [str.eq scope.value, '"global"'] [ result.global = true ]
+    if [scope.ok] [ sys.free scope.value ]
+    result.ok = true
+    = result
+]

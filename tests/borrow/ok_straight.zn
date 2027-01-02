@@ -1,0 +1,7 @@
+fn main [] int [
+    ptr int p = sys.alloc 4
+    p[0] = 7
+    io.print int.str p[0]
+    sys.free p
+    = 0
+]

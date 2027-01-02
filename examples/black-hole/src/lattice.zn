@@ -1,0 +1,191 @@
+# Diagnostic grid in ingoing Cartesian Kerr-Schild coordinates.
+# Grid units are coordinate intervals. The separate embedding uses
+# proper radial lengths on a constant Boyer-Lindquist time slice.
+use 'zinc-math' as m
+pub bool isolated = false
+pub bool overlay = false
+pub bool tracing = false
+pub float brightness = 0.0
+float width = 0.05
+bool valid = false
+float last_x = 0.0
+float last_y = 0.0
+float last_z = 0.0
+
+# The first L view is an exterior embedding in orbit. During a fall
+# trace the coordinate wires on the scene rays instead.
+pub fn configure [int mode, bool rain] int [
+    isolated = mode eq 2
+    overlay = mode eq 1 and rain
+    tracing = isolated or overlay
+    valid = false
+    brightness = 0.0
+    = 0
+]
+
+pub fn reset [float size] int [
+    valid = false
+    brightness = 0.0
+    anchor = 0.0
+    anchor_cos = 1.0
+    anchor_sin = 0.0
+    width = size
+    = 0
+]
+
+float anchor = 0.0
+float anchor_cos = 1.0
+float anchor_sin = 0.0
+
+pub struct Position [
+    pub float x
+    pub float y
+    pub float z
+]
+
+# Integral of a/Delta from infinity. Only evaluated outside r+.
+pub fn twist [float r, float spin, float outer] float [
+    if [spin eq 0.0] [ = 0.0 ]
+    float inner = spin mul spin div outer
+    = spin mul [m.log [[r sub outer] div [r sub inner]]] div [outer sub inner]
+]
+
+# x+i y = (r+i a) sin(theta) exp(i psi), z = r cos(theta).
+# The angular solver already includes its polar part in (x,y).
+pub fn position [float r, float x, float y, float z, float phi, float spin, float outer, bool ingoing] Position [
+    if [not ingoing] [ phi = phi add twist r, spin, outer ]
+    float co = 0.0
+    float sn = 0.0
+    # Evaluate both functions together around the last exact anchor.
+    # For |delta| <= 1/32 the first omitted cosine term is below
+    # 2.3e-17. Never compound the error by advancing the anchor.
+    float delta = phi sub anchor
+    if [m.fabs delta le 0.03125] [
+        float d2 = delta mul delta
+        float dc = 1.0 sub d2 mul [0.5 sub d2 mul [0.041666666666666664 sub d2 mul 0.001388888888888889]]
+        float ds = delta mul [1.0 sub d2 mul [0.16666666666666666 sub d2 mul [0.008333333333333333 sub d2 mul 0.0001984126984126984]]]
+        co = anchor_cos mul dc sub anchor_sin mul ds
+        sn = anchor_sin mul dc add anchor_cos mul ds
+    ] else [
+        co = m.cos phi
+        sn = m.sin phi
+        anchor = phi
+        anchor_cos = co
+        anchor_sin = sn
+    ]
+    float c = r mul co sub spin mul sn
+    float s = r mul sn add spin mul co
+    = Position [c mul x sub s mul y, s mul x add c mul y, r mul z]
+]
+
+# Minimize distance to a wire along the entire chord, including paths
+# parallel to the wire that never cross a grid plane.
+pub fn distance2 [float a, float b, float da, float db] float [
+    = closest [a sub plane [a add 0.5 mul da]], [b sub plane [b add 0.5 mul db]], da, db
+]
+
+# Round to a multiple of four in one double-precision operation.
+# The ulp at 2^54 is four. Bias above that boundary so the full
+# signed coordinate range stays in the same exponent bin. Ties
+# are at least one rg outside the tube on a subdivided chord.
+fn plane [float mid] float [
+    = [mid add 18014398509482048.0] sub 18014398509482048.0
+]
+
+fn closest [float aa, float bb, float da, float db] float [
+    float length2 = da mul da add db mul db
+    float t = 0.0
+    if [length2 gt 0.000000000001] [
+        t = m.clamp [[0.0 sub aa mul da sub bb mul db] div length2], 0.0, 1.0
+    ]
+    aa = aa add t mul da
+    bb = bb add t mul db
+    = aa mul aa add bb mul bb
+]
+
+fn chord [float x, float y, float z, float dx, float dy, float dz] int [
+    float a = x add dx mul 0.5
+    float b = y add dy mul 0.5
+    float c = z add dz mul 0.5
+    float r2 = a mul a add b mul b add c mul c
+    # A wire requires two grid planes within reach. Cull by the
+    # projected chord bounds before solving the closest-point problem.
+    if [r2 ge 576.0] [ = 0 ]
+    float px = plane a
+    float py = plane b
+    float pz = plane c
+    float rx = [m.fabs [a sub px]] sub 0.5 mul m.fabs dx
+    float ry = [m.fabs [b sub py]] sub 0.5 mul m.fabs dy
+    float rz = [m.fabs [c sub pz]] sub 0.5 mul m.fabs dz
+    if [[rx gt width and ry gt width] or [rz gt width and [rx gt width or ry gt width]]] [ = 0 ]
+    float d = width mul width
+    if [rx le width and ry le width] [ d = closest [x sub px], [y sub py], dx, dy ]
+    if [rx le width and rz le width] [ d = m.min d, [closest [x sub px], [z sub pz], dx, dz] ]
+    if [ry le width and rz le width] [ d = m.min d, [closest [y sub py], [z sub pz], dy, dz] ]
+    if [d ge width mul width] [ = 0 ]
+    float fade = m.smoothstep [m.clamp [[576.0 sub r2] div 260.0], 0.0, 1.0]
+    float line = fade mul [1.0 sub m.smoothstep [[m.sqrt d] div width]]
+    brightness = m.max brightness, [line mul [0.35 add 0.65 div [1.0 add r2 mul 0.012]]]
+    = 0
+]
+
+pub fn segment [float r, float x, float y, float z, float phi, float rn, float xn, float yn, float zn, float end_phi, float spin, float outer, bool ingoing] int [
+    # The innermost non-axial wires are at Cartesian distance 4.
+    # Suppress the central axis inside the static limit and never
+    # extrapolate across the coordinate singularity.
+    if [r le 2.0 or rn le 2.0] [
+        valid = false
+        = 0
+    ]
+    if [not valid] [
+        Position p = position r, x, y, z, phi, spin, outer, ingoing
+        last_x = p.x
+        last_y = p.y
+        last_z = p.z
+    ]
+    Position next = position rn, xn, yn, zn, end_phi, spin, outer, ingoing
+    # Chords shorter than half a cell per component have only one
+    # possible nearby wire per axis for these tube widths.
+    float dx = next.x sub last_x
+    float dy = next.y sub last_y
+    float dz = next.z sub last_z
+    float extent = m.max [m.fabs dz], [m.max [m.fabs dx], [m.fabs dy]]
+    if [extent lt 2.0] [
+        chord last_x, last_y, last_z, dx, dy, dz
+        last_x = next.x
+        last_y = next.y
+        last_z = next.z
+        valid = true
+        = 0
+    ]
+    int n = 1 add [[extent mul 0.5] as int]
+    float inv = 1.0 div m.to_float n
+    dx = dx mul inv
+    dy = dy mul inv
+    dz = dz mul inv
+    int i = 0
+    while [i lt n] [
+        chord last_x, last_y, last_z, dx, dy, dz
+        last_x = last_x add dx
+        last_y = last_y add dy
+        last_z = last_z add dz
+        i = i add 1
+    ]
+    last_x = next.x
+    last_y = next.y
+    last_z = next.z
+    valid = true
+    = 0
+]
+
+pub fn tint [int sky, float strength] int [
+    if [strength le 0.0] [ = sky ]
+    # A magnified wire can cover most of the sky near the endpoint.
+    # Reserve contrast for the scene when compositing the overlay.
+    if [overlay] [ strength = strength mul 0.48 ]
+    int value = [strength mul 255.0] as int
+    int r = m.clamp_int [[sky shr 16] add value mul 3 div 5], 0, 255
+    int g = m.clamp_int [[[sky shr 8] band 255] add value mul 4 div 5], 0, 255
+    int b = m.clamp_int [[sky band 255] add value], 0, 255
+    = [r shl 16] bor [g shl 8] bor b
+]

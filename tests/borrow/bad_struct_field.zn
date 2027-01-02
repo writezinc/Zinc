@@ -1,0 +1,11 @@
+# expect: cannot release 'p': it was stored
+struct Box [
+    ptr int data
+]
+fn main [] int [
+    ptr int p = sys.alloc 1
+    Box b = Box [p]
+    sys.free p
+    ptr int q = b.data
+    = q[0]
+]

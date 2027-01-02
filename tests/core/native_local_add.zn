@@ -1,0 +1,6 @@
+fn main [] int [
+    int left = 40
+    int right = 2
+    int total = left add right
+    = total
+]

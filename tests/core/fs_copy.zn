@@ -1,0 +1,25 @@
+fn main [] int [
+    str source = 'build/core-language/fs-copy-source.bin'
+    str copied = 'build/core-language/fs-copy-destination.bin'
+    fs.remove copied
+
+    bytes payload = bytes.alloc 4
+    if [bytes.set payload, 0, 65 eq 0] [ = 1 ]
+    if [bytes.set payload, 1, 0 eq 0] [ = 2 ]
+    if [bytes.set payload, 2, 66 eq 0] [ = 3 ]
+    if [bytes.set payload, 3, 255 eq 0] [ = 4 ]
+    if [fs.write_bytes source, payload eq 0] [ = 5 ]
+    if [not fs.copy source, source] [ = 10 ]
+    if [not fs.copy source, copied] [ = 6 ]
+
+    bytes actual = fs.read_bytes copied
+    if [not bytes.eq actual, payload] [ = 7 ]
+    if [fs.copy 'build/core-language/fs-copy-missing.bin', copied] [ = 8 ]
+    if [not bytes.eq actual, payload] [ = 9 ]
+
+    fs.remove source
+    fs.remove copied
+    bytes.free actual
+    bytes.free payload
+    = 0
+]

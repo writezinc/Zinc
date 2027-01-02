@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+    # Changes to the release tooling are built and tested, but not published.
+    branches:
+      - main
+    paths:
+      - '.github/workflows/release.yml'
+      - 'install.sh'
+      - 'install.ps1'
+      - 'tools/package-release.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Tag to release, for example v0.1.0
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # The oldest supported Ubuntu, so the binaries run on newer ones too.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make clang-15
+          # Ubuntu 22.04 defaults to Clang 14, which cannot read Zinc's IR.
+          echo /usr/lib/llvm-15/bin >>"$GITHUB_PATH"
+      - name: Build
+        run: |
+          chmod +x bootstrap/seed/zinc-linux-x86_64
+          make compiler formatter
+      - name: Package and check the installer
+        run: |
+          sh tools/package-release.sh dist
+          ZINC_HOME="$RUNNER_TEMP/zinc" ZINC_BIN_DIR="$RUNNER_TEMP/bin" \
+            ZINC_DOWNLOAD_URL="file://$PWD/dist" sh install.sh
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/bin/zinc" "$GITHUB_WORKSPACE/examples/hello.zn" -o hello
+          ./hello
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        id: msys
+        with:
+          msystem: CLANG64
+          update: true
+          pacboy: >-
+            clang:p lld:p llvm-tools:p
+      - name: Use CLANG64 from native Windows shells
+        run: Add-Content -Path $env:GITHUB_PATH -Value '${{ steps.msys.outputs.msys2-location }}\clang64\bin'
+      - name: Build
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap-windows.ps1
+      - name: Package and check the installer
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/package-release.ps1 dist
+          $env:ZINC_HOME = "$env:RUNNER_TEMP\zinc"
+          $env:ZINC_DOWNLOAD_URL = "$PWD\dist"
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          Copy-Item examples\hello.zn $env:RUNNER_TEMP
+          Set-Location $env:RUNNER_TEMP
+          & "$env:ZINC_HOME\toolchain\bin\zinc.cmd" hello.zn -o hello.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\hello.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  publish:
+    needs: [linux, windows]
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          gh release create "$VERSION" dist/* --target "$GITHUB_SHA" \
+            --title "Zinc $VERSION" --generate-notes

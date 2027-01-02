@@ -1,0 +1,79 @@
+# Locks and condition variables, for data that several threads use.
+#
+#   use 'std/sync' as sync
+#   ptr sync.Mutex lock = sync.mutex []
+#   sync.lock lock
+#   total = total add 1
+#   sync.unlock lock
+
+link 'zinc_thread'
+
+# sbc:new
+extern fn zinc_mutex_new [] ptr int
+# sbc:borrow
+extern fn zinc_mutex_lock [ptr int mutex] int
+# sbc:borrow
+extern fn zinc_mutex_unlock [ptr int mutex] int
+# sbc:free
+extern fn zinc_mutex_free [ptr int mutex] int
+# sbc:new
+extern fn zinc_cond_new [] ptr int
+# sbc:borrow
+extern fn zinc_cond_wait [ptr int cond, ptr int mutex] int
+# sbc:borrow
+extern fn zinc_cond_signal [ptr int cond] int
+# sbc:borrow
+extern fn zinc_cond_broadcast [ptr int cond] int
+# sbc:free
+extern fn zinc_cond_free [ptr int cond] int
+extern fn zinc_cpu_count [] int
+
+pub struct Mutex [
+    # sbc:own
+    ptr int handle
+]
+
+pub struct Cond [
+    # sbc:own
+    ptr int handle
+]
+
+pub fn mutex [] ptr Mutex [
+    ptr Mutex m = sys.alloc 1
+    ptr int handle = zinc_mutex_new []
+    if [handle eq null] [ sys.panic 'sync: cannot create a mutex' ]
+    m.handle = handle
+    = m
+]
+
+pub fn lock [ptr Mutex m] int [ = zinc_mutex_lock m.handle ]
+pub fn unlock [ptr Mutex m] int [ = zinc_mutex_unlock m.handle ]
+
+pub fn free [ptr Mutex m] int [
+    zinc_mutex_free m.handle
+    sys.free m
+    = 0
+]
+
+pub fn cond [] ptr Cond [
+    ptr Cond c = sys.alloc 1
+    ptr int handle = zinc_cond_new []
+    if [handle eq null] [ sys.panic 'sync: cannot create a condition' ]
+    c.handle = handle
+    = c
+]
+
+# Unlocks `m`, sleeps until signalled, and locks it again. Check what you are
+# waiting for in a while loop: a wake-up does not promise it.
+pub fn wait [ptr Cond c, ptr Mutex m] int [ = zinc_cond_wait c.handle, m.handle ]
+pub fn signal [ptr Cond c] int [ = zinc_cond_signal c.handle ]
+pub fn broadcast [ptr Cond c] int [ = zinc_cond_broadcast c.handle ]
+
+pub fn free_cond [ptr Cond c] int [
+    zinc_cond_free c.handle
+    sys.free c
+    = 0
+]
+
+# How many processors the machine has.
+pub fn cpu_count [] int [ = zinc_cpu_count [] ]

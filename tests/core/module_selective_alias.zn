@@ -1,0 +1,7 @@
+use './modules/selective.zn' as math only [add, Point]
+
+fn main [] int [
+    math.Point p = math.Point [math.add [7]]
+    if [p.x ne 12] [ = 1 ]
+    = 0
+]

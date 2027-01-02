@@ -1,0 +1,8 @@
+# `text` is a function here and a global in other.zn; `draw` is also a function
+# of the entry file. This file's own ones count.
+fn text [str a, str b] int [ = [str.len a] add [str.len b] ]
+fn draw [] int [ = 7 ]
+pub fn total [] int [
+    text 'ab', 'c'
+    = [text 'ab', 'c'] add draw []
+]

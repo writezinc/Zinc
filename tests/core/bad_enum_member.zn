@@ -1,0 +1,2 @@
+enum Mode [ Ready, Busy ]
+fn main [] int [ = Mode.Missing ]

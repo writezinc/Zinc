@@ -1,0 +1,15 @@
+fn main [] int [
+    ptr int initial = null
+    ptr int data = sys.realloc initial, 1
+    if [not data] [ = 1 ]
+    data[0] = 42
+    ptr int grown = sys.realloc data, 2
+    if [not grown] [
+        sys.free data
+        = 2
+    ]
+    int first = grown[0]
+    sys.free grown
+    if [first ne 42] [ = 3 ]
+    = 0
+]

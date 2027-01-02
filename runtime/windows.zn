@@ -1,0 +1,536 @@
+# Private PE runtime. Only integer and pointer calls cross the CRT boundary.
+extern fn _wmktemp [str template] str
+extern fn _wopen [str path, int flags, int mode] int
+extern fn memcpy [ptr char dest, ptr char src, int n] ptr char
+extern fn _wfopen [str path, str mode] str
+extern fn fclose [str file] int
+extern fn _fseeki64 [str file, int zero, int origin] int
+extern fn _fileno [str file] int
+extern fn _telli64 [int fd] int
+extern fn fread [ptr char dest, int width, int count, str file] int
+extern fn fwrite [ptr char data, int width, int count, str file] int
+extern fn _wgetcwd [ptr char dest, int size] str
+extern fn _wfindfirst64 [str pattern, ptr char entry] str
+extern fn _wfindnext64 [str handle, ptr char entry] int
+extern fn _findclose [str handle] int
+extern fn _errno [] ptr int
+extern fn _wspawnvp [int mode, str file, ptr str args] str
+extern fn _cwait [ptr int status, str handle, int action] int
+
+extern fn _wremove [str path] int
+extern fn _wmkdir [str path] int
+extern fn _wrmdir [str path] int
+extern fn _wchdir [str path] int
+extern fn _waccess [str path, int mode] int
+
+link 'kernel32.dll'
+extern fn MultiByteToWideChar [int page, int flags, str text, int n, str dest, int capacity] int
+extern fn WideCharToMultiByte [int page, int flags, str text, int n, ptr char dest, int capacity, str fallback, str replaced] int
+extern fn MoveFileExW [str source, str target, int flags] int
+
+# UTF-16 buffers are opaque pointers. Never use Zinc string operations
+# on them. CP_UTF8 with MB_ERR_INVALID_CHARS rejects malformed input.
+fn wide [str text] str [
+    if [not text] [ = null ]
+    int n = str.len text
+    if [n ge 32768 mul 4] [ = null ]
+    int count = MultiByteToWideChar 65001, 8, text, [0 sub 1], null, 0
+    if [count le 0 or count gt 32768] [ = null ]
+    ptr char memory = sys.alloc count
+    if [not memory] [ = null ]
+    str result = memory as str
+    if [MultiByteToWideChar 65001, 8, text, [0 sub 1], result, count ne count] [
+        sys.free memory
+        = null
+    ]
+    = result
+]
+
+fn utf8 [str source, bytes dest] int [
+    int count = WideCharToMultiByte 65001, 128, source, [0 sub 1], [bytes.ptr dest], [bytes.len dest], null, null
+    = count sub 1
+]
+
+fn open_file [str path, str mode] str [
+    str name = wide path
+    str flags = wide mode
+    str file = null
+    if [name and flags] [ file = _wfopen name, flags ]
+    sys.free flags
+    sys.free name
+    = file
+]
+
+fn rename_path [str source, str target] int [
+    str a = wide source
+    str b = wide target
+    int ok = 0
+    if [a and b] [ ok = MoveFileExW a, b, 1 ]
+    sys.free a
+    sys.free b
+    = ok ne 0
+]
+
+fn exists [str path] int [
+    str name = wide path
+    if [not name] [ = 0 ]
+    int ok = _waccess name, 0 eq 0
+    sys.free name
+    = ok
+]
+
+fn make_dir [str path] int [
+    str name = wide path
+    if [not name] [ = 0 ]
+    int ok = _wmkdir name eq 0
+    sys.free name
+    = ok
+]
+
+fn remove_dir [str path] int [
+    str name = wide path
+    if [not name] [ = 0 ]
+    int ok = _wrmdir name eq 0
+    sys.free name
+    = ok
+]
+
+fn change_dir [str path] int [
+    str name = wide path
+    if [not name] [ = 0 ]
+    int ok = _wchdir name eq 0
+    sys.free name
+    = ok
+]
+
+fn remove_path [str path] int [
+    str name = wide path
+    if [not name] [ = 0 ]
+    int ok = _wremove name eq 0
+    if [not ok] [ ok = _wrmdir name eq 0 ]
+    sys.free name
+    = ok
+]
+
+
+fn unlink_file [str path] int [
+    str name = wide path
+    if [not name] [ = 0 sub 1 ]
+    int rc = _wremove name
+    sys.free name
+    = rc
+]
+
+# The compiler owns a mutable UTF-8 template ending in XXXXXX. Only the
+# ASCII suffix changes. Require an exact round trip before exclusive create.
+fn create_temp [str template] int [
+    str name = wide template
+    if [not name] [ = 0 sub 1 ]
+    int fd = 0 sub 1
+    if [_wmktemp name] [
+        int capacity = [str.len template] add 1
+        int count = WideCharToMultiByte 65001, 128, name, [0 sub 1], [template as ptr char], capacity, null, null
+        if [count eq capacity] [
+            # _O_BINARY | _O_CREAT | _O_EXCL | _O_RDWR, _S_IREAD | _S_IWRITE
+            fd = _wopen name, 34050, 384
+        ]
+    ]
+    sys.free name
+    = fd
+]
+
+fn read_bytes [str path] bytes [
+    if [not path] [ = null ]
+    str file = open_file path, 'rb'
+    if [not file] [ = null ]
+    bytes data = null
+    if [_fseeki64 file, 0, 2 eq 0] [
+        # The bridge rejects positions above INT_MAX before narrowing.
+        int n = _telli64 [_fileno file]
+        if [n ge 0 and _fseeki64 file, 0, 0 eq 0] [
+            data = bytes.alloc n
+            if [data and n] [
+                if [fread [bytes.ptr data], 1, n, file ne n] [
+                    bytes.free data
+                    data = null
+                ]
+            ]
+        ]
+    ]
+    if [fclose file ne 0] [
+        bytes.free data
+        = null
+    ]
+    = data
+]
+
+fn read_text [str path] str [
+    bytes data = read_bytes path
+    if [not data] [ = null ]
+    str text = bytes.to_str data
+    bytes.free data
+    = text
+]
+
+fn write_file [str path, ptr char data, int n] int [
+    if [not path or not data or n lt 0] [ = 0 ]
+    str file = open_file path, 'wb'
+    if [not file] [ = 0 ]
+    int written = 0
+    if [n] [ written = fwrite data, 1, n, file ]
+    int closed = fclose file
+    = written eq n and closed eq 0
+]
+
+fn write_bytes [str path, bytes data] int [
+    = write_file path, [bytes.ptr data], [bytes.len data]
+]
+
+fn write_text [str path, str data] int [
+    = write_file path, [data as ptr char], [str.len data]
+]
+
+fn copy_file [str source, str target] int [
+    bytes data = read_bytes source
+    if [not data] [ = 0 ]
+    int ok = write_bytes target, data
+    bytes.free data
+    = ok
+]
+
+fn cwd [] str [
+    bytes space = bytes.alloc 65536
+    bytes text = bytes.alloc 131072
+    str result = null
+    if [space and text] [
+        str current = _wgetcwd [bytes.ptr space], 32768
+        if [current] [
+            int n = utf8 current, text
+            if [n ge 0] [ result = str.slice [[bytes.ptr text] as str], 0, n ]
+        ]
+    ]
+    bytes.free text
+    bytes.free space
+    = result
+]
+
+fn separator [int c] int [ = c eq 47 or c eq 92 ]
+
+fn join [str a, str b] str [
+    int n = str.len a
+    int m = str.len b
+    if [not n or not m] [ = str.concat a, b ]
+    int left = separator str.at a, [n sub 1]
+    int right = separator str.at b, 0
+    if [left and right] [
+        str tail = str.slice b, 1, m
+        if [not tail] [ = null ]
+        str out = str.concat a, tail
+        sys.free tail
+        = out
+    ]
+    if [left or right] [ = str.concat a, b ]
+    str prefix = str.concat a, '/'
+    if [not prefix] [ = null ]
+    str out = str.concat prefix, b
+    sys.free prefix
+    = out
+]
+
+fn normalize [str path] str [
+    bytes data = bytes.from_str path
+    if [not data] [ = null ]
+    int i = 0
+    int n = 0
+    bool previous = false
+    while [i lt bytes.len data] [
+        int c = bytes.at data, i
+        i = i add 1
+        if [separator c] [
+            # Keep the leading pair of separators in a UNC path.
+            if [previous and i ne 2] [ continue ]
+            previous = true
+            c = 47
+        ] else [ previous = false ]
+        bytes.set data, n, c
+        n = n add 1
+    ]
+    if [n lt bytes.len data] [ bytes.set data, n, 0 ]
+    str result = bytes.to_str data
+    bytes.free data
+    = result
+]
+
+# Return the length of the portion dirname must never strip.
+# Drive-relative C:file and drive-absolute C:/file have different roots.
+fn root_length [str path, int n] int [
+    if [not n] [ = 0 ]
+    int first = str.at path, 0
+    bool letter = [first ge 65 and first le 90] or [first ge 97 and first le 122]
+    if [letter and str.at path, 1 eq 58] [
+        if [separator str.at path, 2] [ = 3 ]
+        = 2
+    ]
+    if [not separator first] [ = 0 ]
+    if [not separator str.at path, 1] [ = 1 ]
+    # A UNC root includes both the server and the share.
+    int i = 2
+    int parts = 0
+    while [parts lt 2] [
+        while [i lt n and separator str.at path, i] [ i = i add 1 ]
+        if [i eq n] [ = 2 ]
+        while [i lt n and not separator str.at path, i] [ i = i add 1 ]
+        parts = parts add 1
+    ]
+    = i
+]
+
+fn part [str path, bool directory] str [
+    int n = str.len path
+    int root = root_length path, n
+    while [n gt root and separator str.at path, [n sub 1]] [ n = n sub 1 ]
+    int i = n
+    while [i gt root and not separator str.at path, [i sub 1]] [ i = i sub 1 ]
+    if [directory] [
+        while [i gt root and separator str.at path, [i sub 1]] [ i = i sub 1 ]
+        = str.slice path, 0, i
+    ]
+    = str.slice path, i, n
+]
+
+fn basename [str path] str [ = part path, false ]
+fn dirname [str path] str [ = part path, true ]
+
+fn extension [str path] str [
+    str base = basename path
+    if [not base] [ = null ]
+    int n = str.len base
+    int i = n
+    while [i gt 1] [
+        i = i sub 1
+        if [str.at base, i eq 46] [ break ]
+    ]
+    if [i le 0 or str.at base, i ne 46] [ i = n ]
+    str result = str.slice base, i, n
+    sys.free base
+    = result
+]
+
+# _wfinddata64_t has a 40-byte prefix followed by 260 UTF-16 units.
+fn list_files [str path] str [
+    if [not path or not str.len path] [ = null ]
+    str pattern = join path, '*'
+    str search = wide pattern
+    sys.free pattern
+    if [not search] [ = null ]
+    bytes record = bytes.alloc 560
+    bytes name = bytes.alloc 1040
+    str handle = null
+    if [record and name] [ handle = _wfindfirst64 search, [bytes.ptr record] ]
+    sys.free search
+    if [not handle] [
+        bytes.free record
+        bytes.free name
+        = null
+    ]
+    int capacity = 2048
+    int used = 0
+    bytes output = bytes.alloc capacity
+    bool ok = true
+    while [output] [
+        bytes field = bytes.slice record, 40, 560
+        if [not field] [
+            ok = false
+            break
+        ]
+        int width = utf8 [[bytes.ptr field] as str], name
+        bytes.free field
+        if [width lt 0] [
+            ok = false
+            break
+        ]
+        bool dot = bytes.at name, 0 eq 46
+        if [not [dot and [width eq 1 or [width eq 2 and bytes.at name, 1 eq 46]]]] [
+            # Reserve room for the newline and NUL with geometric growth.
+            if [used gt [2147483645 sub width]] [
+                ok = false
+                break
+            ]
+            if [used add width add 2 gt capacity] [
+                if [capacity gt 1073741823] [ capacity = 2147483647 ]
+                else [ capacity = capacity mul 2 ]
+                bytes grown = bytes.alloc capacity
+                if [not grown] [
+                    ok = false
+                    break
+                ]
+                memcpy [bytes.ptr grown], [bytes.ptr output], used
+                bytes.free output
+                output = grown
+            ]
+            int i = 0
+            while [i lt width] [
+                bytes.set output, used, [bytes.at name, i]
+                used = used add 1
+                i = i add 1
+            ]
+            bytes.set output, used, 10
+            used = used add 1
+        ]
+        if [_wfindnext64 handle, [bytes.ptr record] ne 0] [
+            ptr int err = _errno []
+            if [err[0] ne 2] [ ok = false ]
+            break
+        ]
+    ]
+    if [_findclose handle ne 0] [ ok = false ]
+    bytes.free record
+    bytes.free name
+    str result = null
+    if [ok and output] [ result = str.slice [[bytes.ptr output] as str], 0, used ]
+    bytes.free output
+    = result
+]
+
+# _wspawnvp joins argv with spaces. Escape runs of backslashes only
+# before a quote or the closing delimiter.
+fn quote_arg [str arg] str [
+    str quoted = quote_utf8 arg
+    if [not quoted] [ = null ]
+    str result = wide quoted
+    sys.free quoted
+    = result
+]
+
+fn quote_utf8 [str arg] str [
+    int n = str.len arg
+    int i = 0
+    while [i lt n] [
+        int c = str.at arg, i
+        if [c eq 32 or c eq 9 or c eq 34] [ break ]
+        i = i add 1
+    ]
+    if [i eq n and n] [ = str.slice arg, 0, n ]
+    bytes buf = bytes.alloc [n mul 2 add 2]
+    if [not buf] [ = null ]
+    bytes.set buf, 0, 34
+    int pos = 1
+    int slashes = 0
+    i = 0
+    while [i le n] [
+        int c = 34
+        if [i lt n] [ c = str.at arg, i ]
+        if [c eq 34] [
+            if [i lt n] [ slashes = slashes add 1 ]
+            while [slashes] [
+                bytes.set buf, pos, 92
+                pos = pos add 1
+                slashes = slashes sub 1
+            ]
+        ]
+        bytes.set buf, pos, c
+        pos = pos add 1
+        if [c eq 92] [ slashes = slashes add 1 ] else [ slashes = 0 ]
+        i = i add 1
+    ]
+    str result = bytes.to_str buf
+    bytes.free buf
+    = result
+]
+
+struct WinChild [
+    str handle
+    ptr int status
+    int token
+    ptr WinChild next
+]
+
+ptr WinChild children = null
+int next_child = 1
+
+fn spawn_child [str program, str args] int [
+    int n = str.len args
+    if [not str.len program or str.len program gt 32767 or n gt 32767] [ = 0 sub 1 ]
+    int slots = 3
+    int i = 0
+    while [i lt n] [
+        if [str.at args, i eq 10] [ slots = slots add 1 ]
+        i = i add 1
+    ]
+    ptr str argv = sys.alloc slots
+    if [not argv] [ = 0 sub 1 ]
+    argv[0] = quote_arg program
+    int start = 0
+    int count = 1
+    i = 0
+    while [i le n] [
+        if [i eq n or str.at args, i eq 10] [
+            if [i gt start] [
+                str arg = str.slice args, start, i
+                if [not arg] [ break ]
+                argv[count] = quote_arg arg
+                sys.free arg
+                if [not argv[count]] [ break ]
+                count = count add 1
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    argv[count] = null
+    ptr WinChild child = sys.alloc 1
+    ptr int status = sys.alloc 1
+    str handle = null
+    str executable = wide program
+    if [i gt n and argv[0] and child and status and executable] [ handle = _wspawnvp 1, executable, argv ]
+    sys.free executable
+    while [count] [
+        count = count sub 1
+        sys.free argv[count]
+    ]
+    sys.free argv
+    if [not handle] [
+        sys.free child
+        sys.free status
+        = 0 sub 1
+    ]
+    # Keep full-width handles private and avoid reusing a live token.
+    while [true] [
+        child.token = next_child
+        if [next_child eq 2147483647] [ next_child = 1 ] else [ next_child = next_child add 1 ]
+        ptr WinChild cursor = children
+        while [cursor] [
+            if [cursor.token eq child.token] [ break ]
+            cursor = cursor.next
+        ]
+        if [not cursor] [ break ]
+    ]
+    child.handle = handle
+    child.status = status
+    child.next = children
+    children = child
+    = child.token
+]
+
+fn wait_child [int token] int [
+    ptr WinChild previous = null
+    ptr WinChild child = children
+    while [child] [
+        if [child.token eq token] [ break ]
+        previous = child
+        child = child.next
+    ]
+    if [not child] [ = 0 sub 1 ]
+    if [previous] [ previous.next = child.next ] else [ children = child.next ]
+    ptr int status = child.status
+    int result = _cwait status, child.handle, 0
+    int code = status[0]
+    sys.free status
+    sys.free child
+    if [result eq [0 sub 1]] [ = 0 sub 1 ]
+    = code
+]
+
+fn execute [str program, str args] int [
+    = wait_child spawn_child program, args
+]

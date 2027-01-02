@@ -1,0 +1,6 @@
+fn pick [int x] int [
+    if [x gt 0] [ = 1 ]
+]
+fn main [] int [
+    = pick 1
+]

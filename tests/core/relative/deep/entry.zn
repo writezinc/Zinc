@@ -1,0 +1,6 @@
+use '../../modules/math.zn'
+
+fn main [] int [
+    if [imported_value [] ne 21] [ = 1 ]
+    = 0
+]

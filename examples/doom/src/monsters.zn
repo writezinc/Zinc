@@ -1,0 +1,311 @@
+# How monsters notice, chase and attack.
+use './num.zn' as num
+use './level.zn' as level
+use './things.zn' as th
+use './move.zn' as move
+use './combat.zn' as combat
+use './world.zn' as world
+
+# Eight compass directions, 8 for none.
+arr float 8 dir_x = [1.0, 0.7071, 0.0, 0.0, 0.0, 0.0, 0.0, 0.7071]
+arr float 8 dir_y = [0.0, 0.7071, 1.0, 0.7071, 0.0, 0.0, 0.0, 0.0]
+
+pub fn setup [] int [
+    # The negative entries.
+    dir_x[3] = 0.0 sub 0.7071
+    dir_x[4] = 0.0 sub 1.0
+    dir_x[5] = 0.0 sub 0.7071
+    dir_y[5] = 0.0 sub 0.7071
+    dir_y[6] = 0.0 sub 1.0
+    dir_y[7] = 0.0 sub 0.7071
+    = 0
+]
+
+fn alive [int t] int [
+    if [t gt 0 and th.all[t].kind ge 0 and th.all[t].health gt 0 and th.all[t].shootable] [ = 1 ]
+    = 0
+]
+
+# Look for the player; behind the monster's back only noise or closeness gives them away.
+fn notice [int t, int all_round] int [
+    int p = th.player
+    if [not alive p] [ = 0 ]
+    float d = combat.distance t, p
+    if [not all_round and d gt 64.0] [
+        if [num.abs [num.turn [combat.angle_to t, p], th.all[t].angle] gt num.pi div 2.0] [ = 0 ]
+    ]
+    if [not move.thing_sees t, p] [ = 0 ]
+    th.all[t].target = p
+    = 1
+]
+
+pub fn look [int t] int [
+    int found = 0
+    th.all[t].grudge = 0
+    if [level.sectors[th.all[t].sector].heard and alive th.player and not th.ghost] [
+        th.all[t].target = th.player
+        found = 1
+        if [th.all[t].deaf and not move.thing_sees t, th.player] [ found = 0 ]
+    ]
+    if [not found] [ found = notice t, 0 ]
+    if [not found] [ = 0 ]
+    th.sound t, th.kinds[th.all[t].kind].see_sound
+    th.set_state t, th.s_walk
+    = 1
+]
+
+fn step [int t] int [
+    int d = th.all[t].dir
+    if [d ge 8] [ = 0 ]
+    int k = th.all[t].kind
+    float speed = th.kinds[k].speed
+    float x = th.all[t].x add dir_x[d] mul speed
+    float y = th.all[t].y add dir_y[d] mul speed
+    if [move.try_move t, x, y] [
+        if [not th.kinds[k].flies] [ th.all[t].z = th.all[t].floor ]
+        = 1
+    ]
+    # Flyers rise or sink to get past a ledge.
+    if [th.kinds[k].flies and move.fits_higher] [
+        if [th.all[t].z lt move.at_floor] [ th.all[t].z = th.all[t].z add 4.0 ]
+        else [ th.all[t].z = th.all[t].z sub 4.0 ]
+        = 1
+    ]
+    if [move.near_count eq 0] [ = 0 ]
+    # Try any door in the way. Opening one changes what is near, so keep the list first.
+    int opened = 0
+    int i = 0
+    while [i lt move.near_count] [
+        if [world.press_line move.near_lines[i], t] [ opened = 1 ]
+        i = i add 1
+    ]
+    if [opened] [ th.all[t].dir = 8 ]
+    = opened
+]
+
+fn try_dir [int t, int d] int [
+    th.all[t].dir = d
+    if [not step t] [ = 0 ]
+    th.all[t].moves = num.rnd [] band 15
+    = 1
+]
+
+# Pick a way towards the target, avoiding an about-turn unless nothing else works.
+fn choose_dir [int t] int [
+    int old = th.all[t].dir
+    int back = 8
+    if [old lt 8] [ back = [old add 4] band 7 ]
+    int e = th.all[t].target
+    float dx = th.all[e].x sub th.all[t].x
+    float dy = th.all[e].y sub th.all[t].y
+    int d1 = 8
+    int d2 = 8
+    if [dx gt 10.0] [ d1 = 0 ]
+    if [dx lt 0.0 sub 10.0] [ d1 = 4 ]
+    if [dy gt 10.0] [ d2 = 2 ]
+    if [dy lt 0.0 sub 10.0] [ d2 = 6 ]
+    if [d1 lt 8 and d2 lt 8] [
+        int diagonal = 1
+        if [d1 eq 4 and d2 eq 2] [ diagonal = 3 ]
+        if [d1 eq 4 and d2 eq 6] [ diagonal = 5 ]
+        if [d1 eq 0 and d2 eq 6] [ diagonal = 7 ]
+        if [diagonal ne back and try_dir t, diagonal] [ = 1 ]
+    ]
+    if [num.rnd [] gt 200 or num.abs dy gt num.abs dx] [
+        int swap = d1
+        d1 = d2
+        d2 = swap
+    ]
+    if [d1 lt 8 and d1 ne back and try_dir t, d1] [ = 1 ]
+    if [d2 lt 8 and d2 ne back and try_dir t, d2] [ = 1 ]
+    if [old lt 8 and try_dir t, old] [ = 1 ]
+    int i = 0
+    int up = num.rnd [] band 1
+    while [i lt 8] [
+        int d = i
+        if [up] [ d = 7 sub i ]
+        if [d ne back and try_dir t, d] [ = 1 ]
+        i = i add 1
+    ]
+    if [back lt 8 and try_dir t, back] [ = 1 ]
+    th.all[t].dir = 8
+    = 0
+]
+
+fn in_reach [int t] int [
+    int e = th.all[t].target
+    if [combat.distance t, e ge 44.0 add th.all[e].radius] [ = 0 ]
+    = move.thing_sees t, e
+]
+
+# Chance of a ranged attack, falling with distance.
+fn wants_to_shoot [int t] int [
+    int e = th.all[t].target
+    if [th.all[t].just_hit] [
+        th.all[t].just_hit = 0
+        = move.thing_sees t, e
+    ]
+    if [th.all[t].wait gt 0] [ = 0 ]
+    int how = th.kinds[th.all[t].kind].attack
+    int id = th.kinds[th.all[t].kind].id
+    float d = combat.distance t, e sub 64.0
+    if [how eq th.by_bullet or how eq th.by_flames or how eq th.by_plasma or how eq th.by_curse or how eq th.by_souls] [ d = d sub 128.0 ]
+    if [how eq th.by_curse and d gt 832.0] [ = 0 ]
+    if [how eq th.by_fist] [
+        if [d lt 132.0] [ = 0 ]
+        d = d div 2.0
+    ]
+    if [id eq 16 or id eq 7 or id eq 3006] [ d = d div 2.0 ]
+    float most = 200.0
+    if [id eq 16] [ most = 160.0 ]
+    if [d gt most] [ d = most ]
+    if [num.rnd [] lt [d as int]] [ = 0 ]
+    = move.thing_sees t, e
+]
+
+pub fn chase [int t] int [
+    int k = th.all[t].kind
+    int e = th.all[t].target
+    if [th.all[t].wait gt 0] [ th.all[t].wait = th.all[t].wait sub 1 ]
+    if [th.all[t].grudge gt 0] [ th.all[t].grudge = th.all[t].grudge sub 1 ]
+    if [not alive e] [
+        th.all[t].target = 0
+        if [notice t, 1] [ = 0 ]
+        th.set_state t, th.s_idle
+        = 0
+    ]
+    if [th.all[t].dir lt 8] [
+        float want = th.all[t].dir mul num.pi div 4.0
+        float off = num.turn want, th.all[t].angle
+        if [num.abs off lt 0.8] [ th.all[t].angle = want ]
+        else [
+            if [off gt 0.0] [ th.all[t].angle = th.all[t].angle add num.pi div 4.0 ]
+            else [ th.all[t].angle = th.all[t].angle sub num.pi div 4.0 ]
+        ]
+    ]
+    # No two attacks in a row, except in nightmares.
+    if [th.all[t].just_shot] [
+        th.all[t].just_shot = 0
+        if [th.skill ne 5] [
+            choose_dir t
+            = 0
+        ]
+    ]
+    int how = th.kinds[k].attack
+    int close = 0
+    if [how eq th.by_imp or how eq th.by_bite or how eq th.by_caco or how eq th.by_baron or how eq th.by_fist] [ close = in_reach t ]
+    if [close] [
+        if [how eq th.by_bite] [ th.sound t, 'DSSGTATK' ]
+        th.set_state t, th.s_attack
+        = 0
+    ]
+    if [how ne th.by_bite and how ne 0] [
+        if [th.skill eq 5 or th.all[t].moves eq 0] [
+            if [wants_to_shoot t] [
+                if [how eq th.by_curse] [ th.sound t, 'DSVILATK' ]
+                th.set_state t, th.s_attack
+                th.all[t].just_shot = 1
+                = 0
+            ]
+        ]
+    ]
+    th.all[t].moves = th.all[t].moves sub 1
+    if [th.all[t].moves lt 0 or not step t] [ choose_dir t ]
+    if [num.rnd [] lt 3] [
+        str idle = 'DSBGACT'
+        if [th.kinds[k].attack eq th.by_bullet] [ idle = 'DSPOSACT' ]
+        if [th.kinds[k].mass ge 400] [ idle = 'DSDMACT' ]
+        th.sound t, idle
+    ]
+    = 0
+]
+
+fn dice [int sides, int each] int [ = [num.rnd [] mod sides add 1] mul each ]
+
+fn face [int t] int [
+    int e = th.all[t].target
+    if [not e] [ = 0 ]
+    th.all[t].angle = combat.angle_to t, e
+    if [e eq th.player and th.invisible gt 0] [ th.all[t].angle = th.all[t].angle add num.spread [] mul 0.003 ]
+    if [th.kinds[th.all[e].kind].shadow] [ th.all[t].angle = th.all[t].angle add num.spread [] mul 0.003 ]
+    = 0
+]
+
+# One step of an attack; the kind's `fire` bits say which steps strike.
+pub fn attack [int t, int at] int [
+    int k = th.all[t].kind
+    int e = th.all[t].target
+    if [not alive e] [ = 0 ]
+    if [not th.all[t].charging] [ face t ]
+    if [[[th.kinds[k].fire shr at] band 1] eq 0] [ = 0 ]
+    int how = th.kinds[k].attack
+
+    if [how eq th.by_bullet or how eq th.by_shells] [
+        th.sound t, th.kinds[k].hit_sound
+        float slope = move.aim t, th.all[t].angle, 2048.0
+        int i = 0
+        while [i lt th.kinds[k].damage] [
+            combat.bullet t, [th.all[t].angle add num.spread [] mul 0.00153], slope, 2048.0, [dice 5, 3]
+            i = i add 1
+        ]
+        = 0
+    ]
+    if [how eq th.by_charge] [
+        combat.charge t
+        = 0
+    ]
+    if [how eq th.by_imp or how eq th.by_bite or how eq th.by_caco or how eq th.by_baron or how eq th.by_fist] [
+        if [in_reach t] [
+            int damage = dice 8, 3
+            if [how eq th.by_bite] [ damage = dice 10, 4 ]
+            if [how eq th.by_caco] [ damage = dice 6, 10 ]
+            if [how eq th.by_baron] [ damage = dice 8, 10 ]
+            if [how eq th.by_fist] [ damage = dice 10, 6 ]
+            if [how ne th.by_bite] [ th.sound t, 'DSCLAW' ]
+            combat.hurt e, t, t, damage
+            = 0
+        ]
+    ]
+    if [how eq th.by_imp] [ combat.throw t, e, th.m_imp, 0.0 ]
+    if [how eq th.by_caco] [ combat.throw t, e, th.m_caco, 0.0 ]
+    if [how eq th.by_baron] [ combat.throw t, e, th.m_baron, 0.0 ]
+    if [how eq th.by_rocket] [ combat.throw t, e, th.m_rocket, 0.0 ]
+    if [how eq th.by_plasma] [ combat.throw t, e, th.m_arach, 0.0 ]
+    if [how eq th.by_fist] [ combat.throw t, e, th.m_tracer, 0.0 ]
+    if [how eq th.by_flames] [
+        combat.throw t, e, th.m_flame, 0.0
+        float side = 0.196
+        if [at band 2] [ side = 0.0 sub 0.196 ]
+        combat.throw t, e, th.m_flame, side
+    ]
+    if [how eq th.by_souls] [ combat.soul t, th.all[t].angle ]
+    if [how eq th.by_curse and move.thing_sees t, e] [
+        th.sound t, 'DSBAREXP'
+        combat.hurt e, t, t, 20
+        combat.blast e, t, 70
+        combat.hurt e, 0, t, 50
+        th.all[e].vz = 10.0
+    ]
+    = 0
+]
+
+# A revenant's rocket bends towards its target.
+pub fn home [int m] int [
+    int owner = th.all[m].target
+    if [owner le 0 or not alive owner] [ = 0 ]
+    int e = th.all[owner].target
+    if [not alive e] [ = 0 ]
+    float off = num.turn [combat.angle_to m, e], th.all[m].angle
+    float most = 0.074
+    if [off gt most] [ off = most ]
+    if [off lt 0.0 sub most] [ off = 0.0 sub most ]
+    float a = th.all[m].angle add off
+    th.all[m].angle = a
+    th.all[m].vx = num.cos a mul 10.0
+    th.all[m].vy = num.sin a mul 10.0
+    float time = num.max 1.0, [combat.distance m, e div 10.0]
+    float want = [th.all[e].z add 40.0 sub th.all[m].z] div time
+    if [want lt th.all[m].vz] [ th.all[m].vz = th.all[m].vz sub 0.125 ]
+    else [ th.all[m].vz = th.all[m].vz add 0.125 ]
+    = 0
+]

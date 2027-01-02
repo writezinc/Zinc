@@ -1,0 +1,9 @@
+use 'zinc-numbers' as numbers
+
+fn main [] int [
+    if [numbers.abs 0 sub 12 ne 12] [ = 1 ]
+    if [numbers.max 8, 3 ne 8] [ = 2 ]
+    if [numbers.clamp 15, 0, 10 ne 10] [ = 3 ]
+    if [numbers.clamp 4, 0, 10 ne 4] [ = 4 ]
+    = 0
+]

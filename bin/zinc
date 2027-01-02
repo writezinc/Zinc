@@ -1,0 +1,113 @@
+#!/bin/sh
+set -eu
+
+case $0 in
+  */*) HERE=${0%/*} ;;
+  *) HERE=. ;;
+esac
+# An absolute path needs no subshell to resolve.
+case $HERE in
+  /*/bin) ROOT=${HERE%/bin} ;;
+  *) ROOT=$(CDPATH= cd -- "$HERE/.." && pwd) ;;
+esac
+NATIVE_DRIVER="$ROOT/build/zinc-driver"
+SEED="$ROOT/bootstrap/seed/zinc-linux-x86_64"
+export ZINC_ROOT="$ROOT"
+if [ "${ZINC_NATIVE_HOST:-}" = dynamic ]; then
+  NATIVE_DRIVER="$ROOT/build/zinc-driver-dynamic"
+  if [ ! -x "$NATIVE_DRIVER" ]; then
+    echo 'Dynamic driver missing. Run make native-selfhost-dynamic.' >&2
+    exit 2
+  fi
+elif [ "${ZINC_NATIVE_HOST:-}" = 1 ]; then
+  NATIVE_DRIVER="$ROOT/build/zinc-driver-native"
+  if [ ! -x "$NATIVE_DRIVER" ]; then
+    echo 'Native driver missing. Run make native-selfhost.' >&2
+    exit 2
+  fi
+fi
+
+if [ "${1:-}" = lsp ]; then
+  shift
+  if ! command -v node >/dev/null 2>&1; then
+    echo 'zinc lsp needs Node.js 18 or newer on PATH' >&2
+    exit 2
+  fi
+  exec node "$ROOT/editors/vscode/server/server.cjs" "$@"
+fi
+
+if [ "${1:-}" = fmt ]; then
+  shift
+  if [ ! -x "$ROOT/build/zinc-fmt" ]; then
+    echo 'zinc fmt is not built yet; run: make formatter' >&2
+    exit 2
+  fi
+  exec "$ROOT/build/zinc-fmt" "$@"
+fi
+
+if [ -x "$NATIVE_DRIVER" ]; then
+  if [ "$#" -gt 0 ]; then
+    case "$1" in
+      help|-h|--help|version|--version|check|init|install|add|remove|tree|clean|build|run) exec "$NATIVE_DRIVER" "$@" ;;
+    esac
+    # The driver runs from $ROOT, so make the input and output paths absolute
+    # relative to the caller's directory.
+    count=$#
+    expect_path=1
+    expect_value=0
+    previous=
+    has_output=0
+    extension=
+    while [ "$count" -gt 0 ]; do
+      arg=$1
+      shift
+      count=$((count - 1))
+      if [ "$expect_value" = 1 ]; then
+        expect_value=0
+        if [ "$previous" = --backend ] && [ "$arg" = native-object ]; then
+          extension=.o
+        elif [ "$previous" = --backend ] && [ "$arg" = native-windows ]; then
+          extension=.exe
+        fi
+      elif [ "$expect_path" = 1 ]; then
+        case "$arg" in
+          /*) ;;
+          *) arg="$PWD/$arg" ;;
+        esac
+        expect_path=0
+      else
+        case "$arg" in
+          --backend|--scg-batch-size|--link-arg|--borrow) expect_value=1 ;;
+          -o|--emit-llvm|--emit-wasm-object) expect_path=1 has_output=1 ;;
+          --depfile) expect_path=1 ;;
+          --wasi) extension=.wasm ;;
+        esac
+      fi
+      previous=$arg
+      set -- "$@" "$arg"
+    done
+    # Without -o the program goes into the caller's folder, which the driver
+    # cannot know once it runs from $ROOT.
+    if [ "$has_output" = 0 ]; then
+      name=${1##*/}
+      output="$PWD/${name%.zn}$extension"
+      if [ "$output" = "$1" ]; then
+        echo "error: give -o: the program would replace its source: $1" >&2
+        exit 2
+      fi
+      set -- "$@" -o "$output"
+    fi
+  fi
+  cd "$ROOT"
+  exec "$NATIVE_DRIVER" "$@"
+fi
+
+if [ -x "$SEED" ]; then
+  echo 'Zinc native driver is not built yet.' >&2
+  echo 'Bootstrap the Zinc-native builder/driver from the trusted seed.' >&2
+  exit 2
+fi
+
+echo 'Zinc native driver is unavailable.' >&2
+echo 'A trusted Zinc seed is required; shell/Python recovery is disabled.' >&2
+exit 2

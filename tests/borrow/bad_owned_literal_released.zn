@@ -1,0 +1,19 @@
+# expect: use after free
+struct Pair [
+    # sbc:own
+    str left
+    # sbc:own
+    str right
+    int n
+]
+fn drop [str s] int [
+    sys.free s
+    = 0
+]
+fn main [] int [
+    ptr Pair p = sys.alloc 1
+    str a = str.slice 'left', 0, 4
+    p[0] = Pair [a, null, drop a]
+    io.print p.left
+    = 0
+]

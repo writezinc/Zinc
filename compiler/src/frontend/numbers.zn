@@ -1,0 +1,203 @@
+# long, a 64-bit int, and f32, a 32-bit float.
+#
+# Their operations are written as calls to built-in names, such as
+# `zinc.long.add` and `zinc.f32.mul`: every pass already carries a call's
+# operands along without assuming what it does, and the backend writes each one
+# as an instruction or two.
+
+fn is_wide [str typ] bool [ = str.eq typ, 'long' or str.eq typ, 'f32' ]
+
+fn is_number_type [str typ] bool [
+    = str.eq typ, 'int' or str.eq typ, 'char' or str.eq typ, 'float' or is_wide typ
+]
+
+fn is_wide_intrinsic [str name] bool [
+    = str.starts name, 'zinc.long.' or str.starts name, 'zinc.f32.'
+]
+
+# The operation behind `float.bits`, `f32.from_bits` and their like, which take
+# a number's bits as another type. Other names come back as they are.
+fn builtin_operation [str name] str [
+    str operation = ''
+    if [str.eq name, 'float.bits'] [ operation = 'zinc.long.from_bits_float' ]
+    if [str.eq name, 'float.from_bits'] [ operation = 'zinc.long.to_bits_float' ]
+    if [str.eq name, 'f32.bits'] [ operation = 'zinc.f32.to_bits' ]
+    if [str.eq name, 'f32.from_bits'] [ operation = 'zinc.f32.from_bits' ]
+    if [str.eq operation, ''] [
+        if [str.eq name, 'sys.panic'] [ g_uses_wide = true ]
+        = name
+    ]
+    g_uses_wide = true
+    = operation
+]
+
+# Whether a value was written as a number in the source.
+fn is_written_number [str value] bool [
+    int first = str.at value, 0
+    = first eq 45 or [first ge 48 and first le 57]
+]
+
+fn wide1 [str name, str ret, str typ, str value] str [
+    str args = ir_args_add '', 0, typ, value
+    = ir_call ret, name, args, 1
+]
+
+fn wide2 [str name, str ret, str typ, str a, str b] str [
+    str args = ir_args_add '', 0, typ, a
+    args = ir_args_add args, 1, typ, b
+    = ir_call ret, name, args, 2
+]
+
+fn to_long [str value, str from] str [
+    if [str.eq from, 'long'] [ = value ]
+    if [str.eq from, 'float'] [ = wide1 'zinc.long.from_float', 'long', 'float', value ]
+    if [str.eq from, 'f32'] [ = wide1 'zinc.long.from_f32', 'long', 'f32', value ]
+    # A number written in the source is already what it says.
+    if [is_integer_like from and is_written_number value] [ = value ]
+    if [str.eq from, 'int' and widen_extern_result value] [ = value ]
+    str whole = intify value, from
+    = wide1 'zinc.long.from_int', 'long', 'int', whole
+]
+
+fn to_f32 [str value, str from] str [
+    if [str.eq from, 'f32'] [ = value ]
+    if [str.eq from, 'float'] [ = wide1 'zinc.f32.from_float', 'f32', 'float', value ]
+    if [str.eq from, 'long'] [ = wide1 'zinc.f32.from_long', 'f32', 'long', value ]
+    str whole = intify value, from
+    = wide1 'zinc.f32.from_int', 'f32', 'int', whole
+]
+
+# A long or f32 as another type.
+fn from_wide [str value, str from, str to] str [
+    if [str.eq to, 'bool'] [
+        if [str.eq from, 'long'] [ = wide2 'zinc.long.ne', 'bool', 'long', value, '0' ]
+        str zero = to_f32 '0.0', 'float'
+        = wide2 'zinc.f32.ne', 'bool', 'f32', value, zero
+    ]
+    if [str.eq from, 'long'] [
+        if [str.eq to, 'float'] [ = wide1 'zinc.long.to_float', 'float', 'long', value ]
+        = wide1 'zinc.long.to_int', 'int', 'long', value
+    ]
+    if [str.eq to, 'float'] [ = wide1 'zinc.f32.to_float', 'float', 'f32', value ]
+    = wide1 'zinc.f32.to_int', 'int', 'f32', value
+]
+
+# A C function declared as returning long gives an int, which keeps the low 32
+# bits, as bindings such as X11 identifiers rely on. Where a long is wanted, the
+# call is asked for all 64 instead.
+fn widen_extern_result [str value] bool [
+    int i = g_ir_count sub 1
+    while [i ge 0] [
+        if [str.eq g_ir_ops[i], 'call' and str.eq g_ir_as[i], value] [
+            str abi = map_get g_extern_abis, g_ir_cs[i]
+            int n = str.len abi
+            if [n lt 4] [ = false ]
+            if [not str.eq [str.slice abi, [n sub 4], n], '>i64'] [ = false ]
+            # Records own their text.
+            sys.free g_ir_bs[i]
+            g_ir_bs[i] = ir_copy_text 'long'
+            = true
+        ]
+        i = i sub 1
+    ]
+    = false
+]
+
+# Which type two numbers meet in when at least one is a long or an f32. A number
+# written with a dot takes the f32 side's type, as in x mul 0.5.
+fn wide_meeting [str left, str left_type, str right, str right_type] str [
+    if [str.eq left_type, 'float'] [
+        if [str.eq right_type, 'f32' and is_written_number left] [ = 'f32' ]
+        = 'float'
+    ]
+    if [str.eq right_type, 'float'] [
+        if [str.eq left_type, 'f32' and is_written_number right] [ = 'f32' ]
+        = 'float'
+    ]
+    if [str.eq left_type, 'f32' or str.eq right_type, 'f32'] [ = 'f32' ]
+    = 'long'
+]
+
+fn is_bit_operator [str op] bool [
+    = str.eq op, 'band' or str.eq op, 'bor' or str.eq op, 'bxor' or str.eq op, 'shl' or str.eq op, 'shr' or str.eq op, 'ushr'
+]
+
+fn is_compare_operator [str op] bool [
+    = str.eq op, 'eq' or str.eq op, 'ne' or str.eq op, 'gt' or str.eq op, 'lt' or str.eq op, 'ge' or str.eq op, 'le'
+]
+
+# An operator with a long or an f32 on at least one side.
+fn emit_wide_binary [str op, str left, str left_type, str right, str right_type, int line, int start, int finish] str [
+    g_expr_addr = ''
+    if [not is_number_type left_type or not is_number_type right_type] [
+        operator_type_error op, left_type, right_type, line, start, finish
+        g_expr_type = left_type
+        = '0'
+    ]
+    if [is_bit_operator op] [
+        bool shift = str.eq op, 'shl' or str.eq op, 'shr' or str.eq op, 'ushr'
+        bool whole = [is_integer_like left_type or str.eq left_type, 'long'] and [is_integer_like right_type or str.eq right_type, 'long']
+        if [not whole] [
+            operator_type_error op, left_type, right_type, line, start, finish
+            g_expr_type = left_type
+            = '0'
+        ]
+        # A shift has the type of what is shifted.
+        if [shift and not str.eq left_type, 'long'] [
+            str amount = from_wide right, right_type, 'int'
+            g_expr_type = 'int'
+            = ir_arith_int op, left, amount
+        ]
+        str x = to_long left, left_type
+        str y = to_long right, right_type
+        g_expr_type = 'long'
+        = wide2 [str.concat 'zinc.long.', op], 'long', 'long', x, y
+    ]
+    str kind = wide_meeting left, left_type, right, right_type
+    str a = cast_value left, left_type, kind
+    str b = cast_value right, right_type, kind
+    if [is_compare_operator op] [
+        g_expr_type = 'bool'
+        if [str.eq kind, 'float'] [ = ir_compare_float op, a, b ]
+        str name = 'zinc.long.'
+        if [str.eq kind, 'f32'] [ name = 'zinc.f32.' ]
+        = wide2 [str.concat name, op], 'bool', kind, a, b
+    ]
+    g_expr_type = kind
+    if [str.eq kind, 'float'] [ = ir_arith_float op, a, b ]
+    str prefix = 'zinc.long.'
+    if [str.eq kind, 'f32'] [ prefix = 'zinc.f32.' ]
+    = wide2 [str.concat prefix, op], kind, kind, a, b
+]
+
+# The type of a number written without a dot: long when it does not fit an int.
+fn whole_literal_type [str text, bool negative] str [
+    int n = str.len text
+    int i = 0
+    while [i lt n sub 1 and str.at text, i eq 48] [ i = i add 1 ]
+    str digits = str.slice text, i, n
+    str int_limit = '2147483647'
+    str long_limit = '9223372036854775807'
+    if [negative] [
+        int_limit = '2147483648'
+        long_limit = '9223372036854775808'
+    ]
+    if [not digits_above digits, int_limit] [ = 'int' ]
+    if [digits_above digits, long_limit] [
+        fail_prev [str.concat text, ' does not fit in a long']
+    ]
+    = 'long'
+]
+
+# Whether one run of digits, with no leading zeros, is the larger number.
+fn digits_above [str digits, str limit] bool [
+    int n = str.len digits
+    int m = str.len limit
+    if [n ne m] [ = n gt m ]
+    int i = 0
+    while [i lt n] [
+        if [str.at digits, i ne str.at limit, i] [ = str.at digits, i gt str.at limit, i ]
+        i = i add 1
+    ]
+    = false
+]

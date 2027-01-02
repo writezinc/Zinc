@@ -1,0 +1,131 @@
+# A growable list of any type.
+#
+#   use 'std/list' [Mob] as mobs
+#   ptr mobs.List herd = mobs.new []
+#   mobs.push herd, cow
+#   Mob first = mobs.get herd, 0
+#   int count = herd.len
+#
+# The list owns its array, not what the items point to: mobs.free frees the
+# list only. An index out of range stops the program.
+generic module [T]
+
+pub struct List [
+    # sbc:own
+    pub ptr T items
+    pub int len
+    pub int capacity
+]
+
+pub fn new [] ptr List [
+    ptr List list = sys.alloc 1
+    list.items = null
+    list.len = 0
+    list.capacity = 0
+    = list
+]
+
+# Makes room for at least `wanted` items.
+pub fn reserve [ptr List list, int wanted] int [
+    if [wanted le list.capacity] [ = 0 ]
+    int next = list.capacity mul 2
+    if [next lt 8] [ next = 8 ]
+    if [next lt wanted] [ next = wanted ]
+    ptr T grown = null
+    if [list.capacity eq 0] [ grown = sys.alloc next ]
+    else [ grown = sys.realloc list.items, next ]
+    if [not grown] [ sys.panic 'list: out of memory' ]
+    list.items = grown
+    list.capacity = next
+    = 0
+]
+
+fn check [ptr List list, int index] int [
+    int len = list.len
+    if [index lt 0 or index ge len] [ sys.panic 'list: index [index] is out of range for a length of [len]' ]
+    = 0
+]
+
+pub fn push [ptr List list, T item] int [
+    reserve list, [list.len add 1]
+    ptr T items = list.items
+    items[list.len] = item
+    list.len = list.len add 1
+    = 0
+]
+
+pub fn get [ptr List list, int index] T [
+    check list, index
+    ptr T items = list.items
+    = items[index]
+]
+
+# Where an item is kept, to change it in place. Adding to the list moves items.
+pub fn at [ptr List list, int index] ptr T [
+    check list, index
+    ptr T items = list.items
+    = &items[index]
+]
+
+pub fn set [ptr List list, int index, T item] int [
+    check list, index
+    ptr T items = list.items
+    items[index] = item
+    = 0
+]
+
+# The last item, taken off the list.
+pub fn pop [ptr List list] T [
+    int last = list.len sub 1
+    check list, last
+    list.len = last
+    ptr T items = list.items
+    = items[last]
+]
+
+pub fn insert [ptr List list, int index, T item] int [
+    if [index ne list.len] [ check list, index ]
+    reserve list, [list.len add 1]
+    ptr T items = list.items
+    int i = list.len
+    while [i gt index] [
+        items[i] = items[i sub 1]
+        i = i sub 1
+    ]
+    items[index] = item
+    list.len = list.len add 1
+    = 0
+]
+
+# Removes an item, keeping the others in order.
+pub fn remove [ptr List list, int index] int [
+    check list, index
+    ptr T items = list.items
+    int i = index
+    while [i lt list.len sub 1] [
+        items[i] = items[i add 1]
+        i = i add 1
+    ]
+    list.len = list.len sub 1
+    = 0
+]
+
+# Removes an item at once by moving the last one into its place.
+pub fn swap_remove [ptr List list, int index] int [
+    check list, index
+    ptr T items = list.items
+    list.len = list.len sub 1
+    items[index] = items[list.len]
+    = 0
+]
+
+pub fn clear [ptr List list] int [
+    list.len = 0
+    = 0
+]
+
+pub fn free [ptr List list] int [
+    if [list.capacity gt 0] [ sys.free list.items ]
+    sys.free list
+    = 0
+]

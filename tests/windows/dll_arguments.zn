@@ -1,0 +1,14 @@
+link 'zinc-test.dll'
+extern fn weighted [int a, int b, int c, int d, int e, int f, int g, int h] int
+extern fn mixed [float a, int b, float c, float d, float e, int f, float g, float h] float
+extern fn second [int a, float b, int c, float d] int
+
+fn main [] int [
+    int result = weighted 1, 2, 3, 4, 5, 6, 7, 8
+    if [result ne 204] [ = 1 ]
+    if [weighted 8, 7, 6, 5, 4, 3, 2, 1 ne 120] [ = 2 ]
+    float value = mixed 1.5, 2, 3.5, 4.5, 5.5, 6, 7.5, 8.5
+    if [value ne 218.0] [ = 3 ]
+    if [second 1, 2.5, 3, 4.5 ne 27] [ = 4 ]
+    = 0
+]

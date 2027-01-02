@@ -1,0 +1,468 @@
+# A frequency modulation synthesizer that behaves like the OPL2 chip on the
+# sound cards Doom was written for. GENMIDI, a lump in every game file, holds the
+# settings of that chip for each instrument, so songs sound as they did then.
+#
+# A voice is a pair of operators, and an operator is a wave under an envelope.
+# The first operator bends the phase of the second, or both are heard. Envelopes
+# and pitch move once a slice, which is 16 samples. Nothing here waits or asks
+# for memory, so it can run inside an interrupt.
+#
+# Voices with strong feedback, such as distorted guitars, hold tones far above
+# what the sample rate can carry. They are made at twice the rate and filtered,
+# or those tones would come back as harsh ones that do not belong to the note.
+
+pub int SLICE = 16
+pub int VOICES = 24
+# Sizes of the areas that setup takes: three of ints and one of floats.
+pub int TABLES = 9320
+pub int VOICE_WORDS = 312
+pub int OP_WORDS = 384
+pub int NUMBERS = 488
+
+struct Op [
+    # A full turn of the phase is 2^32.
+    int phase
+    int inc
+    int wave
+    # 0 rising, 1 falling to its hold level, 2 held, 3 let go, 4 over.
+    int stage
+    int holds
+    int trembles
+    int bends
+    # Strength at the end of the last slice, up to 65536.
+    int gain
+]
+pub struct Voice [
+    pub int on
+    # Both operators are heard when this is 1.
+    pub int both
+    pub int feedback
+    # Made at twice the rate when this is 1.
+    pub int fine
+    pub int last1
+    pub int last2
+    pub int left
+    pub int right
+    # For the player: who started it, and 1 while its key is down or 2 while only
+    # the pedal holds it.
+    pub int channel
+    pub int key
+    pub int held
+    # Its pitch without any bend, in 1024ths of a semitone.
+    pub int plain
+    pub int age
+]
+pub ptr Voice v = null
+ptr Op op = null
+ptr int waves = null
+# Seven numbers for each operator, in decibels and decibels a slice; then the
+# pitch of each voice in semitones and the frequency of each note.
+ptr float env = null
+int LEVEL = 0
+int BASE = 1
+int RISE = 2
+int FALL = 3
+int HOLD = 4
+int LEAVE = 5
+int TIMES = 6
+int PITCH = 336
+int NOTE = 360
+int STRENGTH = 8192
+# Samples at twice the rate, after the last 18 of the slice before.
+int FINE_L = 9216
+int FINE_R = 9266
+int PAST = 18
+# Slices until the filter has nothing left to say.
+int draining = 0
+pub int rate = 24000
+pub float slice_ms = 0.667
+# Slices played, for the slow waves that move pitch and loudness.
+int now = 0
+int born = 0
+
+fn exp [float x] float [
+    float y = x div 64.0
+    float e = 1.0 add y mul [1.0 add y div 2.0 mul [1.0 add y div 3.0]]
+    int i = 0
+    while [i lt 6] [
+        e = e mul e
+        i = i add 1
+    ]
+    = e
+]
+fn sine [float turns] float [
+    # For up to a quarter of a turn.
+    float a = turns mul 6.283185307179586
+    float s = a mul a
+    = a mul [1.0 sub s div 6.0 mul [1.0 sub s div 20.0 mul [1.0 sub s div 42.0 mul [1.0 sub s div 72.0]]]]
+]
+pub fn setup [int samples, ptr int tables, ptr int voices, ptr int ops, ptr float numbers] int [
+    rate = samples
+    slice_ms = SLICE mul 1000.0 div samples
+    waves = tables
+    env = numbers
+    int i = 0
+    # The four waves of the chip: a sine, its upper half, both halves turned up,
+    # and only their rising quarters.
+    while [i lt 2048] [
+        int q = i band 1023
+        if [q gt 512] [ q = 1024 sub q ]
+        int s = [[sine [q div 2048.0]] mul 4084.0 add 0.5] as int
+        waves[i] = s
+        if [i ge 1024] [ waves[i] = 0 sub s ]
+        waves[i add 2048] = 0
+        if [i lt 1024] [ waves[i add 2048] = s ]
+        waves[i add 4096] = s
+        waves[i add 6144] = 0
+        if [[i band 1023] lt 512] [ waves[i add 6144] = s ]
+        i = i add 1
+    ]
+    # How strong a wave is after each step of 0.1875 dB.
+    float g = 65536.0
+    i = 0
+    while [i lt 1024] [
+        waves[STRENGTH add i] = g as int
+        g = g mul 0.978644590807736
+        i = i add 1
+    ]
+    while [i lt TABLES sub STRENGTH] [
+        waves[STRENGTH add i] = 0
+        i = i add 1
+    ]
+    float f = 8.175798915643707
+    i = 0
+    while [i lt 128] [
+        env[NOTE add i] = f
+        f = f mul 1.0594630943592953
+        i = i add 1
+    ]
+    i = 0
+    while [i lt VOICE_WORDS] [
+        voices[i] = 0
+        i = i add 1
+    ]
+    i = 0
+    while [i lt OP_WORDS] [
+        ops[i] = 0
+        i = i add 1
+    ]
+    op = ops as ptr Op
+    v = voices as ptr Voice
+    = 1
+]
+
+# ---- pitch --------------------------------------------------------------
+# Set the pitch of voice n in semitones, where 69 is 440 Hz.
+pub fn tune [int n, float to] int [
+    if [to lt 0.0] [ to = 0.0 ]
+    if [to gt 126.9] [ to = 126.9 ]
+    env[PITCH add n] = to
+    int whole = to as int
+    # Turns a sample.
+    float f = env[NOTE add whole] mul [exp [[to sub whole] mul 0.05776226504666211]] div rate
+    if [v[n].fine eq 1] [ f = f div 2.0 ]
+    int k = n mul 2
+    int end = k add 2
+    while [k lt end] [
+        float turn = f mul env[k mul 7 add TIMES]
+        turn = turn sub [turn as int]
+        if [turn ge 0.5] [ turn = turn sub 1.0 ]
+        op[k].inc = [turn mul 4294967296.0] as int
+        k = k add 1
+    ]
+    = 0
+]
+
+# ---- instruments --------------------------------------------------------
+fn byte_of [ptr int data, int i] int [ = [data[i shr 2] shr [[i band 3] mul 8]] band 255 ]
+# Seconds shrink by half every four steps of a rate, with a finer step between.
+fn speed [int r] float [
+    float s = 1.0
+    int i = 4
+    while [i add 3 lt r] [
+        s = s mul 2.0
+        i = i add 4
+    ]
+    = s mul [1.0 add [r band 3] mul 0.25]
+]
+fn rate_of [int four, int add_on] int [
+    if [four eq 0] [ = 0 ]
+    int r = four mul 4 add add_on
+    if [r gt 63] [ = 63 ]
+    = r
+]
+# Decibels a slice when falling: 96 dB take 39.3 seconds at the slowest rate.
+fn fall_of [int r] float [
+    if [r lt 4] [ = 0.0 ]
+    = 96.0 div 39280.64 mul slice_ms mul speed r
+]
+# Prepare operator k from five settings: flags, attack and decay, sustain and
+# release, wave, and level. quieter is the level in decibels.
+fn load [int k, ptr int data, int at, float quieter, int note] int [
+    int flags = byte_of data, at
+    int ad = byte_of data, [at add 1]
+    int sr = byte_of data, [at add 2]
+    int scale = byte_of data, [at add 4] shr 6
+    int e = k mul 7
+    op[k].phase = 0
+    op[k].wave = [byte_of data, [at add 3] band 3] mul 2048
+    op[k].stage = 0
+    op[k].holds = [flags shr 5] band 1
+    op[k].bends = [flags shr 6] band 1
+    op[k].trembles = flags shr 7
+    op[k].gain = 0
+    int m = flags band 15
+    float times = m mul 1.0
+    if [m eq 0] [ times = 0.5 ]
+    if [m eq 11] [ times = 10.0 ]
+    if [m eq 13] [ times = 12.0 ]
+    if [m eq 14] [ times = 15.0 ]
+    env[e add TIMES] = times
+    # High notes can be quieter, by 3, 1.5 or 6 dB an octave, and change faster.
+    float drop = [note sub 30.84] div 4.0
+    if [drop lt 0.0 or scale eq 0] [ drop = 0.0 ]
+    if [scale eq 2] [ drop = drop div 2.0 ]
+    if [scale eq 3] [ drop = drop mul 2.0 ]
+    env[e add BASE] = quieter add drop
+    int octave = note div 12 sub 1
+    if [octave lt 0] [ octave = 0 ]
+    if [octave gt 7] [ octave = 7 ]
+    int more = octave mul 2
+    if [note mod 12 ge 7] [ more = more add 1 ]
+    if [[flags band 16] eq 0] [ more = more shr 2 ]
+    env[e add LEVEL] = 96.0
+    int r = rate_of [ad shr 4], more
+    env[e add RISE] = 0.0
+    if [r ge 60] [ env[e add RISE] = 1.0 ]
+    else [
+        if [r ge 4] [ env[e add RISE] = 1.0 sub exp [0.0 sub slice_ms div 659.0 mul speed r] ]
+    ]
+    env[e add FALL] = fall_of [rate_of [ad band 15], more]
+    env[e add LEAVE] = fall_of [rate_of [sr band 15], more]
+    env[e add HOLD] = [sr shr 4] mul 3.0
+    if [sr shr 4 eq 15] [ env[e add HOLD] = 93.0 ]
+    = 0
+]
+# The free voice, or the one that will be missed least.
+fn pick [] int [
+    int best = 0
+    float most = 0.0 sub 1.0
+    int i = 0
+    while [i lt VOICES] [
+        if [v[i].on eq 0] [ = i ]
+        float worth = [env[i mul 14 add 7 add LEVEL] add env[i mul 14 add 7 add BASE]] add [born sub v[i].age] mul 0.05
+        if [v[i].held eq 0] [ worth = worth add 200.0 ]
+        if [worth gt most] [
+            most = worth
+            best = i
+        ]
+        i = i add 1
+    ]
+    = best
+]
+# Start a voice from the 16 bytes of settings at a place in GENMIDI. db is how
+# far below full loudness it is. Returns its number.
+pub fn start [ptr int data, int at, float to, float db] int [
+    int n = pick []
+    int k = n mul 2
+    born = born add 1
+    int note = to as int
+    int joined = byte_of data, [at add 6]
+    # The level of the second operator is that of the note. Its own is not used.
+    v[n].both = joined band 1
+    v[n].feedback = [joined shr 1] band 7
+    v[n].fine = 0
+    if [v[n].feedback ge 4] [ v[n].fine = 1 ]
+    float first = [byte_of data, [at add 5] band 63] mul 0.75
+    if [v[n].both eq 1 and first lt db] [ first = db ]
+    load k, data, at, first, note
+    load [k add 1], data, [at add 7], db, note
+    v[n].last1 = 0
+    v[n].last2 = 0
+    v[n].left = 256
+    v[n].right = 256
+    v[n].age = born
+    v[n].held = 1
+    v[n].on = 1
+    tune n, to
+    = n
+]
+# Make a sounding voice louder or softer by some decibels.
+pub fn shift [int n, float db] int [
+    int k = n mul 14
+    env[k add 7 add BASE] = env[k add 7 add BASE] add db
+    if [v[n].both eq 1] [ env[k add BASE] = env[k add BASE] add db ]
+    = 0
+]
+pub fn release [int n] int [
+    v[n].held = 0
+    op[n mul 2].stage = 3
+    op[n mul 2 add 1].stage = 3
+    = 0
+]
+pub fn silence [] int [
+    int i = 0
+    while [i lt VOICES] [
+        v[i].on = 0
+        i = i add 1
+    ]
+    = 0
+]
+
+# ---- sound --------------------------------------------------------------
+# Move the envelope of operator k on by a slice and return its strength.
+fn shape [int k, float tremble] int [
+    int e = k mul 7
+    float l = env[e add LEVEL]
+    int stage = op[k].stage
+    if [stage eq 0] [
+        l = l sub [l add 1.33] mul env[e add RISE]
+        if [l le 0.0] [
+            l = 0.0
+            op[k].stage = 1
+        ]
+    ]
+    if [stage eq 1] [
+        l = l add env[e add FALL]
+        if [l ge env[e add HOLD]] [
+            l = env[e add HOLD]
+            op[k].stage = 2
+        ]
+    ]
+    if [stage eq 3 or [stage eq 2 and op[k].holds eq 0]] [ l = l add env[e add LEAVE] ]
+    if [stage gt 0 and l ge 93.0] [ op[k].stage = 4 ]
+    if [l gt 96.0] [ l = 96.0 ]
+    env[e add LEVEL] = l
+    if [op[k].stage eq 4] [ = 0 ]
+    l = l add env[e add BASE]
+    # What has faded this far makes room for other notes.
+    if [stage eq 3 and l gt 66.0] [ op[k].stage = 4 ]
+    if [op[k].trembles eq 1] [ l = l add tremble ]
+    if [l ge 96.0 or l lt 0.0] [
+        if [l lt 0.0] [ = 65536 ]
+        = 0
+    ]
+    = waves[STRENGTH add [[l div 0.1875] as int]]
+]
+# Bring what the fine voices made down to the sample rate and add it to out.
+fn thin [int from, ptr int out] int [
+    int i = 0
+    int at = from
+    while [i lt SLICE] [
+        # Half of the middle sample and the odd ones around it.
+        int x = waves[at add 9] mul 4096
+        x = x add [waves[at add 8] add waves[at add 10]] mul 2538
+        x = x add [waves[at add 6] add waves[at add 12]] mul [0 sub 674]
+        x = x add [waves[at add 4] add waves[at add 14]] mul 248
+        x = x add [waves[at add 2] add waves[at add 16]] mul [0 sub 75]
+        x = x add [waves[at] add waves[at add 18]] mul 11
+        out[i] = out[i] add x shr 13
+        at = at add 2
+        i = i add 1
+    ]
+    # Keep the end for the next slice, and clear the rest.
+    i = 0
+    while [i lt PAST add SLICE mul 2] [
+        if [i lt PAST] [ waves[from add i] = waves[from add i add SLICE mul 2] ]
+        else [ waves[from add i] = 0 ]
+        i = i add 1
+    ]
+    = 0
+]
+fn sing [int n, ptr int left, ptr int right, int volume, float tremble, int bend] int [
+    int k = n mul 2
+    int m = k add 1
+    int gain1 = op[k].gain
+    int gain2 = op[m].gain
+    int to1 = shape k, tremble
+    int to2 = shape m, tremble
+    op[k].gain = to1
+    op[m].gain = to2
+    if [op[m].stage eq 4 and [v[n].both eq 0 or op[k].stage eq 4]] [ v[n].on = 0 ]
+    int count = SLICE
+    if [v[n].fine eq 1] [
+        count = SLICE mul 2
+        draining = 3
+    ]
+    int grow1 = [to1 sub gain1] div count
+    int grow2 = [to2 sub gain2] div count
+    int phase1 = op[k].phase
+    int phase2 = op[m].phase
+    int inc1 = op[k].inc
+    int inc2 = op[m].inc
+    if [op[k].bends eq 1] [ inc1 = inc1 add [inc1 shr 12] mul bend ]
+    if [op[m].bends eq 1] [ inc2 = inc2 add [inc2 shr 12] mul bend ]
+    int wave1 = op[k].wave
+    int wave2 = op[m].wave
+    int last1 = v[n].last1
+    int last2 = v[n].last2
+    int back = 8 sub v[n].feedback
+    if [back eq 8] [ back = 30 ]
+    int both = v[n].both
+    int l = v[n].left mul volume shr 12
+    int r = v[n].right mul volume shr 12
+    int i = 0
+    while [i lt count] [
+        gain1 = gain1 add grow1
+        gain2 = gain2 add grow2
+        int a = waves[wave1 add [[[phase1 shr 21] add [[last1 add last2] shr back]] band 2047]] mul gain1 shr 16
+        last2 = last1
+        last1 = a
+        int x = 0
+        # At full strength the first operator moves the second by four turns.
+        if [both eq 0] [ x = waves[wave2 add [[[phase2 shr 21] add a mul 2] band 2047]] mul gain2 shr 16 ]
+        else [ x = a add waves[wave2 add [[phase2 shr 21] band 2047]] mul gain2 shr 16 ]
+        phase1 = phase1 add inc1
+        phase2 = phase2 add inc2
+        if [count eq SLICE] [
+            left[i] = left[i] add x mul l shr 8
+            right[i] = right[i] add x mul r shr 8
+        ]
+        else [
+            int at = PAST add i
+            waves[FINE_L add at] = waves[FINE_L add at] add x mul l shr 8
+            waves[FINE_R add at] = waves[FINE_R add at] add x mul r shr 8
+        ]
+        i = i add 1
+    ]
+    op[k].phase = phase1
+    op[m].phase = phase2
+    v[n].last1 = last1
+    v[n].last2 = last2
+    = 0
+]
+# A slow wave that goes from 0 to 1 and back, some thousandths of a turn a second.
+fn swing [int pace] float [
+    float t = now mul slice_ms mul pace div 1000000.0
+    t = t sub [t as int]
+    if [t gt 0.5] [ t = 1.0 sub t ]
+    = t mul 2.0
+]
+# Add the next slice to left and right. volume goes up to 4096.
+pub fn slice [ptr int left, ptr int right, int volume] int [
+    now = now add 1
+    if [now ge 3000000] [ now = 0 ]
+    float tremble = swing 3700
+    # Seven hundredths of a semitone up and down, in 4096ths.
+    int bend = [[swing 6070] mul 33.0 sub 16.5] as int
+    int i = 0
+    while [i lt VOICES] [
+        if [v[i].on eq 1] [ sing i, left, right, volume, tremble, bend ]
+        i = i add 1
+    ]
+    if [draining gt 0] [
+        draining = draining sub 1
+        thin FINE_L, left
+        thin FINE_R, right
+    ]
+    = 0
+]
+pub fn sounding [] int [
+    int n = 0
+    int i = 0
+    while [i lt VOICES] [
+        n = n add v[i].on
+        i = i add 1
+    ]
+    = n
+]

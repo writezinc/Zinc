@@ -1,0 +1,6 @@
+use './modules/math.zn'
+use './modules/math_two.zn'
+
+fn main [] int [
+    = imported_value []
+]

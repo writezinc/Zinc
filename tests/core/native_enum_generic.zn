@@ -1,0 +1,18 @@
+enum Status [ Idle, Ready, Done ]
+Status initial = Status.Ready
+
+generic T [int, float, Status] fn identity [T value] T [
+    T copy = value
+    = copy
+]
+
+fn main [] int [
+    Status state = identity_Status initial
+    if [state ne Status.Ready] [ = 1 ]
+    if [identity_float 3.5 ne 3.5] [ = 2 ]
+    int result = match state [
+        is Status.Idle, Status.Done [ 3 ]
+        else [ identity_int 42 ]
+    ]
+    = result
+]

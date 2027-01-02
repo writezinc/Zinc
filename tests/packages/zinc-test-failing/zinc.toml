@@ -1,0 +1,7 @@
+[package]
+name = "zinc-test-failing"
+version = "0.1.0"
+entry = "src/main.zn"
+
+[dependencies]
+zinc-test = { path = "../../../packages/zinc-test", version = "^0.1.0" }

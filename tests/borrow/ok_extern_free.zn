@@ -1,0 +1,12 @@
+# sbc:borrow
+extern fn strlen [ptr char s] long
+# sbc:free
+extern fn free [ptr char p]
+fn main [] int [
+    ptr char p = sys.alloc 4
+    p[0] = 97 as char
+    p[1] = 0 as char
+    int n = strlen p
+    free p
+    = n sub 1
+]

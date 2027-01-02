@@ -1,0 +1,11 @@
+fn main [int argc, ptr str argv] int [
+    bytes data = bytes.alloc 1
+    if [argc gt 1] [
+        bytes.free data
+    ] else [
+        bytes.free data
+        return 0
+    ]
+    bytes.free data
+    = 0
+]

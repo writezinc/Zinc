@@ -1,0 +1,169 @@
+# Calls, data and I/O that cross between LLVM and native code.
+struct Point [
+    int x
+    bool on
+    ptr Point next
+    float weight
+    char mark
+]
+int counter = 7
+bool flag = true
+str banner = 'global text'
+float ratio = 0.5
+arr int 4 table = [3, 5, 7, 11]
+Point origin = Point [4, true, null, 2.25, 65]
+
+fn native_flip [bool value] bool [ = not value ]
+fn native_and [bool a, bool b, int c, bool d, str s, bool e, bool f, bool g, int h] int [
+    int out = 0
+    if [a] [ out = out add 1 ]
+    if [b] [ out = out add 2 ]
+    if [d] [ out = out add 4 ]
+    if [e] [ out = out add 8 ]
+    if [f] [ out = out add 16 ]
+    if [g] [ out = out add 32 ]
+    = out mul 1000 add c mul 10 add h add str.len s
+]
+fn native_globals [] int [
+    counter = counter add 1
+    flag = not flag
+    table[2] = table[2] add counter
+    origin.x = origin.x mul 2
+    origin.on = not origin.on
+    ratio = ratio mul 3.0
+    banner = str.concat banner, '!'
+    = counter
+]
+fn native_point [ptr Point p] bool [
+    p.x = p.x add 100
+    p.mark = 66
+    p.weight = p.weight add 1.5
+    = p.on
+]
+fn native_make [int x, bool on] ptr Point [
+    ptr Point p = sys.alloc 1
+    p[0] = Point [x, on, null, 0.25, 67]
+    = p
+]
+fn native_grow [ptr int old, int n] ptr int [
+    ptr int grown = sys.realloc old, n
+    = grown
+]
+fn native_back [int n] int [ = loop_sum n add 1 ]
+fn native_ask [int n] str [
+    if [loop_any n] [ = 'any' ]
+    = 'none'
+]
+fn native_say [str text] int [
+    io.print text
+    = 0
+]
+fn native_null [] str [ = null ]
+fn native_line [] str [ = io.read_line [] ]
+fn native_negative [int n] int [ = 0 sub n ]
+
+fn loop_sum [int n] int [
+    int i = 0
+    int out = 0
+    while [i lt n] [
+        out = out add i
+        i = i add 1
+    ]
+    = out
+]
+fn loop_any [int n] bool [
+    int i = 0
+    while [i lt n] [
+        if [table[i] eq 5] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+fn loop_nine [bool a, bool b, int c, bool d, str s, bool e, bool f, bool g, int h] int [
+    int i = 0
+    int out = 0
+    while [i lt 3] [
+        if [a and g and not b] [ out = out add c add h ]
+        i = i add 1
+    ]
+    if [d] [ out = out add 7 ]
+    if [e or f] [ out = out sub 3 ]
+    = out add str.len s
+]
+fn native_nine [int k] int [
+    = loop_nine [k gt 0], [k gt 5], k, [k lt 9], 'nine', false, [k eq 2], true, 40
+]
+fn floats [float a, int b] float [ = a mul b add ratio ]
+fn use_floats [int n] int [
+    float total = 0.0
+    int i = 0
+    while [i lt n] [
+        total = total add floats 1.25, i
+        i = i add 1
+    ]
+    = total as int
+]
+fn moved [Point p, int by] Point [
+    Point q = p
+    q.x = q.x add by
+    = q
+]
+
+fn main [int argc, ptr str argv] int [
+    int i = 0
+    int acc = 0
+    while [i lt argc add 2] [
+        acc = acc add i
+        i = i add 1
+    ]
+    io.print 'acc [acc] argc [argc]'
+    bool b = acc gt 1
+    bool c = native_flip b
+    int mask = native_and b, c, 5, true, 'abc', false, b, true, 9
+    io.print 'mask [mask]'
+    if [native_flip c] [ io.print 'flip ok' ]
+    int g = native_globals []
+    int t = table[2]
+    int ox = origin.x
+    io.print 'globals [g] [counter] [t] [ox] [banner]'
+    if [flag] [ io.print 'flag on' ] else [ io.print 'flag off' ]
+    if [origin.on] [ io.print 'origin on' ] else [ io.print 'origin off' ]
+    str r = float.str ratio
+    io.print 'ratio [r]'
+    ptr Point p = native_make 5, true
+    bool on = native_point p
+    int px = p.x
+    int pm = p.mark
+    str pw = float.str p.weight
+    io.print 'point [px] [pm] [pw]'
+    if [on] [ io.print 'point on' ]
+    ptr int nums = sys.alloc 4
+    nums[3] = 44
+    nums = native_grow nums, 4000
+    nums[3999] = nums[3] add 1
+    int last = nums[3999]
+    io.print 'grown [last]'
+    int back = native_back 10
+    str any = native_ask 4
+    str none = native_ask 1
+    io.print 'back [back] [any] [none]'
+    int nine = native_nine 3
+    int nine2 = native_nine 0
+    io.print 'nine [nine] [nine2]'
+    native_say 'native line'
+    io.print 'main line'
+    native_say native_null []
+    int f = use_floats 9
+    Point m = moved origin, 1000
+    int mx = m.x
+    int neg = native_negative 12
+    io.print 'floats [f] moved [mx] neg [neg]'
+    str one = io.read_line []
+    str two = native_line []
+    str three = io.read_line []
+    io.print '[one]|[two]|[three]'
+    if [native_grow null, [0 sub 1]] [ io.print 'bad' ] else [ io.print 'rejected' ]
+    sys.free p
+    sys.free nums
+    = 42
+]

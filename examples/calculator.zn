@@ -1,0 +1,148 @@
+use io
+
+# Converts a decimal command-line argument to an integer.
+fn parse_int [str text] int [
+    int i = 0
+    int sign = 1
+    int value = 0
+
+    if [str.at text, 0 eq 45] [
+        sign = 0 sub 1
+        i = 1
+    ]
+
+    while [i lt str.len text] [
+        int digit = str.at text, i sub 48
+        value = value mul 10 add digit
+        i = i add 1
+    ]
+    = value mul sign
+]
+
+fn is_integer [str text] int [
+    int i = 0
+    int length = str.len text
+    if [length eq 0] [ = 0 ]
+    if [str.at text, 0 eq 45] [
+        if [length eq 1] [ = 0 ]
+        i = 1
+    ]
+    while [i lt length] [
+        int code = str.at text, i
+        if [code lt 48 or code gt 57] [ = 0 ]
+        i = i add 1
+    ]
+    = 1
+]
+
+fn pow_int [int base, int exponent] int [
+    int result = 1
+    int i = 0
+    while [i lt exponent] [
+        result = result mul base
+        i = i add 1
+    ]
+    = result
+]
+
+fn calculate [str left_text, str op, str right_text] int [
+    if [not is_integer left_text or not is_integer right_text] [
+        io.print 'Error: both values must be whole numbers, for example: -12 add 7'
+        = 4
+    ]
+
+    int left = parse_int left_text
+    int right = parse_int right_text
+    int result = 0
+
+    if [str.eq op, 'add' or str.eq op, '+'] [ result = left add right ]
+    else [
+        if [str.eq op, 'sub' or str.eq op, '-'] [ result = left sub right ]
+        else [
+            if [str.eq op, 'mul' or str.eq op, '*' or str.eq op, 'x'] [ result = left mul right ]
+            else [
+                if [str.eq op, 'div' or str.eq op, '/'] [
+                    if [right eq 0] [
+                        io.print 'Error: cannot divide by zero'
+                        = 2
+                    ]
+                    result = left div right
+                ]
+                else [
+                    if [str.eq op, 'mod' or str.eq op, '%'] [
+                        if [right eq 0] [
+                            io.print 'Error: cannot take a remainder with zero'
+                            = 2
+                        ]
+                        result = left mod right
+                    ]
+                    else [
+                        if [str.eq op, 'pow' or str.eq op, '**'] [
+                            if [right lt 0] [
+                                io.print 'Error: pow only accepts a non-negative exponent'
+                                = 5
+                            ]
+                            result = pow_int left, right
+                        ]
+                        else [
+                            io.print 'Error: use add/sub/mul/div/mod/pow or + - * / % **'
+                            = 3
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+    io.print '[left] [op] [right] = [result]'
+    = 0
+]
+
+fn skip_spaces [str text, int i] int [
+    while [i lt str.len text and str.at text, i eq 32] [ i = i add 1 ]
+    = i
+]
+
+fn token_end [str text, int i] int [
+    while [i lt str.len text and str.at text, i ne 32] [ i = i add 1 ]
+    = i
+]
+
+fn repl [int unused] int [
+    io.print 'Zinc calculator — type: 12 + 8   (type exit to close)'
+    while [1] [
+        io.print '> '
+        str line = io.read_line []
+        if [not line] [ = 0 ]
+        str text = str.trim line
+        if [str.eq text, 'exit' or str.eq text, 'quit'] [ = 0 ]
+
+        int a_start = skip_spaces text, 0
+        int a_end = token_end text, a_start
+        int op_start = skip_spaces text, a_end
+        int op_end = token_end text, op_start
+        int b_start = skip_spaces text, op_end
+        int b_end = token_end text, b_start
+        int tail = skip_spaces text, b_end
+        if [a_start eq a_end or op_start eq op_end or b_start eq b_end or tail ne str.len text] [
+            io.print 'Format: <number> <operator> <number>  — example: 12 + 8'
+        ]
+        else [
+            str left = str.slice text, a_start, a_end
+            str op = str.slice text, op_start, op_end
+            str right = str.slice text, b_start, b_end
+            calculate left, op, right
+        ]
+    ]
+    = 0
+]
+
+fn main [int argc, ptr str argv] int [
+    if [argc eq 1] [ = repl 0 ]
+    if [argc ne 4] [
+        io.print 'Usage: calculator <number> <add|sub|mul|div|mod|pow> <number>'
+        io.print '       Symbols: +  -  *  /  %  **'
+        = 1
+    ]
+    = calculate argv[1], argv[2], argv[3]
+]

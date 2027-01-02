@@ -1,0 +1,44 @@
+{
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name} [${2:int value}] ${3:int} [",
+      "    = ${0:value}",
+      "]"
+    ],
+    "description": "Declare a Zinc function"
+  },
+  "Public function": {
+    "prefix": "pubfn",
+    "body": [
+      "pub fn ${1:name} [${2:int value}] ${3:int} [",
+      "    = ${0:value}",
+      "]"
+    ],
+    "description": "Declare an exported Zinc function"
+  },
+  "Main function": {
+    "prefix": "main",
+    "body": [
+      "fn main [] int [",
+      "    = ${0:0}",
+      "]"
+    ],
+    "description": "Declare a Zinc executable entry point"
+  },
+  "Module import": {
+    "prefix": "usemod",
+    "body": "use '${1:./module.zn}' as ${2:module}",
+    "description": "Import a Zinc source module with an alias"
+  },
+  "Selective import": {
+    "prefix": "useonly",
+    "body": "use '${1:./module.zn}' only [${2:name}]",
+    "description": "Import selected public names from a Zinc module"
+  },
+  "Public module facade": {
+    "prefix": "pubuse",
+    "body": "pub use '${1:./internal.zn}' only [${2:name}]",
+    "description": "Re-export selected names from another Zinc module"
+  }
+}

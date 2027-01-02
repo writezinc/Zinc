@@ -1,0 +1,459 @@
+# Pictures: palette, light tables, patches, wall textures, flats and sprites.
+use './wad.zn' as wad
+use './num.zn' as num
+
+# Pixels are palette numbers stored column by column; -1 is transparent.
+pub struct Pic [
+    pub int w
+    pub int h
+    pub int left
+    pub int top
+    pub ptr int px
+    pub int lump
+]
+
+pub struct Tex [
+    pub int w
+    pub int h
+    pub ptr int px
+    int n1
+    int n2
+    int lump
+    int at
+]
+
+pub ptr Pic pics = null
+int pic_count = 0
+ptr int pic_of_lump = null
+
+pub ptr Tex texs = null
+pub int tex_count = 0
+# Current animation frame of each texture and flat.
+pub ptr int tex_now = null
+pub ptr int flat_now = null
+pub ptr int flat_px = null
+ptr int flat_lump = null
+pub int flat_count = 0
+pub int sky_flat = 0
+
+# lut[light * 256 + colour] is the final 0xRRGGBB, light 0 brightest to 31, 32 inverted.
+pub ptr int lut = null
+ptr int palettes = null
+ptr int maps = null
+int lut_palette = 0
+
+# ---- Palette and light -------------------------------------------------------------------
+pub fn set_palette [int which] int [
+    if [which eq lut_palette] [ = 0 ]
+    lut_palette = which
+    int i = 0
+    while [i lt 8704] [
+        lut[i] = palettes[which mul 256 add maps[i]]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn load_palette [] int [
+    int pal = wad.find 'PLAYPAL'
+    int cm = wad.find 'COLORMAP'
+    if [pal lt 0 or cm lt 0] [ = 0 ]
+    palettes = sys.alloc 3584
+    maps = sys.alloc 8704
+    lut = sys.alloc 8704
+    int i = 0
+    while [i lt 3584] [
+        int r = wad.u8 pal, [i mul 3]
+        int g = wad.u8 pal, [i mul 3 add 1]
+        int b = wad.u8 pal, [i mul 3 add 2]
+        palettes[i] = [r shl 16] bor [g shl 8] bor b
+        i = i add 1
+    ]
+    i = 0
+    while [i lt 8704] [
+        maps[i] = wad.u8 cm, i
+        i = i add 1
+    ]
+    lut_palette = 0 sub 1
+    set_palette 0
+    = 1
+]
+
+# ---- Patches ------------------------------------------------------------------------------
+# Draw a patch into a column-major buffer at x, y.
+fn blit [int lump, ptr int out, int w, int h, int x0, int y0] int [
+    int pw = wad.i16 lump, 0
+    int x = 0
+    while [x lt pw] [
+        int tx = x0 add x
+        if [tx ge 0 and tx lt w] [
+            int at = wad.i32 lump, [8 add x mul 4]
+            int last = 0 sub 1
+            int guard = 0
+            while [guard lt 256] [
+                int row = wad.u8 lump, at
+                if [row eq 255 or at lt 8 or at ge wad.size lump] [ break ]
+                # Tall patches store each post relative to the one before.
+                if [row le last] [ row = row add last ]
+                last = row
+                int len = wad.u8 lump, [at add 1]
+                int j = 0
+                while [j lt len] [
+                    int ty = y0 add row add j
+                    if [ty ge 0 and ty lt h] [ out[tx mul h add ty] = wad.u8 lump, [at add 3 add j] ]
+                    j = j add 1
+                ]
+                at = at add len add 4
+                guard = guard add 1
+            ]
+        ]
+        x = x add 1
+    ]
+    = 0
+]
+
+# Decoded picture for a lump number; 0 is a blank picture used for anything missing.
+pub fn pic [int lump] int [
+    if [lump lt 0 or lump ge wad.count] [ = 0 ]
+    if [pic_of_lump[lump] ne 0] [ = pic_of_lump[lump] ]
+    int w = wad.i16 lump, 0
+    int h = wad.i16 lump, 2
+    if [w le 0 or h le 0 or w gt 2048 or h gt 2048 or wad.size lump lt 8 add w mul 4] [ = 0 ]
+    int id = pic_count
+    pic_count = pic_count add 1
+    pic_of_lump[lump] = id
+    pics[id].w = w
+    pics[id].h = h
+    pics[id].left = wad.i16 lump, 4
+    pics[id].top = wad.i16 lump, 6
+    pics[id].lump = lump
+    ptr int px = sys.alloc [w mul h]
+    int i = 0
+    while [i lt w mul h] [
+        px[i] = 0 sub 1
+        i = i add 1
+    ]
+    blit lump, px, w, h, 0, 0
+    pics[id].px = px
+    = id
+]
+
+pub fn named [str name] int [
+    int lump = wad.find name
+    = pic lump
+]
+
+# ---- Wall textures ------------------------------------------------------------------------
+ptr int patch_lumps = null
+int patch_count = 0
+
+fn read_textures [str name] int [
+    int lump = wad.find name
+    if [lump lt 0] [ = 0 ]
+    int n = wad.i32 lump, 0
+    int i = 0
+    while [i lt n and tex_count lt 8192] [
+        int at = wad.i32 lump, [4 add i mul 4]
+        int w = wad.i16 lump, [at add 12]
+        int h = wad.i16 lump, [at add 14]
+        if [w lt 1 or w gt 4096] [ w = 1 ]
+        if [h lt 1 or h gt 1024] [ h = 1 ]
+        texs[tex_count].n1 = wad.name1 lump, at
+        texs[tex_count].n2 = wad.name2 lump, at
+        texs[tex_count].w = w
+        texs[tex_count].h = h
+        texs[tex_count].px = null
+        texs[tex_count].lump = lump
+        texs[tex_count].at = at
+        tex_now[tex_count] = tex_count
+        tex_count = tex_count add 1
+        i = i add 1
+    ]
+    = 0
+]
+
+fn seek_tex [int a, int b] int [
+    # "-" means no texture.
+    if [a eq 45 or a eq 0] [ = 0 ]
+    int i = 1
+    while [i lt tex_count] [
+        if [texs[i].n1 eq a and texs[i].n2 eq b] [ = i ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Texture number for a name inside a lump. 0 means none.
+pub fn tex_at [int lump, int at] int [
+    int a = wad.name1 lump, at
+    int b = wad.name2 lump, at
+    = seek_tex a, b
+]
+
+pub fn tex_named [str name] int [
+    int a = wad.text1 name
+    int b = wad.text2 name
+    = seek_tex a, b
+]
+
+# Assemble a texture from its patches the first time it is needed.
+pub fn tex_pixels [int id] ptr int [
+    if [texs[id].px] [ = texs[id].px ]
+    int w = texs[id].w
+    int h = texs[id].h
+    ptr int px = sys.alloc [w mul h]
+    int i = 0
+    while [i lt w mul h] [
+        px[i] = 0 sub 1
+        i = i add 1
+    ]
+    int lump = texs[id].lump
+    int at = texs[id].at
+    int n = wad.i16 lump, [at add 20]
+    i = 0
+    while [i lt n] [
+        int p = at add 22 add i mul 10
+        int which = wad.u16 lump, [p add 4]
+        if [which lt patch_count and patch_lumps[which] ge 0] [
+            int px0 = wad.i16 lump, p
+            int py0 = wad.i16 lump, [p add 2]
+            blit patch_lumps[which], px, w, h, px0, py0
+        ]
+        i = i add 1
+    ]
+    texs[id].px = px
+    = px
+]
+
+# ---- Flats --------------------------------------------------------------------------------
+# A flat is found by lump, so its number stays small and its pixels sit in one array.
+pub fn flat_of [int lump] int [
+    if [lump lt 0 or wad.size lump lt 4096] [ = 0 ]
+    int i = 1
+    while [i lt flat_count] [
+        if [flat_lump[i] eq lump] [ = i ]
+        i = i add 1
+    ]
+    if [flat_count ge 1024] [ = 0 ]
+    int id = flat_count
+    flat_count = flat_count add 1
+    flat_lump[id] = lump
+    flat_now[id] = id
+    i = 0
+    while [i lt 4096] [
+        flat_px[id mul 4096 add i] = wad.u8 lump, i
+        i = i add 1
+    ]
+    = id
+]
+
+pub fn flat_at [int lump, int at] int [
+    int found = wad.find_at lump, at
+    if [found ge 0 and found eq wad.find 'F_SKY1'] [ = sky_flat ]
+    = flat_of found
+]
+
+# ---- Animation ----------------------------------------------------------------------------
+arr str 9 flat_first = ['NUKAGE1', 'FWATER1', 'SWATER1', 'LAVA1', 'BLOOD1', 'RROCK05', 'SLIME01', 'SLIME05', 'SLIME09']
+arr str 9 flat_last = ['NUKAGE3', 'FWATER4', 'SWATER4', 'LAVA4', 'BLOOD3', 'RROCK08', 'SLIME04', 'SLIME08', 'SLIME12']
+arr str 13 tex_first = ['BLODGR1', 'SLADRIP1', 'BLODRIP1', 'FIREWALA', 'GSTFONT1', 'FIRELAVA', 'FIREMAG1', 'FIREBLU1', 'ROCKRED1', 'BFALL1', 'SFALL1', 'WFALL1', 'DBRAIN1']
+arr str 13 tex_last = ['BLODGR4', 'SLADRIP3', 'BLODRIP4', 'FIREWALL', 'GSTFONT3', 'FIRELAV3', 'FIREMAG3', 'FIREBLU2', 'ROCKRED3', 'BFALL4', 'SFALL4', 'WFALL4', 'DBRAIN4']
+ptr int flat_from = null
+ptr int flat_len = null
+
+fn load_animations [] int [
+    flat_from = sys.alloc 9
+    flat_len = sys.alloc 9
+    int i = 0
+    while [i lt 9] [
+        int a = wad.find flat_first[i]
+        int b = wad.find flat_last[i]
+        flat_len[i] = 0
+        if [a ge 0 and b ge a and b sub a lt 16] [
+            int k = a
+            while [k le b] [
+                int id = flat_of k
+                if [k eq a] [ flat_from[i] = id ]
+                k = k add 1
+            ]
+            flat_len[i] = b sub a add 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn animate [int tic] int [
+    int step = tic div 8
+    int i = 0
+    while [i lt 9] [
+        int k = 0
+        while [k lt flat_len[i]] [
+            flat_now[flat_from[i] add k] = flat_from[i] add [k add step] mod flat_len[i]
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt 13] [
+        int a = tex_a[i]
+        int n = tex_b[i] sub a add 1
+        if [a gt 0 and n gt 1 and n lt 32] [
+            int k = 0
+            while [k lt n] [
+                tex_now[a add k] = a add [k add step] mod n
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+ptr int tex_a = null
+ptr int tex_b = null
+
+# The other half of a switch texture (SW1xxx and SW2xxx), or 0.
+pub fn switch_pair [int id] int [
+    int a = texs[id].n1
+    if [a band 65535 ne 22355] [ = 0 ]
+    int digit = [a shr 16] band 255
+    if [digit ne 49 and digit ne 50] [ = 0 ]
+    = seek_tex [a bxor [3 shl 16]], texs[id].n2
+]
+
+# ---- Sprites ------------------------------------------------------------------------------
+# view[sprite * 29 * 8 + frame * 8 + rotation] holds lump * 2 + mirrored, or -1.
+ptr int spr_name = null
+pub int spr_count = 0
+ptr int spr_view = null
+
+pub fn sprite_id [str name] int [
+    int key = wad.text1 name
+    int i = 0
+    while [i lt spr_count] [
+        if [spr_name[i] eq key] [ = i ]
+        i = i add 1
+    ]
+    if [spr_count ge 256] [ = 0 ]
+    spr_name[spr_count] = key
+    spr_count = spr_count add 1
+    = spr_count sub 1
+]
+
+fn put_view [int spr, int frame, int rot, int lump, int mirrored] int [
+    if [frame lt 0 or frame ge 29 or rot lt 0 or rot gt 8] [ = 0 ]
+    int base = [spr mul 29 add frame] mul 8
+    if [rot gt 0] [
+        spr_view[base add rot sub 1] = lump mul 2 add mirrored
+        = 0
+    ]
+    int r = 0
+    while [r lt 8] [
+        spr_view[base add r] = lump mul 2 add mirrored
+        r = r add 1
+    ]
+    = 0
+]
+
+# Call after every sprite_id, once the game has said which sprites it uses.
+pub fn load_sprites [] int [
+    int i = 0
+    while [i lt 256 mul 232] [
+        spr_view[i] = 0 sub 1
+        i = i add 1
+    ]
+    i = 0
+    while [i lt wad.count] [
+        int a = wad.lump1 i
+        int b = wad.lump2 i
+        if [wad.size i gt 8] [
+            int s = 0
+            while [s lt spr_count] [
+                if [spr_name[s] eq a] [
+                    int f = [b band 255] sub 65
+                    int r = [[b shr 8] band 255] sub 48
+                    put_view s, f, r, i, 0
+                    int f2 = [[b shr 16] band 255] sub 65
+                    int r2 = [[b shr 24] band 255] sub 48
+                    if [f2 ge 0] [ put_view s, f2, r2, i, 1 ]
+                    break
+                ]
+                s = s add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Picture number * 2 + mirrored, or -1 when the sprite has no such frame.
+pub fn view [int spr, int frame, int rot] int [
+    if [frame lt 0 or frame ge 29] [ = 0 sub 1 ]
+    int v = spr_view[[spr mul 29 add frame] mul 8 add rot]
+    if [v lt 0] [ = v ]
+    int p = pic [v shr 1]
+    = p mul 2 add [v band 1]
+]
+
+pub fn load [] int [
+    if [load_palette [] eq 0] [ = 0 ]
+    pics = sys.alloc [wad.count add 1]
+    pic_of_lump = sys.alloc [wad.count add 1]
+    int i = 0
+    while [i le wad.count] [
+        pic_of_lump[i] = 0
+        i = i add 1
+    ]
+    # Picture 0 and flat 0 stand in for anything missing.
+    pic_count = 1
+    pics[0].w = 1
+    pics[0].h = 1
+    pics[0].left = 0
+    pics[0].top = 0
+    pics[0].lump = 0 sub 1
+    pics[0].px = sys.alloc 1
+    pics[0].px[0] = 0 sub 1
+    flat_px = sys.alloc [1024 mul 4096]
+    flat_lump = sys.alloc 1024
+    flat_now = sys.alloc 1024
+    i = 0
+    while [i lt 4096] [
+        flat_px[i] = 96
+        i = i add 1
+    ]
+    flat_lump[0] = 0 sub 1
+    flat_now[0] = 0
+    sky_flat = 1
+    flat_lump[1] = 0 sub 1
+    flat_now[1] = 1
+    flat_count = 2
+
+    int names = wad.find 'PNAMES'
+    if [names lt 0] [ = 0 ]
+    patch_count = wad.i32 names, 0
+    if [patch_count lt 0 or patch_count gt 65536] [ = 0 ]
+    patch_lumps = sys.alloc [patch_count add 1]
+    i = 0
+    while [i lt patch_count] [
+        patch_lumps[i] = wad.find_at names, [4 add i mul 8]
+        i = i add 1
+    ]
+    texs = sys.alloc 8192
+    tex_now = sys.alloc 8192
+    tex_count = 0
+    read_textures 'TEXTURE1'
+    read_textures 'TEXTURE2'
+    if [tex_count eq 0] [ = 0 ]
+    load_animations []
+    tex_a = sys.alloc 13
+    tex_b = sys.alloc 13
+    i = 0
+    while [i lt 13] [
+        tex_a[i] = tex_named tex_first[i]
+        tex_b[i] = tex_named tex_last[i]
+        i = i add 1
+    ]
+    spr_name = sys.alloc 256
+    spr_view = sys.alloc [256 mul 232]
+    = 1
+]

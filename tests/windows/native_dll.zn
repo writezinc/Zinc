@@ -1,0 +1,13 @@
+link 'kernel32.dll'
+extern fn GetCurrentProcessId [] int
+link 'msvcrt.dll'
+extern fn sqrt [float value] float
+extern fn abs [int n] int
+
+fn main [] int [
+    int pid = GetCurrentProcessId []
+    if [not pid or GetCurrentProcessId [] ne pid] [ = 1 ]
+    if [abs [0 sub 42] ne 42] [ = 2 ]
+    if [sqrt 20.25 ne 4.5] [ = 3 ]
+    = 0
+]

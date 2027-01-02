@@ -1,0 +1,22 @@
+# Slot promotion in functions that make calls, including calls without
+# arguments, whose empty payload was once a freed string literal.
+fn seven [] int [ = 7 ]
+fn step [int total, int i] int [ = total add i ]
+fn run [int limit] int [
+    int total = seven []
+    int last = 0
+    int i = 0
+    while [i lt limit] [
+        last = total
+        if [i mod 3 eq 0] [ total = total sub [seven []] ]
+        else [ total = step total, i ]
+        i = i add 1
+    ]
+    = total mul 100 add last
+]
+fn main [] int [
+    int result = run 20
+    io.print 'result [result]'
+    if [result ne 8566] [ = 1 ]
+    = 42
+]

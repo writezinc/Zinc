@@ -1,0 +1,5 @@
+use './modules/facade_private.zn'
+
+fn main [] int [
+    = 0
+]

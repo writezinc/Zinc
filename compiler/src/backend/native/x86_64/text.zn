@@ -1,0 +1,91 @@
+# Native text operations use the same length-prefixed mappings as sys.alloc
+# so that sys.free works on dynamically produced strings.
+fn native_lower_starts [bytes code, str out] int [
+    # Return false for either null operand. Compare until the prefix ends.
+    native_emit_bytes code, '49|192|72|133|255|116|25|72|133|246|116|20'
+    native_emit_bytes code, '138|22|132|210|116|12|56|23|117|10|72|255|199|72|255|198|235|238|255|192'
+    = native_store_eax code, out
+]
+
+fn native_lower_trim [bytes code, str out] int [
+    # ECX skips leading spaces, tabs, LF and CR. EDX tracks the position
+    # after the last non-whitespace byte. A null input yields [0,0).
+    native_emit_bytes code, '49|201|49|210|72|133|255|116|56'
+    native_emit_bytes code, '138|4|15|60|32|116|12|60|9|116|8|60|10|116|4|60|13|117|4|255|193|235|233'
+    native_emit_bytes code, '137|202|137|206|138|4|55|132|192|116|22|255|198'
+    native_emit_bytes code, '60|32|116|243|60|9|116|239|60|10|116|235|60|13|116|231|137|242|235|227|137|200'
+    native_store_eax code, '$native-call-arg:1'
+    native_emit_bytes code, '137|208'
+    native_store_eax code, '$native-call-arg:2'
+    = native_lower_dynamic_slice code, out
+]
+
+# RAX holds the source length. Reserve one more byte for the NUL.
+fn native_string_allocation [bytes code, str out] int [
+    native_emit_bytes code, '72|141|112|1'
+    native_map_payload code
+    native_store_rax code, out
+    = native_forward_jump code, '72|133|192|15|132'
+]
+
+fn native_text_buffer [bytes code, str out, int length] int [
+    native_byte code, 190
+    native_i32 code, length
+    native_map_payload code
+    native_store_rax code, out
+    = native_forward_jump code, '72|133|192|15|132'
+]
+
+fn native_lower_chr [bytes code, str out] int [
+    int failed = native_text_buffer code, out, 2
+    native_emit_bytes code, '72|137|199'
+    native_load code, '$native-call-arg:0', 0
+    # Truncate to one byte. The adjacent byte is zero from mmap.
+    native_emit_bytes code, '136|7'
+    = native_here code, failed
+]
+
+fn native_lower_int_str [bytes code, str out] int [
+    int failed = native_text_buffer code, out, 12
+    native_emit_bytes code, '72|137|199'
+    native_load code, '$native-call-arg:0', 0
+    # Save sign in R8D. Unsigned division handles the magnitude of INT_MIN.
+    native_emit_bytes code, '65|137|192|133|192|121|2|247|216|72|141|119|11|185|10|0|0|0'
+    # Write digits backwards from the terminator, then prepend '-' if needed.
+    native_emit_bytes code, '49|210|247|241|128|194|48|72|255|206|136|22|133|192|117|240'
+    native_emit_bytes code, '69|133|192|121|6|72|255|206|198|6|45'
+    # Move the result, including its NUL, to the start of the allocation.
+    native_emit_bytes code, '72|141|79|12|72|41|241|243|164'
+    = native_here code, failed
+]
+
+fn native_lower_read_line [bytes code, str out] int [
+    int failed = native_text_buffer code, out, 4096
+    # Read one byte at a time to leave the next line in stdin. Retry EINTR.
+    native_emit_bytes code, '72|137|198|73|137|192|49|255|186|1|0|0|0'
+    native_emit_bytes code, '49|192|15|5|131|248|252|116|247|133|192|126|22'
+    # Stop at LF or 4095 bytes, matching the LLVM runtime.
+    native_emit_bytes code, '128|62|10|116|40|72|255|198|73|141|128|255|15|0|0|72|57|198|117|223|235|23'
+    # At EOF keep a partial line, or unmap the empty buffer and return null.
+    native_emit_bytes code, '76|57|198|117|18|73|141|120|248|72|139|55|184|11|0|0|0|15|5|49|192|235|6'
+    native_emit_bytes code, '198|6|0|76|137|192'
+    native_store_rax code, out
+    = native_here code, failed
+]
+
+fn native_lower_print_line [bytes code, str value] int [
+    native_load_pointer code, value, 0
+    if [g_native_windows] [ = win_print code ]
+    if [g_scg_mixed] [
+        native_emit_bytes code, '72|137|199'
+        = native_cc_call code, 'zinc_scg_print'
+    ]
+    # Treat null as an empty line. Find the length in RDX.
+    native_emit_bytes code, '72|137|198|49|210|72|133|246|116|46|128|60|22|0|116|5|72|255|194|235|245'
+    # Advance RSI after partial writes and retry interrupted writes.
+    native_emit_bytes code, '72|133|210|116|30|191|1|0|0|0|184|1|0|0|0|15|5|131|248|252|116|234'
+    native_emit_bytes code, '72|133|192|126|40|72|1|198|72|41|194|235|221'
+    # Write a newline from the red zone.
+    native_emit_bytes code, '198|68|36|255|10|72|141|116|36|255|186|1|0|0|0|191|1|0|0|0'
+    = native_emit_bytes code, '184|1|0|0|0|15|5|131|248|252|116|244'
+]

@@ -1,0 +1,418 @@
+# Windows x64 console programs. Internal calls use Zinc's private ABI.
+# Cross into the Microsoft ABI only at the entry point and CRT calls.
+bool g_native_windows = false
+
+# A DLL owns a null-terminated range in both PE thunk tables. Each
+# imported name gets one thunk, shared by all of its RIP-relative calls.
+struct WinFix [
+    int offset
+    ptr WinFix next
+]
+struct WinImport [
+    str name
+    ptr WinFix calls
+    ptr WinImport next
+]
+struct WinLibrary [
+    str name
+    ptr WinImport symbols
+    ptr WinLibrary next
+]
+ptr WinLibrary g_win_libraries = null
+int g_win_library_count = 0
+int g_win_symbol_count = 0
+int g_win_name_bytes = 0
+str g_win_dlls = ''
+str g_win_bindings = ''
+
+fn win_link [str file, str library] int [
+    int n = str.len library
+    if [n lt 5 or n gt 255] [ = fatal 'Windows link requires a DLL filename' ]
+    str suffix = str.slice library, [n sub 4], n
+    if [not str.eq suffix, '.dll' and not str.eq suffix, '.DLL'] [ = fatal 'expected a .dll library' ]
+    int i = 0
+    while [i lt n] [
+        int c = str.at library, i
+        if [not is_alpha c and not is_digit c and c ne 46 and c ne 45] [ = fatal 'invalid DLL filename' ]
+        i = i add 1
+    ]
+    g_win_dlls = map_put g_win_dlls, [module_key file], library
+    = 1
+]
+
+fn win_import_from [bytes code, str dll, str name] int [
+    ptr WinLibrary lib = g_win_libraries
+    while [lib] [
+        if [str.eq lib.name, dll] [ break ]
+        lib = lib.next
+    ]
+    if [not lib] [
+        lib = sys.alloc 1
+        if [not lib] [ = native_reject 'cannot allocate DLL import' ]
+        lib[0] = WinLibrary [[ir_copy_text dll], null, g_win_libraries]
+        g_win_libraries = lib
+        g_win_library_count = g_win_library_count add 1
+        g_win_name_bytes = g_win_name_bytes add [str.len dll] add 2
+    ]
+    ptr WinImport entry = lib.symbols
+    while [entry] [
+        if [str.eq entry.name, name] [ break ]
+        entry = entry.next
+    ]
+    if [not entry] [
+        entry = sys.alloc 1
+        if [not entry] [ = native_reject 'cannot allocate DLL symbol' ]
+        entry[0] = WinImport [[ir_copy_text name], null, lib.symbols]
+        lib.symbols = entry
+        g_win_symbol_count = g_win_symbol_count add 1
+        g_win_name_bytes = g_win_name_bytes add [str.len name] add 4
+    ]
+    ptr WinFix fix = sys.alloc 1
+    if [not fix] [ = native_reject 'cannot allocate import patch' ]
+    native_emit_bytes code, '255|21'
+    fix[0] = WinFix [g_native_code_len, entry.calls]
+    entry.calls = fix
+    = native_i32 code, 0
+]
+
+fn win_import [bytes code, str name] int [
+    = win_import_from code, 'msvcrt.dll', name
+]
+
+fn win_write_imports [bytes image, int raw, int rva, int imports, int lookup, int iat, int cursor] int [
+    int descriptor = raw add imports
+    int slot = 0
+    ptr WinLibrary lib = g_win_libraries
+    while [lib] [
+        object_u image, descriptor, [rva add lookup add slot], 4
+        object_u image, [descriptor add 12], [rva add cursor], 4
+        object_u image, [descriptor add 16], [rva add iat add slot], 4
+        object_string image, [raw add cursor], lib.name
+        cursor = [cursor add str.len lib.name add 2] band [0 sub 2]
+        ptr WinImport entry = lib.symbols
+        while [entry] [
+            object_u image, [raw add lookup add slot], [rva add cursor], 8
+            object_u image, [raw add iat add slot], [rva add cursor], 8
+            object_string image, [raw add cursor add 2], entry.name
+            cursor = [cursor add str.len entry.name add 4] band [0 sub 2]
+            ptr WinFix fix = entry.calls
+            while [fix] [
+                int displacement = rva add iat add slot sub 4096 sub fix.offset sub 4
+                object_u image, [512 add fix.offset], displacement, 4
+                fix = fix.next
+            ]
+            slot = slot add 8
+            entry = entry.next
+        ]
+        slot = slot add 8
+        descriptor = descriptor add 20
+        lib = lib.next
+    ]
+    = 1
+]
+
+
+fn win_call [bytes code, str name] int [
+    # All Zinc frames are aligned. Reserve the four home slots.
+    native_emit_bytes code, '72|131|236|32'
+    win_import code, name
+    = native_emit_bytes code, '72|131|196|32'
+]
+
+fn win_start [bytes code, int count] int [
+    # Reserve eight Win64 argument slots below the CRT output variables.
+    native_emit_bytes code, '72|131|236|120'
+    if [count] [
+        native_emit_bytes code, '72|141|76|36|64|72|141|84|36|72|76|141|68|36|80|69|49|201'
+        native_emit_bytes code, '72|141|68|36|88|72|137|68|36|32|68|137|76|36|88'
+        win_import code, '__wgetmainargs'
+        int bad_args = native_forward_jump code, '133|192|15|133'
+        # EDI=argc, RSI=wide argv, RBX=UTF-8 argv, R12D=index.
+        native_emit_bytes code, '139|124|36|64|72|139|116|36|72|141|79|1|186|8|0|0|0'
+        win_import code, 'calloc'
+        int bad_array = native_forward_jump code, '72|133|192|15|132'
+        native_emit_bytes code, '72|137|195|69|49|228'
+        int loop = g_native_code_len
+        int ready = native_forward_jump code, '65|57|252|15|141'
+        # Query the exact size including NUL, then convert with WC_ERR_INVALID_CHARS.
+        str input = '185|233|253|0|0|186|128|0|0|0|78|139|4|230|65|185|255|255|255|255'
+        native_emit_bytes code, input
+        native_emit_bytes code, '49|192|72|137|68|36|32|72|137|68|36|40|72|137|68|36|48|72|137|68|36|56'
+        win_import_from code, 'kernel32.dll', 'WideCharToMultiByte'
+        int invalid = native_forward_jump code, '133|192|15|132'
+        native_emit_bytes code, '65|137|197|137|193'
+        win_import code, 'malloc'
+        int failed = native_forward_jump code, '72|133|192|15|132'
+        native_emit_bytes code, '74|137|4|227|72|137|68|36|32|68|137|108|36|40'
+        native_emit_bytes code, input
+        native_emit_bytes code, '49|192|72|137|68|36|48|72|137|68|36|56'
+        win_import_from code, 'kernel32.dll', 'WideCharToMultiByte'
+        int mismatch = native_forward_jump code, '68|57|232|15|133'
+        native_emit_bytes code, '65|255|196|233'
+        native_i32 code, [loop sub g_native_code_len sub 4]
+        native_here code, bad_args
+        native_here code, bad_array
+        native_here code, invalid
+        native_here code, failed
+        native_here code, mismatch
+        native_emit_bytes code, '185|1|0|0|0'
+        win_import code, 'exit'
+        native_emit_bytes code, '15|11'
+        native_here code, ready
+        native_emit_bytes code, '72|137|222'
+    ]
+    # Main starts immediately after mov ecx,eax, call exit and ud2.
+    native_emit_bytes code, '232|10|0|0|0|137|193'
+    win_import code, 'exit'
+    = native_emit_bytes code, '15|11'
+]
+
+fn win_allocate [bytes code] int [
+    # Keep the standalone allocation header. RSI survives a Win64 call.
+    native_emit_bytes code, '72|131|198|8|72|137|242|185|1|0|0|0'
+    win_call code, 'calloc'
+    = native_emit_bytes code, '72|133|192|116|7|72|137|48|72|131|192|8'
+]
+
+fn win_free [bytes code, bool buffer] int [
+    # Bytes already point to their header. Ordinary allocations point past it.
+    int empty = native_forward_jump code, '72|133|192|15|132'
+    if [buffer] [ native_emit_bytes code, '72|137|193' ]
+    else [ native_emit_bytes code, '72|141|72|248' ]
+    win_call code, 'free'
+    if [buffer] [ native_emit_bytes code, '184|1|0|0|0' ]
+    = native_here code, empty
+]
+
+fn win_print [bytes code] int [
+    native_emit_bytes code, '72|137|193'
+    int present = native_forward_jump code, '72|133|201|15|133'
+    native_emit_bytes code, '185|10|0|0|0'
+    win_call code, 'putchar'
+    int done = native_forward_jump code, '233'
+    native_here code, present
+    win_call code, 'puts'
+    = native_here code, done
+]
+
+fn win_section [bytes image, int at, str name, int size, int rva, int raw, int flags] int [
+    object_string image, at, name
+    object_u image, [at add 8], size, 4
+    object_u image, [at add 12], rva, 4
+    object_u image, [at add 16], [[size add 511] band [0 sub 512]], 4
+    object_u image, [at add 20], raw, 4
+    = object_u image, [at add 36], flags, 4
+]
+
+# Fixed-base PE32+ with separate executable and writable sections.
+# The import descriptor, lookup table and address table follow Zinc data.
+fn win_write [str output, bytes code, bytes data] int [
+    int n = bytes.len code
+    int m = bytes.len data
+    int count = g_win_symbol_count
+    int room = 2143289344 sub 16384
+    if [n gt room or m gt [room sub n]] [ = native_reject 'PE image too large' ]
+    room = room sub n sub m
+    # At most one DLL descriptor and two pairs of thunks per symbol.
+    if [g_win_name_bytes lt 0 or g_win_name_bytes gt room or count gt [[room sub g_win_name_bytes] div 52]] [ = native_reject 'PE imports too large' ]
+    int raw = [512 add n add 511] band [0 sub 512]
+    int rva = [4096 add n add 4095] band [0 sub 4096]
+    int imports = object_align8 m
+    int directory = [g_win_library_count add 1] mul 20
+    int lookup = object_align8 [imports add directory]
+    int width = [count add g_win_library_count] mul 8
+    int iat = lookup add width
+    int cursor = iat add width
+    int size = cursor add g_win_name_bytes
+    int padded = [size add 511] band [0 sub 512]
+    bytes image = bytes.alloc [raw add padded]
+    if [not image] [ = native_reject 'cannot allocate PE image' ]
+    object_string image, 0, 'MZ'
+    object_u image, 60, 128, 4
+    object_string image, 128, 'PE'
+    object_u image, 132, 34404, 2
+    object_u image, 134, 2, 2
+    object_u image, 148, 240, 2
+    object_u image, 150, 35, 2
+    # Optional header at 152. Align sections to 4 KiB and files to 512.
+    object_u image, 152, 523, 2
+    object_u image, 156, [raw sub 512], 4
+    object_u image, 160, padded, 4
+    object_u image, 168, [4096 add g_native_entry_offset], 4
+    object_u image, 172, 4096, 4
+    object_u image, 176, 4194304, 8
+    object_u image, 184, 4096, 4
+    object_u image, 188, 512, 4
+    object_u image, 192, 6, 2
+    object_u image, 200, 6, 2
+    object_u image, 208, [[rva add size add 4095] band [0 sub 4096]], 4
+    object_u image, 212, 512, 4
+    object_u image, 220, 3, 2
+    object_u image, 222, 256, 2
+    # Commit the reserved stack upfront since native frames lack __chkstk.
+    object_u image, 224, 8388608, 8
+    object_u image, 232, 8388608, 8
+    object_u image, 240, 1048576, 8
+    object_u image, 248, 4096, 8
+    object_u image, 260, 16, 4
+    object_u image, 272, [rva add imports], 4
+    object_u image, 276, directory, 4
+    object_u image, 360, [rva add iat], 4
+    object_u image, 364, width, 4
+    win_section image, 392, '.text', n, 4096, 512, 1610612768
+    win_section image, 432, '.data', size, rva, raw, [0 sub 1073741760]
+    native_elf_copy image, 512, code
+    native_elf_copy image, raw, data
+    win_write_imports image, raw, rva, imports, lookup, iat, cursor
+    ptr NativeRelocation item = g_native_relocations
+    while [item] [
+        if [item.kind eq 1] [
+            object_u image, [raw add item.offset], [4194304 add rva add item.addend], 8
+        ] else [
+            if [item.kind ne 2] [ = native_reject 'unexpected PE data relocation' ]
+            object_u image, [512 add item.offset], [rva sub 4096 sub item.offset add item.addend], 4
+        ]
+        item = item.next
+    ]
+    int ok = fs.write_bytes output, image
+    bytes.free image
+    = ok
+]
+
+# getchar translates CRLF in the CRT's default text mode. Preserve the
+# buffer and index across calls in Win64 nonvolatile registers RDI and RSI.
+fn win_read_line [bytes code, str out] int [
+    int failed = native_text_buffer code, out, 4096
+    native_emit_bytes code, '72|137|199|49|246'
+    int loop = g_native_code_len
+    win_call code, 'getchar'
+    int eof = native_forward_jump code, '133|192|15|136'
+    int newline = native_forward_jump code, '131|248|10|15|132'
+    native_emit_bytes code, '136|4|55|255|198|129|254|255|15|0|0|15|130'
+    native_i32 code, [loop sub g_native_code_len sub 4]
+    native_here code, eof
+    int partial = native_forward_jump code, '133|246|15|133'
+    native_emit_bytes code, '72|137|248'
+    win_free code, false
+    native_emit_bytes code, '49|192'
+    native_store_rax code, out
+    native_here code, partial
+    native_here code, newline
+    = native_here code, failed
+]
+
+fn win_path_call [bytes code, str out, str name] int [
+    if [not str.eq name, 'process.env'] [ = native_reject str.concat 'unsupported Windows call: ', name ]
+    int missing = native_forward_jump code, '49|192|72|133|255|15|132'
+    native_emit_bytes code, '72|137|249'
+    win_call code, 'getenv'
+    native_here code, missing
+    = native_store_rax code, out
+]
+
+# Private Zinc module for the higher-level Windows operations. Keep the
+# low-level CRT declarations isolated from application extern declarations.
+str g_win_module = ''
+
+fn win_runtime_name [str name] str [
+    if [str.eq name, 'fs.read_text' or str.eq name, 'io.read_text'] [ = 'read_text' ]
+    if [str.eq name, 'fs.write_text' or str.eq name, 'io.write_text'] [ = 'write_text' ]
+    if [str.eq name, 'fs.read_bytes'] [ = 'read_bytes' ]
+    if [str.eq name, 'fs.write_bytes'] [ = 'write_bytes' ]
+    if [str.eq name, 'fs.copy'] [ = 'copy_file' ]
+    if [str.eq name, 'fs.list'] [ = 'list_files' ]
+    if [str.eq name, 'fs.cwd'] [ = 'cwd' ]
+    if [str.eq name, 'path.join'] [ = 'join' ]
+    if [str.eq name, 'path.normalize'] [ = 'normalize' ]
+    if [str.eq name, 'path.basename'] [ = 'basename' ]
+    if [str.eq name, 'path.dirname'] [ = 'dirname' ]
+    if [str.eq name, 'path.ext'] [ = 'extension' ]
+    if [str.eq name, 'process.exec'] [ = 'execute' ]
+    if [str.eq name, 'process.spawn'] [ = 'spawn_child' ]
+    if [str.eq name, 'process.wait'] [ = 'wait_child' ]
+    if [str.eq name, 'fs.exists'] [ = 'exists' ]
+    if [str.eq name, 'fs.mkdir'] [ = 'make_dir' ]
+    if [str.eq name, 'fs.rmdir'] [ = 'remove_dir' ]
+    if [str.eq name, 'fs.chdir'] [ = 'change_dir' ]
+    if [str.eq name, 'fs.rename'] [ = 'rename_path' ]
+    if [str.eq name, 'fs.remove'] [ = 'remove_path' ]
+    = ''
+]
+
+fn win_load_runtime [str source] str [
+    # Scan tokens so comments, strings and unused modules add no imports.
+    reset source
+    str previous = ''
+    str prefix = ''
+    while [not str.eq g_kind, 'eof' and not g_fatal_error] [
+        bool needed = false
+        if [str.eq g_kind, 'id'] [
+            if [str.eq previous, 'fn' and str.eq g_text, 'mkstemp'] [ needed = true ]
+            if [str.len prefix] [ needed = str.len win_runtime_name [str.concat prefix, g_text] ne 0 ]
+        ]
+        if [needed] [
+            str root = process.env 'ZINC_ROOT'
+            if [not root] [ root = '.' ]
+            g_win_module = path_normalize path_append_part root, 'runtime/windows.zn'
+            str library = load_module g_win_module
+            = str.concat library, source
+        ]
+        prefix = ''
+        if [str.eq g_kind, 'dot'] [ prefix = str.concat previous, '.' ]
+        previous = g_text
+        next_tok 0
+    ]
+    = source
+]
+
+# Spill arguments five and six before remapping R8/R9. Later arguments
+# were saved by native_lower_call. Reserve 32 bytes of shadow space and
+# enough outgoing stack slots to keep RSP aligned to 16 bytes.
+fn win_crt_call [bytes code, str out, str dll, str symbol, int count, str result_type] int [
+    if [count gt 8] [ = native_reject 'Windows DLL calls support at most eight arguments' ]
+    int frame = 32
+    if [count gt 4] [ frame = 48 ]
+    if [count gt 6] [ frame = 64 ]
+    native_emit_bytes code, '72|131|236'
+    native_byte code, frame
+    if [count ge 5] [ native_emit_bytes code, '76|137|68|36|32' ]
+    if [count ge 6] [ native_emit_bytes code, '76|137|76|36|40' ]
+    int i = 6
+    while [i lt count] [
+        str key = str.concat '$native-call-arg:', int.str i
+        int offset = native_slot_offset native_slot_get key
+        native_emit_bytes code, '72|139|132|36'
+        native_i32 code, [offset add frame]
+        native_emit_bytes code, '72|137|68|36'
+        native_byte code, [i mul 8]
+        i = i add 1
+    ]
+    if [count ge 4] [ native_emit_bytes code, '73|137|201' ]
+    if [count ge 3] [ native_emit_bytes code, '73|137|208' ]
+    if [count ge 2] [ native_emit_bytes code, '72|137|242' ]
+    if [count ge 1] [ native_emit_bytes code, '72|137|249' ]
+    if [str.len dll] [ win_import_from code, dll, symbol ]
+    else [ win_import code, symbol ]
+    native_emit_bytes code, '72|131|196'
+    native_byte code, frame
+    # The internal ABI transports binary64 in RAX. Win64 returns it in XMM0.
+    if [str.eq result_type, 'float'] [ native_emit_bytes code, '102|72|15|126|192' ]
+    if [str.len dll] [ = native_store_rax code, out ]
+    if [str.eq symbol, '_telli64'] [
+        # Reject negative positions and lengths above INT_MAX before narrowing.
+        native_emit_bytes code, '72|61|255|255|255|127|118|5|184|255|255|255|255'
+    ]
+    if [str.eq symbol, '_wfindfirst64' or str.eq symbol, '_wspawnvp'] [
+        # INVALID_HANDLE_VALUE is a pointer-sized -1.
+        native_emit_bytes code, '72|131|248|255|117|2|49|192'
+    ]
+    = native_store_rax code, out
+]
+
+# File operations used by the compiler to publish finished outputs.
+fn win_file_symbol [str symbol, str abi] str [
+    if [str.eq symbol, 'close' and str.eq abi, 'i32>i32'] [ = '_close' ]
+    if [str.eq symbol, 'unlink' and str.eq abi, 'ptr>i32'] [ = '_unlink' ]
+    if [str.eq symbol, 'rename' and str.eq abi, 'ptr,ptr>i32'] [ = 'rename' ]
+    = ''
+]

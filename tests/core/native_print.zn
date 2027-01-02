@@ -1,0 +1,4 @@
+fn main [] int [
+    io.print 'native output'
+    = 42
+]

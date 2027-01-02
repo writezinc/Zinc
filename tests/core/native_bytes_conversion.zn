@@ -1,0 +1,34 @@
+fn main [] int [
+    bytes text_bytes = bytes.from_str 'Zinc'
+    if [bytes.len text_bytes ne 4] [ = 1 ]
+    if [bytes.at text_bytes, 0 ne 90] [ = 2 ]
+    if [bytes.at text_bytes, 3 ne 99] [ = 3 ]
+    str text = bytes.to_str text_bytes
+    if [str.eq text, 'Zinc' ne 1] [ = 4 ]
+
+    bytes clone = bytes.from_str text
+    if [bytes.eq text_bytes, clone ne 1] [ = 5 ]
+    if [bytes.set clone, 0, 88 ne 1] [ = 6 ]
+    if [bytes.eq text_bytes, clone ne 0] [ = 7 ]
+    if [bytes.eq null, null ne 1] [ = 8 ]
+    if [bytes.eq null, text_bytes ne 0] [ = 9 ]
+
+    bytes empty = bytes.from_str null
+    if [bytes.len empty ne 0] [ = 10 ]
+    str empty_text = bytes.to_str empty
+    if [str.len empty_text ne 0] [ = 11 ]
+    if [bytes.ptr text_bytes eq null] [ = 12 ]
+    if [bytes.ptr null ne null] [ = 13 ]
+
+    bytes binary = bytes.alloc 2
+    if [bytes.set binary, 0, 65 ne 1] [ = 14 ]
+    if [bytes.set binary, 1, 0 ne 1] [ = 15 ]
+    str binary_text = bytes.to_str binary
+    if [str.eq binary_text, 'A' ne 1] [ = 16 ]
+
+    bytes.free binary
+    bytes.free empty
+    bytes.free clone
+    bytes.free text_bytes
+    = 42
+]

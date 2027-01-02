@@ -1,0 +1,23 @@
+# expect: use after free
+struct Node [
+    # sbc:own
+    str name
+    int score
+    # sbc:own
+    ptr Node next
+]
+
+fn make [str name] ptr Node [
+    ptr Node node = sys.alloc 1
+    node.name = str.slice name, 0, [str.len name]
+    = node
+]
+
+fn main [] int [
+    ptr Node n = make 'a'
+    str s = n.name
+    sys.free n.name
+    n.name = null
+    io.print s
+    = 0
+]

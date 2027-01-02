@@ -1,0 +1,322 @@
+use './torus' as gas
+use './kerr' as kr
+use './ink' as ink
+use './render' as render
+use 'zinc-math' as m
+
+# Count actual submissions, including frame pacing and camera rebuilds.
+# Idle refreshes of a cached image are excluded. Stage times are CPU times.
+# sbc:own
+ptr int history = null
+int head = 0
+int filled = 0
+int previous = 0
+int start = 0
+int frames = 0
+int fps = 0
+int interval = 0
+int disk = 0
+int glare = 0
+int composite = 0
+int disk_base = 0
+int glare_base = 0
+int composite_base = 0
+bool active = false
+
+pub fn prepare [] int [
+    history = sys.alloc 108
+    idle []
+    if [not history] [ = 0 ]
+    = 1
+]
+
+pub fn release [] int [
+    sys.free history
+    history = null
+    = 0
+]
+
+fn restart [int now] int [
+    frames = 0
+    start = now
+    disk_base = render.emission_ms
+    glare_base = render.bloom_ms
+    composite_base = render.compose_ms
+    = 0
+]
+
+pub fn idle [] int [
+    active = false
+    filled = 0
+    head = 0
+    fps = 0
+    disk = 0 sub 1
+    glare = 0 sub 1
+    composite = 0 sub 1
+    = 0
+]
+
+pub fn submitted [int now] int [
+    if [not active] [
+        active = true
+        previous = now
+        = restart now
+    ]
+    history[head] = now sub previous
+    head = [head add 1] mod 108
+    if [filled lt 108] [ filled = filled add 1 ]
+    previous = now
+    frames = frames add 1
+    int dt = now sub start
+    if [dt ge 500] [
+        fps = [1000 mul frames add dt div 2] div dt
+        interval = [10 mul dt add frames div 2] div frames
+        disk = [[render.emission_ms sub disk_base] mul 10 add frames div 2] div frames
+        glare = [[render.bloom_ms sub glare_base] mul 10 add frames div 2] div frames
+        composite = [[render.compose_ms sub composite_base] mul 10 add frames div 2] div frames
+        restart now
+    ]
+    = 0
+]
+
+int white = 16777215
+int muted = 11579568
+
+fn graph [] int [
+    # One horizontal sample per presented frame, 0..50 ms. Dotted lines
+    # mark the 30 and 60 fps budgets, with overshoots in white.
+    int i = 0
+    while [i lt 108] [
+        int x = 34 add 2 mul i
+        if [i mod 3 eq 0] [
+            ink.box x, 91, 2, 1, 5263440
+            ink.box x, 101, 2, 1, 5263440
+        ]
+        if [i ge 108 sub filled] [
+            int dt = history[[head add i] mod 108]
+            int h = m.clamp_int [dt mul 3 div 5], 1, 30
+            int color = muted
+            if [dt gt 33] [ color = white ]
+            ink.box x, [112 sub h], 2, h, 2960685
+            ink.box x, [111 sub h], 2, 2, color
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn draw [ptr int pixels, int width, bool preview, bool fast, bool paused, bool sky] int [
+    ink.target pixels, width
+    ink.label 34, 32, 'FRAME TIME', 1, muted
+    ink.label 202, 32, 'F3  HIDE', 1, muted
+    int x = 34
+    if [paused or sky] [
+        if [paused] [ ink.label x, 54, 'PAUSED', 2, white ]
+        else [ ink.label x, 54, 'STATIC SKY', 2, muted ]
+    ] else [
+        if [fps gt 0] [
+            x = ink.number x, 49, fps, 4, white
+            ink.millis 218, 60, interval, 2, white
+        ] else [
+            x = ink.label x, 49, '--', 4, white
+            ink.label 194, 60, '--', 2, white
+        ]
+        ink.label [x add 6], 60, 'FPS', 2, white
+        ink.label 226, 60, 'MS', 2, muted
+    ]
+    graph []
+    if [preview] [ ink.label 34, 125, 'MESH MS', 1, muted ]
+    else [ ink.label 34, 125, 'DISK MS', 1, muted ]
+    ink.label 114, 125, 'GLOW MS', 1, muted
+    ink.label 192, 125, 'COLOR MS', 1, muted
+    ink.millis 82, 140, disk, 2, white
+    ink.millis 162, 140, glare, 2, white
+    ink.millis 240, 140, composite, 2, white
+    ink.box 34, 165, 216, 1, 3815994
+    if [preview] [ ink.label 34, 176, '1280X720  MESH', 1, white ]
+    else [
+        if [fast] [ ink.label 34, 176, '640X360  FAST', 1, white ]
+        else [ ink.label 34, 176, '1280X720  FULL', 1, muted ]
+    ]
+    int hits = [render.samples [] add 500] div 1000
+    if [render.view_grid eq 2] [ ink.label 168, 176, 'GRID ONLY', 1, muted ]
+    else [
+        if [render.view_model gt 0] [ ink.label 168, 176, 'VOLUME / LTE', 1, muted ]
+        else [
+            x = ink.number 168, 176, hits, 1, white
+            ink.label x, 176, 'K DISK HITS', 1, muted
+        ]
+    ]
+    ink.box 34, 193, 216, 1, 3815994
+    ink.label 34, 204, 'SPIN', 1, muted
+    decimal 80, 204, kr.a
+    ink.label 144, 204, 'ISCO', 1, muted
+    decimal 174, 204, kr.inner
+    ink.label 210, 204, 'RG', 1, muted
+    = 0
+]
+
+fn decimal [int x, int y, float value] int [
+    int n = [m.fabs value mul 100.0 add 0.5] as int
+    if [value lt 0.0] [ ink.label [x sub 6], y, '-', 1, white ]
+    int end = ink.number x, y, [n div 100], 1, white
+    end = ink.label end, y, '.', 1, white
+    end = ink.number end, y, [n div 10 mod 10], 1, white
+    = ink.number end, y, [n mod 10], 1, white
+]
+
+float inner_angle = 0.0
+float middle_angle = 0.0
+float outer_angle = 0.0
+
+pub fn reset_angles [] int [
+    inner_angle = 0.0
+    middle_angle = 0.0
+    outer_angle = 0.0
+    = 0
+]
+
+pub fn advance [float dt] int [
+    inner_angle = inner_angle add dt mul kr.drag 3.0
+    middle_angle = middle_angle add dt mul kr.drag 4.5
+    outer_angle = outer_angle add dt mul kr.drag 6.0
+    = 0
+]
+
+# Equatorial locally nonrotating observers at fixed BL radius, seen
+# from the north pole. The short tails indicate the sense of rotation.
+fn orbit [int cx, int cy, float r, float phase] int [
+    float radius = r mul 11.0
+    float speed = kr.drag r
+    int i = 0
+    while [i lt 360] [
+        float p = m.to_float i mul 0.01745329252
+        int x = [radius mul m.cos p] as int
+        int y = [radius mul m.sin p] as int
+        ink.box [cx add x], [cy sub y], 1, 1, 5263440
+        i = i add 1
+    ]
+    i = 36
+    while [i ge 0] [
+        float angle = phase sub speed mul m.to_float i mul 0.25
+        int dx = [radius mul m.cos angle] as int
+        int dy = [radius mul m.sin angle] as int
+        int level = 240 sub i mul 6
+        ink.box [cx add dx sub 1], [cy sub dy sub 1], 3, 3, [level mul 65793]
+        if [i eq 0] [ ink.box [cx add dx sub 2], [cy sub dy sub 2], 5, 5, white ]
+        i = i sub 1
+    ]
+    = 0
+]
+
+pub fn diagram [ptr int pixels, int width] int [
+    ink.target pixels, width
+    int x = width sub 218
+    ink.label [x add 14], 32, 'FRAME DRAGGING', 1, white
+    ink.label [x add 150], 32, 'G HIDE', 1, muted
+    ink.box [x add 96], 121, 9, 1, muted
+    ink.box [x add 100], 117, 1, 9, muted
+    orbit [x add 100], 121, 3.0, inner_angle
+    orbit [x add 100], 121, 4.5, middle_angle
+    orbit [x add 100], 121, 6.0, outer_angle
+    ink.label [x add 14], 204, 'ZAMO    R   3 / 4.5 / 6 RG', 1, muted
+    = 0
+]
+
+# The endpoint for low spin can be well below 0.01 rg.
+fn radius_label [int x, float r] int [
+    if [r ge 0.1] [ = decimal x, 679, r ]
+    int digits = [r mul 1000000.0 add 0.5] as int
+    int place = 100000
+    x = ink.label x, 679, '0.', 1, white
+    while [place gt 0] [
+        x = ink.number x, 679, [digits div place mod 10], 1, white
+        place = place div 10
+    ]
+    = x
+]
+
+pub fn horizon_label [ptr int pixels, int width, float radius, bool paused] int [
+    ink.target pixels, width
+    int x = ink.label 32, 676, 'FREE FALL   R ', 2, white
+    radius_label x, radius
+    if [radius le kr.horizon] [
+        x = ink.label 264, 676, 'RG   INNER HORIZON ', 2, white
+        radius_label x, [kr.cauchy []]
+        if [radius le kr.cauchy []] [ ink.label 570, 676, 'BELOW INNER', 2, white ]
+        else [ ink.label 570, 676, 'BETWEEN', 2, white ]
+    ] else [
+        x = ink.label 264, 676, 'RG   OUTER HORIZON ', 2, white
+        radius_label x, kr.horizon
+        ink.label 570, 676, 'OUTSIDE', 2, white
+    ]
+    if [paused] [ ink.label 738, 676, 'PAUSED   F / I REPLAY   1 EXIT', 2, white ]
+    = 0
+]
+
+fn shortcut [int x, int y, str key, str action] int [
+    ink.label x, y, key, 2, 16777215
+    ink.label [x add 135], y, action, 2, 12040119
+    = 0
+]
+
+pub fn guide [ptr int pixels, bool show, int mode, bool rain, int model, bool gpu, bool hint] int [
+    ink.target pixels, 1280
+    if [mode eq 2 and hint and not show] [ ink.label 538, 58, 'SPACE GRID / 4 RG', 2, white ]
+    if [mode eq 2] [ model = 0 ]
+    if [mode eq 1 and rain and hint and not show] [ ink.label 496, 112, 'SPACE OVERLAY / 4 RG', 2, white ]
+    if [mode eq 3 and hint and not show] [ ink.label 550, 112, 'CELESTIAL GRID', 2, white ]
+    if [hint and not show] [
+        ink.label 538, 28, 'H / HOLD FOR HELP', 2, white
+        if [model gt 0 and gas.band gt 0] [
+            ink.number 601, 84, [360 add 40 mul gas.band], 2, white
+            ink.label 647, 84, 'NM', 2, white
+        ]
+        if [model eq 1] [ ink.label 548, 58, 'THERMAL TORUS', 2, white ]
+        if [model eq 2] [ ink.label 548, 58, 'TORUS / BETA 10', 2, white ]
+        if [model eq 3] [ ink.label 548, 58, 'TORUS / BETA 1', 2, white ]
+    ]
+    if [not show] [ = 0 ]
+    int y = 0
+    while [y lt 720] [
+        int x = 0
+        while [x lt 1280] [
+            int pos = y mul 1280 add x
+            int dim = [pixels[pos] shr 1] band 8355711
+            if [x ge 124 and x lt 1156 and y ge 82 and y lt 638] [
+                dim = [[dim shr 2] band 2039583] add 657930
+            ]
+            pixels[pos] = dim
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    ink.label 168, 121, 'CONTROLS', 3, white
+    ink.label 865, 126, 'RELEASE H TO CLOSE', 2, 12040119
+    ink.box 168, 166, 944, 1, 5263440
+    shortcut 168, 199, 'DRAG', 'ORBIT / LOOK AROUND'
+    shortcut 168, 235, 'ARROWS', 'TILT AND ROLL'
+    shortcut 168, 271, 'E / C', 'MOVE NEAR / FAR'
+    shortcut 168, 307, 'W / S', 'ZOOM / MOUSE WHEEL'
+    shortcut 168, 343, '1 - 7', 'CAMERA PRESETS'
+    shortcut 168, 379, 'F / I', 'FALL / EQUATORIAL FALL'
+    shortcut 168, 415, 'K / V', 'KERR / REVERSE SPIN'
+    shortcut 168, 451, 'A / Z', 'LOWER / RAISE SPIN'
+    shortcut 168, 487, 'G', 'FRAME DRAGGING'
+    shortcut 168, 523, 'R', 'RESET VIEW'
+    shortcut 665, 199, 'T / N', 'VOLUME / WAVELENGTH'
+    shortcut 665, 235, 'M', 'FIELD OFF / WEAK / STRONG'
+    shortcut 665, 271, 'D / B', 'DISK / FREQUENCY SHIFTS'
+    shortcut 665, 307, 'L / F3', 'GRIDS / DEBUG'
+    shortcut 665, 343, 'SPACE', 'PAUSE OR RESUME'
+    shortcut 665, 379, 'COMMA / .', 'SLOWER / FASTER'
+    shortcut 665, 415, 'MINUS / =', 'EXPOSURE'
+    shortcut 665, 451, 'Q', 'FAST MODE'
+    shortcut 665, 487, 'P', 'SAVE SCREENSHOT'
+    shortcut 665, 523, 'ESC', 'QUIT'
+    ink.box 168, 566, 944, 1, 5263440
+    if [gpu] [ ink.label 168, 591, 'CPU RAYS / OPENGL DISPLAY', 2, white ]
+    else [ ink.label 168, 591, 'CPU RAYS / X11 DISPLAY', 2, white ]
+    ink.label 815, 591, 'L / CYCLE GRID VIEWS', 2, 12040119
+    = 0
+]

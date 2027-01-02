@@ -1,0 +1,2331 @@
+# ztop reads Linux kernel counters directly and draws with ncurses.
+link 'ncursesw'
+link 'm'
+# sbc:borrow
+extern fn setlocale [int category, str locale] str
+use './disks.zn' as disks
+use './network.zn' as network
+use './system_stats.zn' as system_stats
+extern fn sin [float value] float
+extern fn cos [float value] float
+extern fn getpwuid [int uid] ptr str
+# sbc:borrow
+extern fn open [str path, int flags] int
+# sbc:borrow
+extern fn read [int fd, ptr char buffer, int size] int
+# sbc:borrow
+extern fn write [int fd, str buffer, int size] int
+extern fn close [int fd] int
+# sbc:new
+extern fn calloc [int count, int size] ptr char
+# sbc:borrow
+extern fn clock_gettime [int clock, ptr int value] int
+# sbc:borrow
+extern fn strstr [str text, str needle] ptr char
+# sbc:borrow
+extern fn strcmp [str left, str right] int
+extern fn echo [] int
+# sbc:borrow
+extern fn wgetnstr [ptr char window, ptr char buffer, int length] int
+extern fn initscr [] ptr char
+extern fn endwin [] int
+extern fn cbreak [] int
+extern fn noecho [] int
+extern fn curs_set [int visibility] int
+# sbc:borrow
+extern fn keypad [ptr char window, int enabled] int
+# sbc:borrow
+extern fn wtimeout [ptr char window, int delay] int
+# sbc:borrow
+extern fn wgetch [ptr char window] int
+# sbc:borrow
+extern fn mousemask [int mask, ptr int oldmask] int
+# sbc:borrow
+extern fn getmouse [ptr int event] int
+# sbc:borrow
+extern fn werase [ptr char window] int
+# sbc:borrow
+extern fn wrefresh [ptr char window] int
+# sbc:borrow
+extern fn wmove [ptr char window, int y, int x] int
+# sbc:borrow
+extern fn waddnstr [ptr char window, str value, int length] int
+# sbc:borrow
+extern fn getmaxx [ptr char window] int
+# sbc:borrow
+extern fn getmaxy [ptr char window] int
+extern fn start_color [] int
+extern fn use_default_colors [] int
+extern fn init_pair [int pair, int foreground, int background] int
+# sbc:borrow
+extern fn wattrset [ptr char window, int attributes] int
+# sbc:borrow
+extern fn statvfs [str path, ptr int data] int
+extern fn sysconf [int name] long
+# sbc:keep
+extern fn signal [int number, ptr char handler] ptr char
+extern fn syscall [int number, int a, int b, int c, int d] int
+# sbc:borrow
+extern fn wclrtoeol [ptr char window] int
+
+struct Point [
+    float x
+    float y
+    float z
+]
+struct CoreSample [
+    float total
+    float idle
+    int percent
+    int seen
+]
+struct UserEntry [
+    int uid
+    # sbc:own
+    str name
+]
+struct Process [
+    int pid
+    int parent_pid
+    int tree_depth
+    str name
+    str state
+    str command
+    str user
+    int threads
+    float rss
+    float ticks
+    float old_ticks
+    float start_time
+    int cpu
+]
+
+# sbc:own
+ptr UserEntry user_cache = null
+int user_cache_count = 0
+ptr char screen = null
+int width = 0
+int height = 0
+int cursor_pos = 0
+int count = 0
+# sbc:own
+ptr Process processes = null
+# sbc:own
+ptr Process previous = null
+int previous_count = 0
+int order = 0
+bool reverse_sort = false
+bool tree_mode = false
+int offset = 0
+bool scrollbar_dragging = false
+int scrollbar_grab = 0
+int selected_pid = 0
+float selected_start = 0.0
+int selected_position = 0
+str filter = null
+int interval = 1000
+int theme = 0
+# sbc:own
+str selected_interface = null
+float total_memory = 0
+float available_memory = 0
+float free_memory = 0
+float cached_memory = 0
+float swap_total = 0
+float swap_free = 0
+float cpu_total = 0
+float cpu_idle = 0
+float old_total = 0
+float old_idle = 0
+float net_rx = 0
+float net_tx = 0
+float old_rx = 0
+float old_tx = 0
+float rx_rate = 0
+float tx_rate = 0
+int cpu_percent = 0
+# core_ids enumerates online CPU IDs; core_samples is indexed by CPU ID.
+# sbc:own
+ptr CoreSample core_samples = null
+# sbc:own
+ptr int core_ids = null
+int core_count = 0
+int core_generation = 0
+float disk_total = 0
+float disk_free = 0
+int page_kb = 4
+int cores = 1
+bool first_sample = true
+bool paused = false
+bool utf8 = false
+int history_count = 0
+# sbc:own
+ptr int gpu_history = null
+int gpu_history_count = 0
+# sbc:own
+ptr int history = null
+# sbc:own
+ptr int memory_history = null
+int memory_history_count = 0
+# sbc:own
+ptr float rx_history = null
+# sbc:own
+ptr float tx_history = null
+int network_history_count = 0
+# sbc:own
+ptr int clock_buffer = null
+float last_sample_ms = 0.0
+float elapsed_ms = 1000.0
+# sbc:own
+ptr Point logo_points = null
+# sbc:own
+ptr int logo_faces = null
+# sbc:own
+ptr float logo_depth = null
+# sbc:own
+ptr int logo_shade = null
+float logo_angle = 0.0
+
+fn put [int y, int x, str value] int [
+    if [not value or y lt 0 or y ge height or x lt 0 or x ge width] [ = 0 ]
+    wmove screen, y, x
+    waddnstr screen, value, [[width sub x] mul 4]
+    = 0
+]
+fn number [int y, int x, float value] int [
+    str text = int.str [value as int]
+    if [text] [ put y, x, text
+        sys.free text ]
+    = 0
+]
+fn color [int pair] int [ wattrset screen, [pair shl 8] 
+    = 0]
+fn apply_theme [] int [
+    int accent = 5
+    int border = 4
+    if [theme eq 1] [ accent = 6 ]
+    if [theme eq 2] [ accent = 2 ]
+    init_pair 1, accent, [0 sub 1]
+    init_pair 2, accent, [0 sub 1]
+    init_pair 3, border, [0 sub 1]
+    init_pair 5, 5, [0 sub 1]
+    = 0
+]
+fn parse_number [str text] float [
+    int len = str.len text
+    while [cursor_pos lt len and [[str.at text, cursor_pos lt 48] or [str.at text, cursor_pos gt 57]]] [ cursor_pos = cursor_pos add 1 ]
+    float value = 0.0
+    while [cursor_pos lt len and [str.at text, cursor_pos ge 48] and [str.at text, cursor_pos le 57]] [
+        value = value mul 10.0 add [[str.at text, cursor_pos sub 48] as float]
+        cursor_pos = cursor_pos add 1
+    ]
+    = value
+]
+fn line_end [str text, int pos] int [
+    int len = str.len text
+    while [pos lt len and str.at text, pos ne 10] [ pos = pos add 1 ]
+    = pos
+]
+# procfs streams may return partial reads even when the buffer has space.
+fn read_proc [str path] str [
+    int fd = open path, 0
+    if [fd lt 0] [ = null ]
+    str result = str.concat '', ''
+    if [not result] [ close fd
+        = null ]
+    bool done = false
+    int total = 0
+    while [not done] [
+        # calloc guarantees a terminating NUL after the bytes read.
+        ptr char chunk = calloc 16385, 1
+        if [not chunk] [ sys.free result
+            close fd
+            = null ]
+        int size = read fd, chunk, 16384
+        if [size lt 0 or total add size gt 8388608] [
+            sys.free chunk
+            sys.free result
+            close fd
+            = null
+        ]
+        if [size eq 0] [ done = true ] else [
+            str next = str.concat result, [chunk as str]
+            sys.free result
+            if [not next] [ sys.free chunk
+                close fd
+                = null ]
+            result = next
+            total = total add size
+        ]
+        sys.free chunk
+    ]
+    close fd
+    = result
+]
+fn memory_read [] int [
+    str text = read_proc '/proc/meminfo'
+    if [not text] [ = 0 ]
+    total_memory = 0
+    available_memory = 0
+    free_memory = 0
+    cached_memory = 0
+    swap_total = 0
+    swap_free = 0
+    int pos = 0
+    int len = str.len text
+    while [pos lt len] [
+        int end = line_end text, pos
+        str line = str.slice text, pos, end
+        cursor_pos = 0
+        if [str.starts line, 'MemTotal:'] [ total_memory = parse_number line ]
+        if [str.starts line, 'MemAvailable:'] [ available_memory = parse_number line ]
+        if [str.starts line, 'MemFree:'] [ free_memory = parse_number line ]
+        if [str.starts line, 'Cached:'] [ cached_memory = parse_number line ]
+        if [str.starts line, 'SwapTotal:'] [ swap_total = parse_number line ]
+        if [str.starts line, 'SwapFree:'] [ swap_free = parse_number line ]
+        sys.free line
+        pos = end add 1
+    ]
+    sys.free text
+    if [not memory_history] [ memory_history = sys.alloc 240 ]
+    if [memory_history and total_memory gt 0] [
+        int percent = [[[total_memory sub available_memory] mul 100] div total_memory] as int
+        if [percent lt 0] [ percent = 0 ]
+        if [percent gt 100] [ percent = 100 ]
+        if [memory_history_count lt 240] [
+            memory_history[memory_history_count] = percent
+            memory_history_count = memory_history_count add 1
+        ] else [
+            int i = 1
+            while [i lt 240] [ memory_history[i sub 1] = memory_history[i]
+                i = i add 1 ]
+            memory_history[239] = percent
+        ]
+    ]
+    = 0
+]
+fn now_ms [] float [
+    if [clock_gettime 1, clock_buffer ne 0] [ = last_sample_ms add [interval as float] ]
+    float seconds = [clock_buffer[0] as float] add [[clock_buffer[1] as float] mul 4294967296.0]
+    float nanos = [clock_buffer[2] as float] add [[clock_buffer[3] as float] mul 4294967296.0]
+    = [seconds mul 1000.0] add [nanos div 1000000.0]
+]
+fn read_cores [str text] int [
+    if [not core_samples] [
+        core_samples = sys.alloc 4096
+        if [not core_samples] [ = 0 ]
+        int i = 0
+        while [i lt 4096] [
+            core_samples[i].total = 0.0
+            core_samples[i].idle = 0.0
+            core_samples[i].percent = 0
+            core_samples[i].seen = 0
+            i = i add 1
+        ]
+    ]
+    if [not core_ids] [ core_ids = sys.alloc 4096 ]
+    if [not core_ids] [ = 0 ]
+    core_generation = core_generation add 1
+    core_count = 0
+    int pos = 0
+    int len = str.len text
+    while [pos lt len] [
+        int end = line_end text, pos
+        if [end sub pos gt 4] [
+            str line = str.slice text, pos, end
+            if [line and str.starts line, 'cpu'] [
+                int digit = str.at line, 3
+                if [digit ge 48 and digit le 57] [
+                    cursor_pos = 3
+                    int id = [parse_number line] as int
+                    if [id ge 0 and id lt 4096] [
+                        float user = parse_number line
+                        float nice = parse_number line
+                        float system = parse_number line
+                        float idle = parse_number line
+                        float wait = parse_number line
+                        float irq = parse_number line
+                        float softirq = parse_number line
+                        float steal = parse_number line
+                        float total = user add nice add system add idle add wait add irq add softirq add steal
+                        float idle_total = idle add wait
+                        int percent = 0
+                        if [core_samples[id].seen eq core_generation sub 1 and core_samples[id].seen gt 0 and total gt core_samples[id].total] [
+                            float delta = total sub core_samples[id].total
+                            float busy = delta sub [idle_total sub core_samples[id].idle]
+                            if [busy lt 0] [ busy = 0 ]
+                            if [busy gt delta] [ busy = delta ]
+                            percent = [[busy mul 100] div delta] as int
+                        ]
+                        core_samples[id].total = total
+                        core_samples[id].idle = idle_total
+                        core_samples[id].percent = percent
+                        core_samples[id].seen = core_generation
+                        core_ids[core_count] = id
+                        core_count = core_count add 1
+                    ]
+                ]
+            ]
+            if [line] [ sys.free line ]
+        ]
+        pos = end add 1
+    ]
+    = 0
+]
+fn cpu_read [] int [
+    str text = read_proc '/proc/stat'
+    if [not text] [ = 0 ]
+    cursor_pos = 3
+    float user = parse_number text
+    float nice = parse_number text
+    float system = parse_number text
+    float idle = parse_number text
+    float wait = parse_number text
+    float irq = parse_number text
+    float softirq = parse_number text
+    float steal = parse_number text
+    cpu_total = user add nice add system add idle add wait add irq add softirq add steal
+    cpu_idle = idle add wait
+    cpu_percent = 0
+    if [not first_sample and cpu_total gt old_total] [
+        float delta = cpu_total sub old_total
+        float busy = delta sub [cpu_idle sub old_idle]
+        if [busy lt 0] [ busy = 0 ]
+        if [busy gt delta] [ busy = delta ]
+        cpu_percent = [[busy mul 100] div delta] as int
+    ]
+    read_cores text
+    if [history_count lt 240] [ history[history_count] = cpu_percent
+        history_count = history_count add 1 ] else [
+        int i = 1
+        while [i lt 240] [ history[i sub 1] = history[i]
+            i = i add 1 ]
+        history[239] = cpu_percent
+    ]
+    sys.free text
+    = 0
+]
+fn network_read [] int [
+    str text = read_proc '/proc/net/dev'
+    if [not text] [ = 0 ]
+    net_rx = 0
+    net_tx = 0
+    int pos = 0
+    int len = str.len text
+    while [pos lt len] [
+        int end = line_end text, pos
+        int colon = pos
+        while [colon lt end and str.at text, colon ne 58] [ colon = colon add 1 ]
+        if [colon lt end] [
+            int name_start = pos
+            while [name_start lt colon and str.at text, name_start eq 32] [ name_start = name_start add 1 ]
+            str name = str.slice text, name_start, colon
+            if [not str.eq name, 'lo'] [
+                cursor_pos = colon add 1
+                float rx = parse_number text
+                int field = 1
+                while [field lt 8] [ parse_number text
+                    field = field add 1 ]
+                float tx = parse_number text
+                net_rx = net_rx add rx
+                net_tx = net_tx add tx
+            ]
+            sys.free name
+        ]
+        pos = end add 1
+    ]
+    rx_rate = 0
+    tx_rate = 0
+    if [not first_sample and net_rx ge old_rx] [ rx_rate = [[net_rx sub old_rx] mul 1000] div elapsed_ms div 1024 ]
+    if [not first_sample and net_tx ge old_tx] [ tx_rate = [[net_tx sub old_tx] mul 1000] div elapsed_ms div 1024 ]
+    if [not rx_history] [ rx_history = sys.alloc 240 ]
+    if [not tx_history] [ tx_history = sys.alloc 240 ]
+    if [rx_history and tx_history] [
+        if [network_history_count lt 240] [
+            rx_history[network_history_count] = rx_rate
+            tx_history[network_history_count] = tx_rate
+            network_history_count = network_history_count add 1
+        ] else [
+            int i = 1
+            while [i lt 240] [
+                rx_history[i sub 1] = rx_history[i]
+                tx_history[i sub 1] = tx_history[i]
+                i = i add 1
+            ]
+            rx_history[239] = rx_rate
+            tx_history[239] = tx_rate
+        ]
+    ]
+    sys.free text
+    = 0
+]
+fn free_metric_history [] int [
+    if [core_samples] [
+        sys.free core_samples
+        core_samples = null
+    ]
+    if [core_ids] [
+        sys.free core_ids
+        core_ids = null
+    ]
+    if [memory_history] [
+        sys.free memory_history
+        memory_history = null
+    ]
+    if [rx_history] [
+        sys.free rx_history
+        rx_history = null
+    ]
+    if [tx_history] [
+        sys.free tx_history
+        tx_history = null
+    ]
+    = 0
+]
+fn unsigned_word [int value] float [
+    float result = value as float
+    if [value lt 0] [ result = result add 4294967296.0 ]
+    = result
+]
+fn disk_read [] int [
+    ptr int data = sys.alloc 32
+    if [not data] [ = 0 ]
+    if [statvfs '/', data eq 0] [
+        disk_total = [[unsigned_word data[4]] add [[unsigned_word data[5]] mul 4294967296.0]] mul [unsigned_word data[2]]
+        disk_free = [[unsigned_word data[8]] add [[unsigned_word data[9]] mul 4294967296.0]] mul [unsigned_word data[2]]
+    ]
+    sys.free data
+    = 0
+]
+fn free_processes [ptr Process list, int size] int [
+    int i = 0
+    while [i lt size] [
+        # sbc:trust
+        if [list[i].name] [ sys.free list[i].name ]
+        # sbc:trust
+        if [list[i].state] [ sys.free list[i].state ]
+        # sbc:trust
+        if [list[i].command] [ sys.free list[i].command ]
+        # sbc:trust
+        if [list[i].user] [ sys.free list[i].user ]
+        i = i add 1
+    ]
+    = 0
+]
+# Return an owned username, resolving each UID only once per session.
+fn read_process_user [str pid_text] str [
+    str prefix = str.concat '/proc/', pid_text
+    if [not prefix] [ = null ]
+    str path = str.concat prefix, '/status'
+    sys.free prefix
+    if [not path] [ = null ]
+    str status = read_proc path
+    sys.free path
+    if [not status] [ = null ]
+    int pos = 0
+    int length = str.len status
+    bool found = false
+    int uid = 0
+    while [pos lt length and not found] [
+        int end = line_end status, pos
+        if [end sub pos ge 4] [
+            if [str.at status, pos eq 85 and str.at status, [pos add 1] eq 105 and str.at status, [pos add 2] eq 100 and str.at status, [pos add 3] eq 58] [
+                cursor_pos = pos add 4
+                uid = [parse_number status] as int
+                found = true
+            ]
+        ]
+        pos = end add 1
+    ]
+    sys.free status
+    if [not found] [ = null ]
+    int i = 0
+    while [i lt user_cache_count] [
+        if [user_cache[i].uid eq uid] [ = str.concat user_cache[i].name, '' ]
+        i = i add 1
+    ]
+    ptr str entry = getpwuid uid
+    str resolved = null
+    if [entry and entry[0]] [ resolved = str.concat entry[0], '' ]
+    if [not resolved] [ resolved = int.str uid ]
+    if [not resolved] [ = null ]
+    if [not user_cache] [ user_cache = sys.alloc 256 ]
+    if [user_cache and user_cache_count lt 256] [
+        str saved = str.concat resolved, ''
+        if [saved] [
+            user_cache[user_cache_count].uid = uid
+            user_cache[user_cache_count].name = saved
+            user_cache_count = user_cache_count add 1
+        ]
+    ]
+    = resolved
+]
+fn free_user_cache [] int [
+    int i = 0
+    while [i lt user_cache_count] [
+        sys.free user_cache[i].name
+        user_cache[i].name = null
+        i = i add 1
+    ]
+    if [user_cache] [
+        sys.free user_cache
+        user_cache = null
+    ]
+    user_cache = null
+    user_cache_count = 0
+    = 0
+]
+# /proc/PID/cmdline uses NUL separators. Limit the displayed command to 4 KiB.
+fn read_command [str pid_text] str [
+    str prefix = str.concat '/proc/', pid_text
+    if [not prefix] [ = null ]
+    str path = str.concat prefix, '/cmdline'
+    sys.free prefix
+    if [not path] [ = null ]
+    int fd = open path, 0
+    sys.free path
+    if [fd lt 0] [ = null ]
+    bytes buffer = bytes.alloc 4096
+    if [not buffer] [ close fd
+        = null ]
+    int size = read fd, [bytes.ptr buffer], 4096
+    close fd
+    if [size le 0] [ bytes.free buffer
+        = null ]
+    int i = 0
+    while [i lt size] [
+        int value = bytes.at buffer, i
+        if [value lt 32 or value eq 127] [ bytes.set buffer, i, 32 ]
+        i = i add 1
+    ]
+    while [size gt 0 and bytes.at buffer, [size sub 1] eq 32] [ size = size sub 1 ]
+    bytes used = bytes.slice buffer, 0, size
+    bytes.free buffer
+    if [not used] [ = null ]
+    str command = bytes.to_str used
+    bytes.free used
+    = command
+]
+fn read_process [str pid_text, int pid] int [
+    str path1 = str.concat '/proc/', pid_text
+    str path = str.concat path1, '/stat'
+    sys.free path1
+    str text = read_proc path
+    sys.free path
+    if [not text] [ = 0 ]
+    int len = str.len text
+    int begin = 0
+    while [begin lt len and str.at text, begin ne 40] [ begin = begin add 1 ]
+    int end = len sub 1
+    while [end gt begin and str.at text, end ne 41] [ end = end sub 1 ]
+    if [begin ge end or end add 3 ge len] [ sys.free text
+        = 0 ]
+    str name = str.slice text, [begin add 1], end
+    str state = str.slice text, [end add 2], [end add 3]
+    cursor_pos = end add 4
+    int field = 4
+    float ticks = 0.0
+    float rss = 0.0
+    float start_time = 0.0
+    int threads = 0
+    int parent_pid = 0
+    while [field le 24 and cursor_pos lt len] [
+        float value = parse_number text
+        if [field eq 4] [ parent_pid = value as int ]
+        if [field eq 14 or field eq 15] [ ticks = ticks add value ]
+        if [field eq 20] [ threads = value as int ]
+        if [field eq 22] [ start_time = value ]
+        if [field eq 24] [ rss = value mul [page_kb as float] ]
+        field = field add 1
+    ]
+    sys.free text
+    if [field le 24] [ sys.free name
+        sys.free state
+        = 0 ]
+    float old = ticks
+    int i = 0
+    while [i lt previous_count] [
+        if [previous[i].pid eq pid and previous[i].start_time eq start_time] [ old = previous[i].ticks
+            i = previous_count ] else [ i = i add 1 ]
+    ]
+    int percent = 0
+    if [not first_sample and cpu_total gt old_total and ticks ge old] [
+        percent = [[[ticks sub old] mul 100 mul [cores as float]] div [cpu_total sub old_total]] as int
+    ]
+    processes[count].pid = pid
+    processes[count].parent_pid = parent_pid
+    processes[count].tree_depth = 0
+    processes[count].name = name
+    processes[count].state = state
+    processes[count].threads = threads
+    processes[count].command = read_command pid_text
+    processes[count].user = read_process_user pid_text
+    processes[count].rss = rss
+    processes[count].start_time = start_time
+    processes[count].ticks = ticks
+    processes[count].cpu = percent
+    count = count add 1
+    = 0
+]
+fn process_read [] int [
+    free_processes previous, previous_count
+    ptr Process temp = previous
+    previous = processes
+    processes = temp
+    previous_count = count
+    count = 0
+    str entries = fs.list '/proc'
+    if [not entries] [ = 0 ]
+    int len = str.len entries
+    int pos = 0
+    while [pos lt len and count lt 16384] [
+        int end = line_end entries, pos
+        if [end gt pos] [
+            str item = str.slice entries, pos, end
+            int i = 0
+            int n = str.len item
+            bool numeric = n gt 0
+            while [i lt n] [
+                int ch = str.at item, i
+                if [ch lt 48 or ch gt 57] [ numeric = false ]
+                i = i add 1
+            ]
+            if [numeric] [ cursor_pos = 0
+                int pid = [parse_number item] as int
+                if [pid gt 0] [ read_process item, pid ] ]
+            sys.free item
+        ]
+        pos = end add 1
+    ]
+    sys.free entries
+    = 0
+]
+fn sort_before [Process a, Process b] bool [
+    if [order eq 1] [ = a.cpu gt b.cpu ]
+    if [order eq 2] [ = a.pid lt b.pid ]
+    if [order eq 3] [ = strcmp a.name, b.name lt 0 ]
+    if [order eq 4] [
+        if [not a.user] [ = false ]
+        if [not b.user] [ = true ]
+        = strcmp a.user, b.user lt 0
+    ]
+    if [order eq 5] [ = a.threads gt b.threads ]
+    = a.rss gt b.rss
+]
+fn precedes [Process a, Process b] bool [
+    if [reverse_sort] [ = sort_before b, a ]
+    = sort_before a, b
+]
+fn sort_tree [] int [
+    if [count le 0] [ = 0 ]
+    ptr int lookup = sys.alloc 65536
+    ptr int parent = sys.alloc count
+    ptr int heads = sys.alloc count
+    ptr int next = sys.alloc count
+    ptr int visited = sys.alloc count
+    ptr int stack = sys.alloc count
+    ptr int depths = sys.alloc count
+    ptr Process sorted = sys.alloc count
+    if [not lookup or not parent or not heads or not next or not visited or not stack or not depths or not sorted] [
+        if [lookup] [ sys.free lookup ]
+        if [parent] [ sys.free parent ]
+        if [heads] [ sys.free heads ]
+        if [next] [ sys.free next ]
+        if [visited] [ sys.free visited ]
+        if [stack] [ sys.free stack ]
+        if [depths] [ sys.free depths ]
+        if [sorted] [ sys.free sorted ]
+        = 0
+    ]
+    int i = 0
+    while [i lt 65536] [ lookup[i] = 0 sub 1
+        i = i add 1 ]
+    i = 0
+    while [i lt count] [
+        int slot = processes[i].pid mod 65536
+        while [lookup[slot] ge 0] [ slot = [slot add 1] mod 65536 ]
+        lookup[slot] = i
+        heads[i] = 0 sub 1
+        parent[i] = 0 sub 1
+        next[i] = 0 sub 1
+        visited[i] = 0
+        i = i add 1
+    ]
+    i = 0
+    while [i lt count] [
+        int pid = processes[i].parent_pid
+        if [pid gt 0 and pid ne processes[i].pid] [
+            int slot = pid mod 65536
+            bool searching = true
+            while [searching] [
+                int candidate = lookup[slot]
+                if [candidate lt 0] [ searching = false ] else [
+                    if [processes[candidate].pid eq pid] [ searching = false ] else [ slot = [slot add 1] mod 65536 ]
+                ]
+            ]
+            if [lookup[slot] ge 0] [
+                int p = lookup[slot]
+                parent[i] = p
+                next[i] = heads[p]
+                heads[p] = i
+            ]
+        ]
+        i = i add 1
+    ]
+    int top = 0
+    i = count sub 1
+    while [i ge 0] [
+        if [parent[i] lt 0] [ stack[top] = i
+            depths[top] = 0
+            top = top add 1 ]
+        i = i sub 1
+    ]
+    int written = 0
+    int fallback = 0
+    while [written lt count] [
+        if [top eq 0] [
+            bool searching = true
+            while [fallback lt count and searching] [
+                if [visited[fallback] ne 0] [ fallback = fallback add 1 ] else [ searching = false ]
+            ]
+            if [fallback lt count] [ stack[top] = fallback
+                depths[top] = 0
+                top = top add 1 ]
+        ]
+        if [top gt 0] [
+            top = top sub 1
+            int index = stack[top]
+            int depth = depths[top]
+            if [visited[index] eq 0] [
+                visited[index] = 1
+                sorted[written] = processes[index]
+                sorted[written].tree_depth = depth
+                written = written add 1
+                int child = heads[index]
+                while [child ge 0] [
+                    if [visited[child] eq 0 and top lt count] [
+                        stack[top] = child
+                        depths[top] = depth add 1
+                        top = top add 1
+                    ]
+                    child = next[child]
+                ]
+            ]
+        ]
+    ]
+    i = 0
+    while [i lt count] [ processes[i] = sorted[i]
+        i = i add 1 ]
+    sys.free lookup
+    sys.free parent
+    sys.free heads
+    sys.free next
+    sys.free visited
+    sys.free stack
+    sys.free depths
+    sys.free sorted
+    = 0
+]
+fn sort_processes [] int [
+    # Shell sort avoids quadratic sorting when many processes exist.
+    int gap = count div 2
+    while [gap gt 0] [
+        int i = gap
+        while [i lt count] [
+            Process item = processes[i]
+            int j = i
+            bool shifting = true
+            while [j ge gap and shifting] [
+                if [precedes item, processes[j sub gap]] [
+                    processes[j] = processes[j sub gap]
+                    j = j sub gap
+                ] else [ shifting = false ]
+            ]
+            processes[j] = item
+            i = i add 1
+        ]
+        gap = gap div 2
+    ]
+    if [tree_mode] [ sort_tree [] ]
+    = 0
+]
+fn bar [int y, int x, int size, int percent] int [
+    if [size lt 1] [ = 0 ]
+    int filled = size mul percent div 100
+    int i = 0
+    color 2
+    while [i lt size] [
+        str filled_cell = '#'
+        str empty_cell = '-'
+        if [utf8] [ filled_cell = '▪'
+            empty_cell = '·' ]
+        if [i lt filled] [ put y, [x add i], filled_cell ] else [ put y, [x add i], empty_cell ]
+        i = i add 1
+    ]
+    color 0
+    = 0
+]
+fn init_logo [] int [
+    logo_points[0].x = [0.0 sub 0.050781]
+    logo_points[0].y = [0.0 sub 1.000000]
+    logo_points[0].z = 0.000000
+    logo_points[1].x = [0.0 sub 0.511719]
+    logo_points[1].y = [0.0 sub 0.564453]
+    logo_points[1].z = 0.000000
+    logo_points[2].x = [0.0 sub 0.785156]
+    logo_points[2].y = 0.273438
+    logo_points[2].z = 0.000000
+    logo_points[3].x = [0.0 sub 0.519531]
+    logo_points[3].y = 0.642578
+    logo_points[3].z = 0.000000
+    logo_points[4].x = [0.0 sub 0.035156]
+    logo_points[4].y = 0.160156
+    logo_points[4].z = 0.000000
+    logo_points[5].x = [0.0 sub 0.171875]
+    logo_points[5].y = 0.029297
+    logo_points[5].z = 0.000000
+    logo_points[6].x = 0.130859
+    logo_points[6].y = [0.0 sub 0.496094]
+    logo_points[6].z = 0.000000
+    logo_points[7].x = [0.0 sub 0.255859]
+    logo_points[7].y = [0.0 sub 0.312500]
+    logo_points[7].z = 0.203125
+    logo_points[8].x = [0.0 sub 0.050781]
+    logo_points[8].y = [0.0 sub 1.000000]
+    logo_points[8].z = 0.000000
+    logo_points[9].x = [0.0 sub 0.511719]
+    logo_points[9].y = [0.0 sub 0.564453]
+    logo_points[9].z = 0.000000
+    logo_points[10].x = [0.0 sub 0.785156]
+    logo_points[10].y = 0.273438
+    logo_points[10].z = 0.000000
+    logo_points[11].x = [0.0 sub 0.519531]
+    logo_points[11].y = 0.642578
+    logo_points[11].z = 0.000000
+    logo_points[12].x = [0.0 sub 0.035156]
+    logo_points[12].y = 0.160156
+    logo_points[12].z = 0.000000
+    logo_points[13].x = [0.0 sub 0.171875]
+    logo_points[13].y = 0.029297
+    logo_points[13].z = 0.000000
+    logo_points[14].x = 0.130859
+    logo_points[14].y = [0.0 sub 0.496094]
+    logo_points[14].z = 0.000000
+    logo_points[15].x = [0.0 sub 0.255859]
+    logo_points[15].y = [0.0 sub 0.312500]
+    logo_points[15].z = [0.0 sub 0.203125]
+    logo_points[16].x = 0.160156
+    logo_points[16].y = [0.0 sub 0.384766]
+    logo_points[16].z = 0.000000
+    logo_points[17].x = [0.0 sub 0.093750]
+    logo_points[17].y = 0.019531
+    logo_points[17].z = 0.000000
+    logo_points[18].x = 0.531250
+    logo_points[18].y = 0.601562
+    logo_points[18].z = 0.000000
+    logo_points[19].x = 0.785156
+    logo_points[19].y = 0.103516
+    logo_points[19].z = 0.000000
+    logo_points[20].x = 0.785156
+    logo_points[20].y = [0.0 sub 0.023438]
+    logo_points[20].z = 0.000000
+    logo_points[21].x = 0.314453
+    logo_points[21].y = 0.001953
+    logo_points[21].z = 0.199219
+    logo_points[22].x = 0.160156
+    logo_points[22].y = [0.0 sub 0.384766]
+    logo_points[22].z = 0.000000
+    logo_points[23].x = [0.0 sub 0.093750]
+    logo_points[23].y = 0.019531
+    logo_points[23].z = 0.000000
+    logo_points[24].x = 0.531250
+    logo_points[24].y = 0.601562
+    logo_points[24].z = 0.000000
+    logo_points[25].x = 0.785156
+    logo_points[25].y = 0.103516
+    logo_points[25].z = 0.000000
+    logo_points[26].x = 0.785156
+    logo_points[26].y = [0.0 sub 0.023438]
+    logo_points[26].z = 0.000000
+    logo_points[27].x = 0.314453
+    logo_points[27].y = 0.001953
+    logo_points[27].z = [0.0 sub 0.199219]
+    logo_points[28].x = 0.025391
+    logo_points[28].y = 0.261719
+    logo_points[28].z = 0.000000
+    logo_points[29].x = [0.0 sub 0.480469]
+    logo_points[29].y = 0.632812
+    logo_points[29].z = 0.000000
+    logo_points[30].x = 0.060547
+    logo_points[30].y = 1.000000
+    logo_points[30].z = 0.000000
+    logo_points[31].x = 0.435547
+    logo_points[31].y = 0.576172
+    logo_points[31].z = 0.000000
+    logo_points[32].x = 0.119141
+    logo_points[32].y = 0.626953
+    logo_points[32].z = 0.183594
+    logo_points[33].x = 0.025391
+    logo_points[33].y = 0.261719
+    logo_points[33].z = 0.000000
+    logo_points[34].x = [0.0 sub 0.480469]
+    logo_points[34].y = 0.632812
+    logo_points[34].z = 0.000000
+    logo_points[35].x = 0.060547
+    logo_points[35].y = 1.000000
+    logo_points[35].z = 0.000000
+    logo_points[36].x = 0.435547
+    logo_points[36].y = 0.576172
+    logo_points[36].z = 0.000000
+    logo_points[37].x = 0.119141
+    logo_points[37].y = 0.626953
+    logo_points[37].z = [0.0 sub 0.183594]
+    logo_faces[0] = 0
+    logo_faces[1] = 1
+    logo_faces[2] = 7
+    logo_faces[3] = 1
+    logo_faces[4] = 2
+    logo_faces[5] = 7
+    logo_faces[6] = 2
+    logo_faces[7] = 3
+    logo_faces[8] = 7
+    logo_faces[9] = 0
+    logo_faces[10] = 7
+    logo_faces[11] = 6
+    logo_faces[12] = 7
+    logo_faces[13] = 3
+    logo_faces[14] = 5
+    logo_faces[15] = 7
+    logo_faces[16] = 5
+    logo_faces[17] = 6
+    logo_faces[18] = 3
+    logo_faces[19] = 4
+    logo_faces[20] = 5
+    logo_faces[21] = 8
+    logo_faces[22] = 9
+    logo_faces[23] = 15
+    logo_faces[24] = 9
+    logo_faces[25] = 10
+    logo_faces[26] = 15
+    logo_faces[27] = 10
+    logo_faces[28] = 11
+    logo_faces[29] = 15
+    logo_faces[30] = 8
+    logo_faces[31] = 15
+    logo_faces[32] = 14
+    logo_faces[33] = 15
+    logo_faces[34] = 11
+    logo_faces[35] = 13
+    logo_faces[36] = 15
+    logo_faces[37] = 13
+    logo_faces[38] = 14
+    logo_faces[39] = 11
+    logo_faces[40] = 12
+    logo_faces[41] = 13
+    logo_faces[42] = 16
+    logo_faces[43] = 17
+    logo_faces[44] = 21
+    logo_faces[45] = 17
+    logo_faces[46] = 18
+    logo_faces[47] = 21
+    logo_faces[48] = 18
+    logo_faces[49] = 19
+    logo_faces[50] = 21
+    logo_faces[51] = 19
+    logo_faces[52] = 20
+    logo_faces[53] = 21
+    logo_faces[54] = 20
+    logo_faces[55] = 16
+    logo_faces[56] = 21
+    logo_faces[57] = 22
+    logo_faces[58] = 23
+    logo_faces[59] = 27
+    logo_faces[60] = 23
+    logo_faces[61] = 24
+    logo_faces[62] = 27
+    logo_faces[63] = 24
+    logo_faces[64] = 25
+    logo_faces[65] = 27
+    logo_faces[66] = 25
+    logo_faces[67] = 26
+    logo_faces[68] = 27
+    logo_faces[69] = 26
+    logo_faces[70] = 22
+    logo_faces[71] = 27
+    logo_faces[72] = 28
+    logo_faces[73] = 29
+    logo_faces[74] = 32
+    logo_faces[75] = 29
+    logo_faces[76] = 30
+    logo_faces[77] = 32
+    logo_faces[78] = 30
+    logo_faces[79] = 31
+    logo_faces[80] = 32
+    logo_faces[81] = 31
+    logo_faces[82] = 28
+    logo_faces[83] = 32
+    logo_faces[84] = 33
+    logo_faces[85] = 34
+    logo_faces[86] = 37
+    logo_faces[87] = 34
+    logo_faces[88] = 35
+    logo_faces[89] = 37
+    logo_faces[90] = 35
+    logo_faces[91] = 36
+    logo_faces[92] = 37
+    logo_faces[93] = 36
+    logo_faces[94] = 33
+    logo_faces[95] = 37
+    = 0
+]
+fn edge [Point a, Point b, float x, float y] float [
+    = [[b.x sub a.x] mul [y sub a.y]] sub [[b.y sub a.y] mul [x sub a.x]]
+]
+fn spin_logo [] int [
+    if [width lt 112 or height lt 24] [ = 0 ]
+    float cs = cos logo_angle
+    float sn = sin logo_angle
+    ptr Point projected = sys.alloc 38
+    if [not projected] [ = 0 ]
+    int i = 0
+    while [i lt 38] [
+        Point p = logo_points[i]
+        float x = [p.x mul cs] add [p.z mul sn]
+        float z = [p.z mul cs] sub [p.x mul sn]
+        float perspective = 4.6 div [4.6 sub z]
+        projected[i].x = 27.0 add [x mul 23.0 mul perspective]
+        projected[i].y = 10.0 add [p.y mul 9.2 mul perspective]
+        projected[i].z = 1.0 div [4.6 sub z]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt 1080] [ logo_depth[i] = 0.0
+        logo_shade[i] = 0
+        i = i add 1 ]
+    int face = 0
+    while [face lt 32] [
+        int base = face mul 3
+        Point a = projected[logo_faces[base]]
+        Point b = projected[logo_faces[base add 1]]
+        Point c = projected[logo_faces[base add 2]]
+        float area = edge a, b, c.x, c.y
+        if [area gt 0.001 or area lt [0.0 sub 0.001]] [
+            int y = 0
+            while [y lt 20] [
+                int x = 0
+                while [x lt 54] [
+                    float px = [x as float] add 0.5
+                    float py = [y as float] add 0.5
+                    float u = [edge b, c, px, py] div area
+                    float v = [edge c, a, px, py] div area
+                    float w = 1.0 sub u sub v
+                    if [u ge 0.0 and v ge 0.0 and w ge 0.0] [
+                        float depth = [u mul a.z] add [v mul b.z] add [w mul c.z]
+                        int index = y mul 54 add x
+                        if [depth gt logo_depth[index]] [
+                            logo_depth[index] = depth
+                            logo_shade[index] = [face mod 4] add 1
+                        ]
+                    ]
+                    x = x add 1
+                ]
+                y = y add 1
+            ]
+        ]
+        face = face add 1
+    ]
+    sys.free projected
+    color 0
+    int y = 0
+    while [y lt 20] [
+        int x = 0
+        while [x lt 54] [
+            int shade = logo_shade[y mul 54 add x]
+            str glyph = ' '
+            if [shade eq 1] [ glyph = '+' ]
+            if [shade eq 2] [ glyph = '*' ]
+            if [shade eq 3] [ glyph = '#' ]
+            if [shade eq 4] [ glyph = '@' ]
+            put [y add 2], [width sub 55 add x], glyph
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    color 0
+    = 0
+]
+# Draw a bounded panel with a title in its top edge.
+fn panel [int x, int y, int w, int h, str title] int [
+    color 3
+    str horizontal = '-'
+    str vertical = '|'
+    str top_left = '+'
+    str top_right = '+'
+    str bottom_left = '+'
+    str bottom_right = '+'
+    if [utf8] [
+        horizontal = '─'
+        vertical = '│'
+        top_left = '┌'
+        top_right = '┐'
+        bottom_left = '└'
+        bottom_right = '┘'
+    ]
+    int i = 0
+    while [i lt w] [
+        put y, [x add i], horizontal
+        put [y add h sub 1], [x add i], horizontal
+        i = i add 1
+    ]
+    i = 1
+    while [i lt h sub 1] [
+        put [y add i], x, vertical
+        put [y add i], [x add w sub 1], vertical
+        i = i add 1
+    ]
+    put y, x, top_left
+    put y, [x add w sub 1], top_right
+    put [y add h sub 1], x, bottom_left
+    put [y add h sub 1], [x add w sub 1], bottom_right
+    color 1
+    put y, [x add 2], title
+    color 0
+    = 0
+]
+fn process_matches [int index] bool [
+    if [not filter or str.len filter eq 0] [ = true ]
+    = [strstr processes[index].name, filter] ne null
+]
+fn visible_rows [] int [
+    if [width ge 112 and height ge 38] [ = height sub 29 ]
+    = height sub 11
+]
+# Keep selection on the same process while sorting or sampling changes order.
+fn reconcile_selection [] int [
+    int index = 0
+    int position = 0
+    int selected_index = 0 sub 1
+    int first_index = 0 sub 1
+    while [index lt count] [
+        if [process_matches index] [
+            if [first_index lt 0] [ first_index = index ]
+            if [processes[index].pid eq selected_pid and processes[index].start_time eq selected_start] [
+                selected_index = index
+                selected_position = position
+            ]
+            position = position add 1
+        ]
+        index = index add 1
+    ]
+    if [selected_index lt 0] [
+        selected_index = first_index
+        selected_position = 0
+        offset = 0
+        if [selected_index ge 0] [
+            selected_pid = processes[selected_index].pid
+            selected_start = processes[selected_index].start_time
+        ] else [ selected_pid = 0 ]
+    ]
+    int rows = visible_rows []
+    if [rows lt 1] [ rows = 1 ]
+    if [selected_position lt offset] [ offset = selected_position ]
+    if [selected_position ge offset add rows] [ offset = selected_position sub rows add 1 ]
+    = selected_index
+]
+fn move_selection [int direction] int [
+    int target = selected_position add direction
+    if [target lt 0] [ = 0 ]
+    int index = 0
+    int position = 0
+    while [index lt count] [
+        if [process_matches index] [
+            if [position eq target] [
+                selected_pid = processes[index].pid
+                selected_start = processes[index].start_time
+                selected_position = target
+                = 0
+            ]
+            position = position add 1
+        ]
+        index = index add 1
+    ]
+    = 0
+]
+# The thumb represents the visible range of filtered processes.
+fn process_scrollbar [int first_row, int rows] int [
+    int total = matching_count []
+    if [rows le 0 or total le rows] [ = 0 ]
+    int thumb_size = [rows mul rows] div total
+    if [thumb_size lt 1] [ thumb_size = 1 ]
+    int travel = rows sub thumb_size
+    int thumb_top = [offset mul travel] div [total sub rows]
+    int i = 0
+    while [i lt rows] [
+        bool active = i ge thumb_top and i lt thumb_top add thumb_size
+        str glyph = '|'
+        color 3
+        if [active] [ glyph = '#'
+            color 1 ]
+        if [utf8] [ glyph = '│'
+            if [active] [ glyph = '█' ] ]
+        put [first_row add i], [width sub 1], glyph
+        i = i add 1
+    ]
+    color 0
+    = 0
+]
+# ncurses MEVENT uses a short id followed by x, y, z and a 32-bit button mask.
+# This program targets Linux's ncurses ABI, where these fields occupy int slots.
+fn handle_mouse [] int [
+    ptr int event = sys.alloc 5
+    if [not event] [ = 0 ]
+    int result = getmouse event
+    if [result ne 0] [ sys.free event
+        = 0 ]
+    int x = event[1]
+    int y = event[2]
+    int buttons = event[4]
+    sys.free event
+    int first_row = 10
+    int header = 9
+    int left = 0
+    int right = width
+    if [width ge 112 and height ge 38] [
+        left = [width mul 45] div 100
+        if [left gt width sub 69] [ left = width sub 69 ]
+        if [left gt 100] [ left = 100 ]
+        if [left lt 43] [ left = 43 ]
+        left = left add 1
+        first_row = 26
+        header = 25
+        right = width sub 1
+    ]
+    int rows = visible_rows []
+    int total = matching_count []
+    bool on_scrollbar = x eq width sub 1 and y ge first_row and y lt first_row add rows
+    if [on_scrollbar and [buttons band 65536] ne 0] [ move_selection [0 sub 3]
+        = 0 ]
+    if [on_scrollbar and [buttons band 2097152] ne 0] [ move_selection 3
+        = 0 ]
+    if [on_scrollbar and [buttons band 2] ne 0 and total gt rows and rows gt 1 and not scrollbar_dragging] [
+        int thumb_size = [rows mul rows] div total
+        if [thumb_size lt 1] [ thumb_size = 1 ]
+        int thumb_top = [offset mul [rows sub thumb_size]] div [total sub rows]
+        scrollbar_grab = [y sub first_row] sub thumb_top
+        if [scrollbar_grab lt 0 or scrollbar_grab ge thumb_size] [ scrollbar_grab = thumb_size div 2 ]
+        scrollbar_dragging = true
+    ]
+    if [scrollbar_dragging] [
+        if [total gt rows and rows gt 1] [
+            int thumb_size = [rows mul rows] div total
+            if [thumb_size lt 1] [ thumb_size = 1 ]
+            int travel = rows sub thumb_size
+            int position = y sub first_row sub scrollbar_grab
+            if [position lt 0] [ position = 0 ]
+            if [position gt travel] [ position = travel ]
+            int new_offset = [position mul [total sub rows] add [travel div 2]] div travel
+            int relative = selected_position sub offset
+            if [relative lt 0] [ relative = 0 ]
+            if [relative ge rows] [ relative = rows sub 1 ]
+            int target = new_offset add relative
+            move_selection [target sub selected_position]
+            offset = new_offset
+        ]
+        if [[buttons band 1] ne 0] [ scrollbar_dragging = false ]
+        = 0
+    ]
+    if [x le left or x ge right] [ = 0 ]
+    if [[buttons band 65536] ne 0] [ move_selection [0 sub 3]
+        = 0 ]
+    if [[buttons band 2097152] ne 0] [ move_selection 3
+        = 0 ]
+    if [[buttons band 14] eq 0] [ = 0 ]
+    if [y eq header] [
+        int column = x sub left
+        if [column ge 2 and column lt 10] [ = 112 ]
+        if [column ge 36 and column lt 44] [ = 99 ]
+        if [column ge 44 and column lt 53] [ = 109 ]
+    ]
+    int row = y sub first_row
+    if [row ge 0 and row lt visible_rows []] [
+        int position = offset add row
+        move_selection [position sub selected_position]
+        if [[buttons band 8] ne 0] [ = 10 ]
+    ]
+    = 0
+]
+fn put_process_name [int row, int column, int index] int [
+    int depth = 0
+    if [tree_mode] [ depth = processes[index].tree_depth ]
+    if [depth gt 6] [ depth = 6 ]
+    int indent = 0
+    while [indent lt depth] [
+        if [indent eq depth sub 1] [ put row, [column add [indent mul 2]], '+-' ] else [ put row, [column add [indent mul 2]], '| ' ]
+        indent = indent add 1
+    ]
+    int available = 19 sub [depth mul 2]
+    str original = processes[index].name
+    str display = original
+    if [str.len original gt available] [ display = str.slice original, 0, available ]
+    put row, [column add [depth mul 2]], display
+    # sbc:trust
+    if [not str.eq display, original] [ sys.free display ]
+    = 0
+]
+fn render_dashboard [] int [
+    int lower = 24
+    int bottom = height sub 2
+    int panel_height = bottom sub lower
+    panel 0, 0, width, 24, ' ZTOP  /  CPU '
+    put 1, 2, 'SYSTEM LOAD'
+    color 1
+    number 1, 15, cpu_percent
+    put 1, 19, '%'
+    color 0
+    put 1, 26, 'HISTORY'
+    color 3
+    put 1, 36, 'sample'
+    number 1, 43, interval
+    put 1, 48, 'ms'
+    if [paused] [ color 5
+        put 0, 17, ' PAUSED '
+        color 0 ]
+    color 0
+    color 1
+    put 1, [width sub 54], 'ACCELERATE NON STOP'
+    color 0
+    int graph_width = width sub 59
+    int graph_height = 17
+    if [core_samples and core_ids] [
+        int slots = graph_width div 10
+        int i = 0
+        while [i lt core_count and i lt slots mul 2] [
+            int id = core_ids[i]
+            int x = 2 add [[i mod slots] mul 10]
+            int y = 2 add [i div slots]
+            color 3
+            put y, x, 'C'
+            number y, [x add 1], id
+            color 0
+            number y, [x add 5], core_samples[id].percent
+            put y, [x add 8], '%'
+            i = i add 1
+        ]
+    ]
+    if [system_stats.cpu_model] [
+        str model = system_stats.cpu_model
+        if [str.len model gt 27] [ model = str.slice model, 0, 27 ]
+        color 1
+        put 4, 2, model
+        color 0
+        # sbc:trust
+        if [not str.eq model, system_stats.cpu_model] [ sys.free model ]
+    ]
+    if [system_stats.cpu_mhz ge 0] [
+        number 4, 31, system_stats.cpu_mhz
+        put 4, 37, 'MHz'
+    ]
+    if [system_stats.cpu_temp_c ge 0] [
+        number 4, 43, system_stats.cpu_temp_c
+        put 4, 47, 'C'
+    ]
+    if [system_stats.load_average and graph_width ge 80] [
+        put 4, 52, 'LOAD'
+        str load = system_stats.load_average
+        if [str.len load gt 22] [ load = str.slice load, 0, 22 ]
+        put 4, 58, load
+        # sbc:trust
+        if [not str.eq load, system_stats.load_average] [ sys.free load ]
+    ]
+    if [graph_width ge 112 and system_stats.gpu_card] [
+        put 4, 83, 'GPU'
+        put 4, 87, system_stats.gpu_card
+        if [system_stats.gpu_temp_c ge 0] [
+            number 4, 95, system_stats.gpu_temp_c
+            put 4, 99, 'C'
+        ]
+        if [system_stats.gpu_power_w ge 0] [
+            number 4, 102, system_stats.gpu_power_w
+            put 4, 107, 'W'
+        ]
+    ]
+    # Guide lines retain a readable scale even before history accumulates.
+    color 3
+    int guide = 5
+    while [guide le 17] [
+        int gx = 2
+        while [gx lt graph_width add 2] [
+            put guide, gx, '.'
+            gx = gx add 2
+        ]
+        guide = guide add 4
+    ]
+    int samples = history_count
+    if [samples gt graph_width] [ samples = graph_width ]
+    int start = history_count sub samples
+    int x = 0
+    while [x lt samples] [
+        int value = history[start add x]
+        int cpu_rows = graph_height
+        if [system_stats.gpu_percent ge 0] [ cpu_rows = 8 ]
+        int filled = [value mul cpu_rows add 99] div 100
+        int y = 0
+        while [y lt filled] [
+            if [y ge 12] [ color 5 ] else [ color 2 ]
+            str glyph = ':'
+            if [y eq filled sub 1] [ glyph = '*' ]
+            if [utf8] [
+                glyph = '⣿'
+                if [y eq filled sub 1] [
+                    int fraction = [value mul cpu_rows mul 8 div 100] sub [y mul 8]
+                    glyph = '⣀'
+                    if [fraction ge 2] [ glyph = '⣤' ]
+                    if [fraction ge 4] [ glyph = '⣶' ]
+                    if [fraction ge 6] [ glyph = '⣿' ]
+                ]
+            ]
+            int row = 21 sub y
+            if [system_stats.gpu_percent ge 0] [ row = 12 sub y ]
+            put row, [graph_width sub samples add 2 add x], glyph
+            y = y add 1
+        ]
+        if [system_stats.gpu_percent ge 0 and start add x lt gpu_history_count] [
+            int gpu_value = gpu_history[start add x]
+            if [gpu_value gt 0] [
+                int gpu_filled = [gpu_value mul 8 add 99] div 100
+                y = 0
+                color 5
+                while [y lt gpu_filled] [
+                    put [13 add y], [graph_width sub samples add 2 add x], ':'
+                    y = y add 1
+                ]
+            ]
+        ]
+        x = x add 1
+    ]
+    if [system_stats.gpu_percent ge 0] [ color 5
+        put 13, 2, 'GPU' ]
+    color 3
+    int gx = 2
+    while [gx lt graph_width add 2] [ put 22, gx, '-'
+        gx = gx add 1 ]
+    color 0
+    int info_x = width sub 53
+    if [system_stats.uptime_seconds ge 0] [
+        put 22, info_x, 'UP'
+        int minutes = [system_stats.uptime_seconds div 60] as int
+        int days = minutes div 1440
+        int hours = [minutes div 60] mod 24
+        if [days gt 0] [
+            number 22, [info_x add 3], days
+            put 22, [info_x add 7], 'd'
+            number 22, [info_x add 9], hours
+            put 22, [info_x add 12], 'h'
+        ] else [
+            number 22, [info_x add 3], hours
+            put 22, [info_x add 7], 'h'
+            number 22, [info_x add 9], [minutes mod 60]
+            put 22, [info_x add 12], 'm'
+        ]
+    ]
+    if [system_stats.battery_percent ge 0] [
+        put 22, [info_x add 16], 'BAT'
+        number 22, [info_x add 20], system_stats.battery_percent
+        put 22, [info_x add 23], '%'
+    ]
+    if [system_stats.gpu_percent ge 0] [
+        put 22, [info_x add 28], 'GPU'
+        number 22, [info_x add 32], system_stats.gpu_percent
+        put 22, [info_x add 35], '%'
+    ] else [
+        if [system_stats.gpu_mhz ge 0] [
+            put 22, [info_x add 28], 'GPU'
+            number 22, [info_x add 32], system_stats.gpu_mhz
+            put 22, [info_x add 38], 'MHz'
+        ]
+    ]
+    if [system_stats.gpu_memory_total_bytes gt 0 and system_stats.gpu_memory_used_bytes ge 0] [
+        put 22, [info_x add 43], 'VR'
+        float vram_percent = [[system_stats.gpu_memory_used_bytes mul 100] div system_stats.gpu_memory_total_bytes]
+        number 22, [info_x add 46], vram_percent
+        put 22, [info_x add 49], '%'
+    ]
+    int left_width = [width mul 45] div 100
+    if [left_width gt width sub 69] [ left_width = width sub 69 ]
+    if [left_width gt 100] [ left_width = 100 ]
+    if [left_width lt 43] [ left_width = 43 ]
+    int mem_height = 9
+    if [panel_height lt 14] [ mem_height = 7 ]
+    if [panel_height ge 18] [
+        int extra = disks.count [] sub 1
+        if [extra gt 4] [ extra = 4 ]
+        if [extra lt 0] [ extra = 0 ]
+        if [extra gt panel_height sub 15] [ extra = panel_height sub 15 ]
+        mem_height = mem_height add extra
+    ]
+    bool split_disks = left_width ge 75
+    if [split_disks] [
+        panel 0, lower, 43, mem_height, ' MEMORY '
+        panel 43, lower, [left_width sub 43], mem_height, ' FILESYSTEMS '
+    ] else [
+        panel 0, lower, left_width, mem_height, ' MEMORY / DISK '
+    ]
+    float used = total_memory sub available_memory
+    int percent = 0
+    if [total_memory gt 0] [ percent = [[used mul 100] div total_memory] as int ]
+    put [lower add 1], 2, 'RAM'
+    number [lower add 1], 10, [used div 1024]
+    put [lower add 1], 18, '/'
+    number [lower add 1], 20, [total_memory div 1024]
+    put [lower add 1], 29, 'MiB'
+    number [lower add 1], 36, percent
+    put [lower add 1], 39, '%'
+    bar [lower add 2], 2, 38, percent
+    put [lower add 3], 2, 'SWAP'
+    number [lower add 3], 10, [[swap_total sub swap_free] div 1024]
+    put [lower add 3], 18, '/'
+    number [lower add 3], 20, [swap_total div 1024]
+    put [lower add 3], 29, 'MiB'
+    put [lower add 4], 2, 'DISK /'
+    number [lower add 4], 10, [[disk_total sub disk_free] div 1073741824]
+    put [lower add 4], 18, '/'
+    number [lower add 4], 20, [disk_total div 1073741824]
+    put [lower add 4], 29, 'GiB'
+    if [mem_height ge 9] [
+        put [lower add 5], 2, 'FREE'
+        number [lower add 5], 10, [free_memory div 1024]
+        put [lower add 5], 20, 'MiB'
+        put [lower add 6], 2, 'CACHE'
+        number [lower add 6], 10, [cached_memory div 1024]
+        put [lower add 6], 20, 'MiB'
+        if [memory_history and memory_history_count gt 0] [
+            int points = memory_history_count
+            if [points gt 38] [ points = 38 ]
+            int begin = memory_history_count sub points
+            int i = 0
+            color 2
+            while [i lt points] [
+                int value = memory_history[begin add i]
+                str glyph = '.'
+                if [value ge 25] [ glyph = ':' ]
+                if [value ge 50] [ glyph = '*' ]
+                if [value ge 75] [ glyph = '#' ]
+                put [lower add 7], [2 add i], glyph
+                i = i add 1
+            ]
+            color 0
+        ]
+    ]
+    if [split_disks] [
+        int disk_index = 0
+        int disk_row = 1
+        int disk_width = left_width sub 43
+        while [disk_index lt disks.count [] and disk_row add 1 lt mem_height sub 1] [
+            str path = disks.path disk_index
+            if [path] [
+                str label = path
+                int name_width = disk_width sub 23
+                if [str.len path gt name_width] [ label = str.slice path, 0, name_width ]
+                put [lower add disk_row], 45, label
+                # sbc:trust
+                if [not str.eq label, path] [ sys.free label ]
+                float total = disks.total_bytes disk_index
+                float available = disks.available_bytes disk_index
+                float divisor = 1073741824.0
+                str unit = 'GiB'
+                if [total lt 4294967296.0 or total sub available lt 1073741824.0] [ divisor = 1048576.0
+                    unit = 'MiB' ]
+                number [lower add disk_row], [left_width sub 18], [[total sub available] div divisor]
+                put [lower add disk_row], [left_width sub 12], '/'
+                number [lower add disk_row], [left_width sub 10], [total div divisor]
+                put [lower add disk_row], [left_width sub 4], unit
+                int usage = 0
+                if [total gt 0] [ usage = [[[total sub available] mul 100] div total] as int ]
+                float disk_rx = disks.read_kib_s disk_index
+                float disk_tx = disks.write_kib_s disk_index
+                if [disk_rx ge 0 and disk_tx ge 0 and disk_width ge 40] [
+                    bar [lower add disk_row add 1], 45, [disk_width sub 26], usage
+                    put [lower add disk_row add 1], [left_width sub 21], 'R'
+                    number [lower add disk_row add 1], [left_width sub 19], disk_rx
+                    put [lower add disk_row add 1], [left_width sub 12], 'W'
+                    number [lower add disk_row add 1], [left_width sub 10], disk_tx
+                    put [lower add disk_row add 1], [left_width sub 4], 'K/s'
+                ] else [
+                    bar [lower add disk_row add 1], 45, [disk_width sub 4], usage
+                ]
+                disk_row = disk_row add 2
+            ]
+            disk_index = disk_index add 1
+        ]
+    ] else [
+        int disk_row = 8
+        int disk_index = 0
+        while [disk_index lt disks.count [] and disk_row lt mem_height sub 1] [
+            str path = disks.path disk_index
+            if [path and not str.eq path, '/'] [
+                str label = path
+                if [str.len path gt 13] [ label = str.slice path, 0, 13 ]
+                put [lower add disk_row], 2, label
+                # sbc:trust
+                if [not str.eq label, path] [ sys.free label ]
+                float total = disks.total_bytes disk_index
+                float available = disks.available_bytes disk_index
+                float divisor = 1073741824.0
+                str unit = 'GiB'
+                if [total lt 4294967296.0 or total sub available lt 1073741824.0] [ divisor = 1048576.0
+                    unit = 'MiB' ]
+                number [lower add disk_row], 18, [[total sub available] div divisor]
+                put [lower add disk_row], 26, '/'
+                number [lower add disk_row], 28, [total div divisor]
+                put [lower add disk_row], 37, unit
+                disk_row = disk_row add 1
+            ]
+            disk_index = disk_index add 1
+        ]
+    ]
+    int net_top = lower add mem_height
+    int net_height = bottom sub net_top
+    if [net_height ge 4] [
+        panel 0, net_top, left_width, net_height, ' NETWORK '
+        int selected = network.find selected_interface
+        if [selected ge 0] [
+            str interface_name = network.name selected
+            str visible_name = interface_name
+            if [str.len interface_name gt 15] [ visible_name = str.slice interface_name, 0, 15 ]
+            color 1
+            put net_top, 12, visible_name
+            color 0
+            # sbc:trust
+            if [not str.eq visible_name, interface_name] [ sys.free visible_name ]
+        ]
+        color 2
+        put [net_top add 1], 2, 'DOWN'
+        color 0
+        float shown_rx = rx_rate
+        float shown_tx = tx_rate
+        if [selected ge 0] [ shown_rx = network.rx_rate selected
+            shown_tx = network.tx_rate selected ]
+        number [net_top add 1], 10, shown_rx
+        put [net_top add 1], 20, 'KiB/s'
+        color 5
+        put [net_top add 2], 2, 'UP'
+        color 0
+        number [net_top add 2], 10, shown_tx
+        put [net_top add 2], 20, 'KiB/s'
+        if [selected ge 0 and left_width ge 48] [
+            put [net_top add 1], 29, 'total'
+            number [net_top add 1], 35, [[network.rx_total selected] div 1048576]
+            put [net_top add 1], [left_width sub 5], 'MiB'
+            put [net_top add 2], 29, 'total'
+            number [net_top add 2], 35, [[network.tx_total selected] div 1048576]
+            put [net_top add 2], [left_width sub 5], 'MiB'
+        ]
+        if [net_height ge 7 and rx_history and tx_history] [
+            int graph_rows = net_height sub 5
+            int upper = graph_rows div 2
+            int lower_rows = graph_rows sub upper
+            int points = network_history_count
+            if [selected ge 0] [ points = network.history_count selected ]
+            if [points gt left_width sub 4] [ points = left_width sub 4 ]
+            int total_points = network_history_count
+            if [selected ge 0] [ total_points = network.history_count selected ]
+            int first = total_points sub points
+            float peak_rx = 1.0
+            float peak_tx = 1.0
+            int i = first
+            while [i lt total_points] [
+                float rx = rx_history[i]
+                float tx = tx_history[i]
+                if [selected ge 0] [ rx = network.rx_history selected, i
+                    tx = network.tx_history selected, i ]
+                if [rx gt peak_rx] [ peak_rx = rx ]
+                if [tx gt peak_tx] [ peak_tx = tx ]
+                i = i add 1
+            ]
+            i = 0
+            while [i lt points] [
+                float rx = rx_history[first add i]
+                float tx = tx_history[first add i]
+                if [selected ge 0] [ rx = network.rx_history selected, [first add i]
+                    tx = network.tx_history selected, [first add i] ]
+                int download = [[rx mul [upper as float]] div peak_rx] as int
+                int upload = [[tx mul [lower_rows as float]] div peak_tx] as int
+                int y = 0
+                color 2
+                while [y lt download] [
+                    put [net_top add 3 add upper sub y], [2 add i], ':'
+                    y = y add 1
+                ]
+                y = 0
+                color 5
+                while [y lt upload] [
+                    put [net_top add 4 add upper add y], [2 add i], ':'
+                    y = y add 1
+                ]
+                i = i add 1
+            ]
+            color 0
+        ]
+    ]
+    int px = left_width add 1
+    int pw = width sub px
+    panel px, lower, pw, panel_height, ' PROCESSES '
+    color 1
+    number lower, [px add 14], count
+    color 3
+    if [order eq 0] [ put lower, [px add 22], 'MEM' ]
+    if [order eq 1] [ put lower, [px add 22], 'CPU' ]
+    if [order eq 2] [ put lower, [px add 22], 'PID' ]
+    if [order eq 3] [ put lower, [px add 22], 'NAME' ]
+    if [order eq 4] [ put lower, [px add 22], 'USER' ]
+    if [order eq 5] [ put lower, [px add 22], 'THR' ]
+    if [tree_mode] [ put lower, [px add 36], 'TREE' ]
+    if [filter and str.len filter gt 0] [
+        put lower, [px add 28], 'FILTER'
+    ]
+    color 1
+    put [lower add 1], [px add 2], 'PID'
+    put [lower add 1], [px add 11], 'PROCESS'
+    put [lower add 1], [px add 32], 'S'
+    put [lower add 1], [px add 36], 'CPU%'
+    put [lower add 1], [px add 44], 'RSS MiB'
+    if [pw ge 85] [
+        put [lower add 1], [px add 54], 'COMMAND'
+        if [pw ge 100] [ put [lower add 1], [px add pw sub 20], 'USER' ]
+        put [lower add 1], [px add pw sub 8], 'THR'
+    ]
+    color 0
+    int rows = panel_height sub 3
+    int displayed = 0
+    int index = 0
+    int skipped = 0
+    while [displayed lt rows and index lt count] [
+        bool matches = true
+        if [filter and str.len filter gt 0] [ matches = [strstr processes[index].name, filter] ne null ]
+        if [matches and skipped lt offset] [ skipped = skipped add 1 ] else [
+            if [matches] [
+                int row = lower add 2 add displayed
+                if [processes[index].pid eq selected_pid and processes[index].start_time eq selected_start] [ wattrset screen, 262144 ]
+                number row, [px add 2], processes[index].pid
+                put_process_name row, [px add 11], index
+                put row, [px add 32], processes[index].state
+                number row, [px add 36], processes[index].cpu
+                number row, [px add 44], [processes[index].rss div 1024]
+                if [pw ge 85] [
+                    if [processes[index].command] [
+                        wmove screen, row, [px add 54]
+                        int command_width = pw sub 64
+                        if [pw ge 100] [ command_width = command_width sub 12 ]
+                        waddnstr screen, processes[index].command, command_width
+                    ]
+                    if [pw ge 100 and processes[index].user] [
+                        wmove screen, row, [px add pw sub 20]
+                        waddnstr screen, processes[index].user, 10
+                    ]
+                    number row, [px add pw sub 8], processes[index].threads
+                ]
+                color 0
+                displayed = displayed add 1
+            ]
+        ]
+        index = index add 1
+    ]
+    process_scrollbar [lower add 2], rows
+    color 1
+    put [height sub 1], 1, ' q Quit  SPACE Pause  / Filter  m Mem  c CPU  p PID  g Tree  arrows Select  Enter Info  t TERM  k KILL  n Net  v Theme  ? Help  +/- Rate'
+    color 0
+    = 0
+]
+fn render [] int [
+    width = getmaxx screen
+    height = getmaxy screen
+    reconcile_selection []
+    werase screen
+    if [width ge 112 and height ge 38] [
+        render_dashboard []
+        wrefresh screen
+        = 0
+    ]
+    color 1
+    put 0, 1, 'ZTOP'
+    color 0
+    put 0, 8, 'SYSTEM MONITOR'
+    color 3
+    put 1, 1, '----------------------------------------------------'
+    color 0
+    if [height lt 12 or width lt 50] [
+        put 2, 1, 'Enlarge terminal to at least 50 x 12'
+        put 4, 1, 'q quit'
+        wrefresh screen
+        = 0
+    ]
+    color 1
+    put 2, 1, 'CPU'
+    color 0
+    number 2, 8, cpu_percent
+    put 2, 12, '%'
+    int bar_width = width sub 20
+    if [bar_width gt 55] [ bar_width = 55 ]
+    if [width ge 112 and height ge 24 and bar_width gt 37] [ bar_width = 37 ]
+    bar 2, 16, bar_width, cpu_percent
+    color 1
+    put 3, 1, 'MEM'
+    color 0
+    float used = total_memory sub available_memory
+    int mem_percent = 0
+    if [total_memory gt 0] [ mem_percent = [[used mul 100] div total_memory] as int ]
+    number 3, 8, mem_percent
+    put 3, 12, '%'
+    bar 3, 16, bar_width, mem_percent
+    if [width ge 115 and height ge 24] [
+        put 4, 35, 'CPU'
+        int h = 0
+        while [h lt history_count and h lt width sub 100] [
+            str mark = '.'
+            if [history[h] ge 20] [ mark = ':' ]
+            if [history[h] ge 40] [ mark = '*' ]
+            if [history[h] ge 70] [ mark = '#' ]
+            put 4, [39 add h], mark
+            h = h add 1
+        ]
+    ]
+    put 4, 1, 'RAM'
+    number 4, 8, [used div 1024]
+    put 4, 17, '/'
+    number 4, 19, [total_memory div 1024]
+    put 4, 29, 'MiB'
+    put 5, 1, 'SWAP'
+    number 5, 8, [[swap_total sub swap_free] div 1024]
+    put 5, 17, '/'
+    number 5, 19, [swap_total div 1024]
+    put 5, 29, 'MiB'
+    put 6, 1, 'DISK /'
+    number 6, 8, [[disk_total sub disk_free] div 1073741824]
+    put 6, 17, '/'
+    number 6, 19, [disk_total div 1073741824]
+    put 6, 29, 'GiB'
+    put 7, 1, 'NET'
+    put 7, 8, 'down'
+    number 7, 13, rx_rate
+    put 7, 21, 'KiB/s  up'
+    number 7, 31, tx_rate
+    put 7, 40, 'KiB/s'
+    color 1
+    put 8, 1, 'PROCESSES'
+    number 8, 11, count
+    color 3
+    if [order eq 0] [ put 8, 18, 'MEMORY' ]
+    if [order eq 1] [ put 8, 18, 'CPU' ]
+    if [order eq 2] [ put 8, 18, 'PID' ]
+    if [filter and str.len filter gt 0] [
+        put 8, 27, 'Filter:'
+        str shown = filter
+        if [str.len filter gt 18] [ shown = str.slice filter, 0, 18 ]
+        put 8, 35, shown
+        # sbc:trust
+        if [not str.eq shown, filter] [ sys.free shown ]
+    ]
+    color 1
+    put 9, 1, 'PID'
+    put 9, 10, 'NAME'
+    put 9, 31, 'STATE'
+    put 9, 38, 'CPU%'
+    put 9, 45, 'RSS MiB'
+    color 0
+    int rows = height sub 11
+    int i = 0
+    int index = 0
+    int skipped = 0
+    while [i lt rows and index lt count] [
+        bool matches = true
+        if [filter and str.len filter gt 0] [ matches = [strstr processes[index].name, filter] ne null ]
+        if [matches and skipped lt offset] [ skipped = skipped add 1 ] else [
+            if [matches] [
+                int y = i add 10
+                if [processes[index].pid eq selected_pid and processes[index].start_time eq selected_start] [ wattrset screen, 262144 ]
+                number y, 1, processes[index].pid
+                put_process_name y, 10, index
+                put y, 32, processes[index].state
+                number y, 38, processes[index].cpu
+                number y, 45, [processes[index].rss div 1024]
+                color 0
+                i = i add 1
+            ]
+        ]
+        index = index add 1
+    ]
+    process_scrollbar 10, rows
+    color 1
+    put [height sub 1], 1, 'q Quit  / Filter  arrows Select  Enter Info  t TERM  k KILL'
+    color 0
+    wrefresh screen
+    = 0
+]
+fn matching_count [] int [
+    if [not filter or str.len filter eq 0] [ = count ]
+    int matches = 0
+    int i = 0
+    while [i lt count] [
+        if [strstr processes[i].name, filter] [ matches = matches add 1 ]
+        i = i add 1
+    ]
+    = matches
+]
+fn signal_selected [int signum] int [
+    if [selected_pid le 0] [ = 0 ]
+    # Open a stable kernel handle before checking /proc so PID reuse cannot
+    # redirect the signal to a different process.
+    int fd = syscall 434, selected_pid, 0, 0, 0
+    bool valid = false
+    if [fd ge 0] [
+        str pid = int.str selected_pid
+        str prefix = str.concat '/proc/', pid
+        str path = str.concat prefix, '/stat'
+        sys.free pid
+        sys.free prefix
+        str stat = read_proc path
+        sys.free path
+        if [stat] [
+            int end = str.len stat sub 1
+            while [end gt 0 and str.at stat, end ne 41] [ end = end sub 1 ]
+            if [end gt 0] [
+                cursor_pos = end add 4
+                int field = 4
+                float start = 0.0
+                while [field le 22 and cursor_pos lt str.len stat] [
+                    float value = parse_number stat
+                    if [field eq 22] [ start = value ]
+                    field = field add 1
+                ]
+                if [field gt 22 and start eq selected_start] [ valid = true ]
+            ]
+            sys.free stat
+        ]
+    ]
+    wmove screen, [height sub 1], 0
+    wclrtoeol screen
+    if [not valid] [
+        if [fd ge 0] [ close fd ]
+        put [height sub 1], 1, 'Process unavailable or pidfd unsupported. Press any key.'
+        wrefresh screen
+        wtimeout screen, [0 sub 1]
+        wgetch screen
+        = 0
+    ]
+    if [signum eq 15] [ put [height sub 1], 1, 'Send TERM to PID ' ] else [ put [height sub 1], 1, 'Send KILL to PID ' ]
+    number [height sub 1], 18, selected_pid
+    put [height sub 1], 27, '? Press y to confirm, any other key cancels.'
+    wrefresh screen
+    wtimeout screen, [0 sub 1]
+    int answer = wgetch screen
+    if [answer eq 121 or answer eq 89] [
+        int result = syscall 424, fd, signum, 0, 0
+        wmove screen, [height sub 1], 0
+        wclrtoeol screen
+        if [result eq 0] [ put [height sub 1], 1, 'Signal sent. Press any key.' ] else [ put [height sub 1], 1, 'Signal failed; process may have exited or permission was denied. Press any key.' ]
+        wrefresh screen
+        wgetch screen
+    ]
+    close fd
+    = 0
+]
+fn show_process [] int [
+    int index = reconcile_selection []
+    if [index lt 0] [ = 0 ]
+    werase screen
+    color 1
+    put 1, 2, 'PROCESS DETAILS'
+    color 0
+    put 3, 2, 'PID'
+    number 3, 16, processes[index].pid
+    put 4, 2, 'Name'
+    put 4, 16, processes[index].name
+    put 5, 2, 'State'
+    put 5, 16, processes[index].state
+    put 6, 2, 'CPU %'
+    number 6, 16, processes[index].cpu
+    put 7, 2, 'RSS MiB'
+    number 7, 16, [processes[index].rss div 1024]
+    put 8, 2, 'Threads'
+    number 8, 16, processes[index].threads
+    put 9, 2, 'User'
+    if [processes[index].user] [ put 9, 16, processes[index].user ]
+    put 10, 2, 'Command'
+    if [processes[index].command] [ put 11, 2, processes[index].command ]
+    put [height sub 1], 1, 'Any key returns    t TERM    k KILL'
+    wrefresh screen
+    wtimeout screen, [0 sub 1]
+    int key = wgetch screen
+    if [key eq 116] [ signal_selected 15 ]
+    if [key eq 107] [ signal_selected 9 ]
+    = 0
+]
+fn show_help [] int [
+    werase screen
+    color 1
+    put 1, 2, 'ZTOP  /  CONTROLS'
+    color 0
+    put 3, 2, 'UP / DOWN       Select a process'
+    put 4, 2, 'ENTER           Process details'
+    put 5, 2, 't / k           Send TERM / KILL after confirmation'
+    put 6, 2, '/               Filter process names'
+    put 7, 2, 'm / c / p       Sort by memory / CPU / PID'
+    put 8, 2, 'n / g           Next network interface / process tree'
+    put 9, 2, 'v               Change color theme'
+    put 10, 2, '+ / -           Change sampling interval'
+    put 11, 2, 'SPACE           Pause or resume sampling'
+    put 12, 2, 'q               Quit'
+    put 14, 2, 'a / u / h       Sort by name / user / threads'
+    put 15, 2, 'r               Reverse sort order'
+    put 17, 2, 'Click a process or column heading. Wheel moves selection.'
+    put [height sub 1], 1, 'Press any key to return'
+    wrefresh screen
+    wtimeout screen, [0 sub 1]
+    wgetch screen
+    = 0
+]
+fn main [int argc, ptr str argv] int [
+    int argument = 1
+    while [argument lt argc] [
+        str option = argv[argument]
+        if [str.eq option, '-h' or str.eq option, '--help'] [
+            io.print 'ztop: Linux resource monitor'
+            io.print 'Usage: ztop OPTIONS'
+            io.print '  -f, --filter FILTER       Filter processes by name'
+            io.print '  -u, --update MILLISECONDS Set refresh interval (minimum 100)'
+            io.print '  -h, --help                Show help'
+            io.print '  -v, --version             Show version'
+            = 0
+        ]
+        if [str.eq option, '-v' or str.eq option, '-V' or str.eq option, '--version'] [
+            io.print 'ztop 0.1.0'
+            = 0
+        ]
+        if [str.eq option, '-f' or str.eq option, '--filter'] [
+            argument = argument add 1
+            if [argument ge argc] [ io.print 'ztop: filter requires an argument'
+                = 1 ]
+            # sbc:trust
+            if [filter] [ sys.free filter ]
+            filter = str.concat argv[argument], ''
+            if [not filter] [ io.print 'ztop: allocation failed'
+                = 1 ]
+        ] else [
+            if [str.eq option, '-u' or str.eq option, '--update'] [
+                argument = argument add 1
+                if [argument ge argc] [ io.print 'ztop: update requires an argument'
+                    = 1 ]
+                str value = argv[argument]
+                int length = str.len value
+                int i = 0
+                int rate = 0
+                bool valid = length gt 0
+                while [i lt length] [
+                    int ch = str.at value, i
+                    if [ch lt 48 or ch gt 57 or rate gt 1000000] [ valid = false ] else [
+                        rate = rate mul 10 add [ch sub 48]
+                    ]
+                    i = i add 1
+                ]
+                if [not valid or rate gt 1000000] [ io.print 'ztop: update must be a positive integer no greater than 1000000'
+                    = 1 ]
+                if [rate lt 100] [ rate = 100 ]
+                interval = rate
+            ] else [
+                io.print 'ztop: unknown argument'
+                = 1
+            ]
+        ]
+        argument = argument add 1
+    ]
+    processes = sys.alloc 16384
+    previous = sys.alloc 16384
+    logo_points = sys.alloc 38
+    logo_faces = sys.alloc 96
+    logo_depth = sys.alloc 1080
+    logo_shade = sys.alloc 1080
+    history = sys.alloc 240
+    gpu_history = sys.alloc 240
+    clock_buffer = sys.alloc 4
+    if [not processes or not previous or not history or not gpu_history or not clock_buffer or not logo_points or not logo_faces or not logo_depth or not logo_shade] [
+        io.print 'ztop: allocation failed'
+        = 1
+    ]
+    float page_size = sysconf 30
+    if [page_size gt 0] [ page_kb = [page_size div 1024] as int ]
+    float ncpu = sysconf 84
+    if [ncpu gt 0] [ cores = ncpu as int ]
+    str active_locale = setlocale 6, ''
+    if [active_locale] [
+        if [strstr active_locale, 'UTF-8' or strstr active_locale, 'utf8' or strstr active_locale, 'utf-8'] [ utf8 = true ]
+    ]
+    screen = initscr []
+    if [not screen] [ io.print 'ztop: cannot initialize terminal'
+        = 1 ]
+    cbreak []
+    noecho []
+    curs_set 0
+    keypad screen, 1
+    mousemask 270598159, null
+    str escape = str.chr 27
+    str enable_drag = str.concat escape, '[?1002h'
+    if [enable_drag] [ write 1, enable_drag, str.len enable_drag
+        sys.free enable_drag ]
+    sys.free escape
+    start_color []
+    use_default_colors []
+    apply_theme []
+    init_logo []
+    bool running = true
+    bool dirty = true
+    while [running] [
+        float current_ms = now_ms []
+        if [not paused and [first_sample or current_ms sub last_sample_ms ge [interval as float]]] [
+            if [not first_sample] [
+                elapsed_ms = current_ms sub last_sample_ms
+                if [elapsed_ms lt 1.0] [ elapsed_ms = 1.0 ]
+            ]
+            last_sample_ms = current_ms
+            cpu_read []
+            memory_read []
+            network_read []
+            network.sample elapsed_ms
+            if [selected_interface and network.find selected_interface lt 0] [
+                sys.free selected_interface
+                selected_interface = null
+            ]
+            if [not selected_interface and network.count [] gt 0] [
+                selected_interface = str.concat [network.name 0], ''
+            ]
+            disk_read []
+            disks.sample []
+            disks.sample_io elapsed_ms
+            system_stats.sample []
+            if [gpu_history_count lt 240] [
+                gpu_history[gpu_history_count] = system_stats.gpu_percent
+                gpu_history_count = gpu_history_count add 1
+            ] else [
+                int i = 1
+                while [i lt 240] [ gpu_history[i sub 1] = gpu_history[i]
+                    i = i add 1 ]
+                gpu_history[239] = system_stats.gpu_percent
+            ]
+            process_read []
+            sort_processes []
+            render []
+            first_sample = false
+            old_total = cpu_total
+            old_idle = cpu_idle
+            old_rx = net_rx
+            old_tx = net_tx
+            dirty = false
+        ]
+        if [dirty] [ render []
+            dirty = false ]
+        spin_logo []
+        logo_angle = logo_angle add 0.07
+        wrefresh screen
+        wtimeout screen, 80
+        int key = wgetch screen
+        if [key eq 409] [ key = handle_mouse [] ]
+        if [key ne [0 sub 1]] [ dirty = true ]
+        if [key eq 118] [ theme = [theme add 1] mod 3
+            apply_theme [] ]
+        if [key eq 110 and network.count [] gt 0] [
+            int selected = network.find selected_interface
+            selected = [selected add 1] mod network.count []
+            str name = str.concat [network.name selected], ''
+            if [name] [
+                if [selected_interface] [
+                    sys.free selected_interface
+                    selected_interface = null
+                ]
+                selected_interface = name
+            ]
+        ]
+        if [key eq 63] [ show_help [] ]
+        if [key eq 32] [ paused = not paused ]
+        if [key eq 113 or key eq 81] [ running = false ]
+        if [key eq 47] [
+            ptr char input = calloc 128, 1
+            if [input] [
+                put [height sub 1], 1, 'Filter name (Enter clears or applies): '
+                wmove screen, [height sub 1], 39
+                wrefresh screen
+                echo []
+                curs_set 1
+                wtimeout screen, [0 sub 1]
+                int result = wgetnstr screen, input, 127
+                noecho []
+                curs_set 0
+                if [result eq 0] [
+                    # sbc:trust
+                    if [filter] [ sys.free filter ]
+                    filter = input as str
+                    offset = 0
+                ] else [ sys.free input ]
+            ]
+        ]
+        if [key eq 109] [ order = 0
+            sort_processes [] ]
+        if [key eq 99] [ order = 1
+            sort_processes [] ]
+        if [key eq 112] [ order = 2
+            sort_processes [] ]
+        if [key eq 97] [ order = 3
+            sort_processes [] ]
+        if [key eq 117] [ order = 4
+            sort_processes [] ]
+        if [key eq 104] [ order = 5
+            sort_processes [] ]
+        if [key eq 114] [ reverse_sort = not reverse_sort
+            sort_processes [] ]
+        if [key eq 103] [ tree_mode = not tree_mode
+            sort_processes [] ]
+        if [key eq 259] [ move_selection [0 sub 1] ]
+        if [key eq 258] [ move_selection 1 ]
+        if [key eq 10 or key eq 13] [ show_process [] ]
+        if [key eq 116] [ signal_selected 15 ]
+        if [key eq 107] [ signal_selected 9 ]
+        if [key eq 43 and interval gt 250] [ interval = interval sub 250 ]
+        if [key eq 45 and interval lt 5000] [ interval = interval add 250 ]
+    ]
+    str exit_escape = str.chr 27
+    str disable_drag = str.concat exit_escape, '[?1002l'
+    if [disable_drag] [ write 1, disable_drag, str.len disable_drag
+        sys.free disable_drag ]
+    sys.free exit_escape
+    endwin []
+    # sbc:trust
+    if [filter] [ sys.free filter ]
+    free_processes processes, count
+    free_processes previous, previous_count
+    sys.free processes
+    processes = null
+    sys.free previous
+    previous = null
+    sys.free history
+    history = null
+    sys.free gpu_history
+    gpu_history = null
+    sys.free clock_buffer
+    clock_buffer = null
+    sys.free logo_points
+    logo_points = null
+    sys.free logo_faces
+    logo_faces = null
+    sys.free logo_depth
+    logo_depth = null
+    sys.free logo_shade
+    logo_shade = null
+    free_user_cache []
+    free_metric_history []
+    if [selected_interface] [
+        sys.free selected_interface
+        selected_interface = null
+    ]
+    network.cleanup []
+    disks.cleanup []
+    system_stats.cleanup []
+    = 0
+]

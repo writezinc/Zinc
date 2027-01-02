@@ -1,0 +1,6 @@
+use './modules/bracket_comment.zn' as m
+
+fn main [] int [
+    if [m.after_bracket_comment 41 ne 42] [ = 1 ]
+    = 0
+]

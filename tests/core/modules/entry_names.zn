@@ -1,0 +1,55 @@
+# Every name here is also declared, differently, by the file that imports this one.
+struct Box [
+    int value
+]
+
+struct Pair [
+    float left
+    int right
+]
+
+Box shared = Box [6]
+int count = 5
+int size = 1
+
+fn early [] int [ = twice 4 ]
+fn twice [int n] int [ = n mul 2 ]
+fn half [] float [ = 0.5 ]
+fn joined [int a, int b, int c] int [ = a add b add c ]
+fn note [int n] int [
+    count = count add n
+    = count
+]
+
+fn read [ptr Box b] int [ = b.value ]
+fn make [int n] Box [ = Box [n] ]
+
+pub fn check [] int [
+    if [early [] ne 8] [ = 1 ]
+    if [half [] mul 4.0 ne 2.0] [ = 2 ]
+    if [joined 1, 2, 3 ne 6] [ = 3 ]
+    # A call as a statement, sharing its name with one of the importer's structs.
+    note 2
+    if [count ne 7] [ = 4 ]
+    if [shared.value ne 6] [ = 5 ]
+    Box made = make 9
+    if [made.value ne 9] [ = 6 ]
+    ptr Box many = sys.alloc 2
+    many[1].value = 11
+    if [many[1].value ne 11] [ = 7 ]
+    many[0].value = 12
+    if [read many ne 12] [ = 8 ]
+    sys.free many
+    Pair pair = Pair [1.5, 3]
+    if [pair.left mul 2.0 ne 3.0 or pair.right ne 3] [ = 9 ]
+    arr Box 2 row = [Box [1], Box [2]]
+    if [row[1].value ne 2] [ = 10 ]
+    # Variables named like the importer's structs and enum are still variables.
+    int label = 3
+    label = label add 1
+    size = size add 1
+    if [label ne 4 or size ne 2] [ = 11 ]
+    Pair Shape = Pair [2.0, 5]
+    if [Shape.right ne 5] [ = 12 ]
+    = 0
+]

@@ -1,0 +1,21 @@
+fn main [] int [
+    bytes original = bytes.from_str 'abc'
+    bytes alias = original
+    bytes.set alias, 0, 122
+    if [bytes.at original, 0 ne 122] [ = 1 ]
+    bytes copy = bytes.slice original, 0, 2
+    bytes.free original
+    str text = bytes.to_str copy
+    bytes.free copy
+    copy = bytes.alloc 1
+    bytes.free copy
+    copy = null
+    bytes.free copy
+    bytes.free copy
+    str first = str.slice text, 0, 1
+    sys.free text
+    int ok = str.eq first, 'z'
+    sys.free first
+    if [not ok] [ = 2 ]
+    = 0
+]

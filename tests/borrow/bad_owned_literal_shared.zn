@@ -1,0 +1,18 @@
+# expect: was released or moved out and not set again
+struct Pair [
+    # sbc:own
+    str left
+    # sbc:own
+    str right
+    int n
+]
+fn main [] int [
+    ptr Pair p = sys.alloc 1
+    str a = str.slice 'left', 0, 4
+    p[0] = Pair [a, a, 1]
+    sys.free p.left
+    p.left = null
+    io.print p.right
+    sys.free p
+    = 0
+]

@@ -1,0 +1,19 @@
+# The first function means fib [n sub 1] and gets a warning for each call. The
+# others are correct and must stay quiet.
+fn fib [int n] int [
+    if [n lt 2] [ = n ]
+    = fib n sub 1 add fib n sub 2
+]
+
+fn grouped [int n] int [
+    if [n lt 2] [ = n ]
+    = grouped [n sub 1] add [grouped [n sub 2]]
+]
+
+fn counted_down [int n] int [
+    if [n lt 1] [ = 0 ]
+    n = n sub 1
+    = counted_down n add 1
+]
+
+fn main [] int [ = grouped 3 sub 2 ]

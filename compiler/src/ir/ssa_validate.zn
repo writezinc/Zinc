@@ -1,0 +1,138 @@
+# Dominance-aware SSA validation for verified CFG IR.
+#
+# Structural validation remains responsible for record shape, opcode fields,
+# duplicate definitions, and ordinary serialized-order uses. Phi operands are
+# edge uses: an incoming value for predecessor P must be available at the end of
+# P, not necessarily before the phi record in serialized order. This module
+# validates that rule after CFG pruning has removed unreachable blocks.
+
+fn ir_ssa_result_op [str op] int [
+    if [ir_is_pure_result_op op] [ = 1 ]
+    if [str.eq op, 'call' or str.eq op, 'alloc' or str.eq op, 'realloc'] [ = 1 ]
+    = 0
+]
+
+fn ir_ssa_collect_defs [str code, ptr int starts, int record_count] ptr IrNameTable [
+    ptr IrNameTable defs = ir_names_new record_count
+    int block = 0
+    int i = 0
+    while [i lt record_count] [
+        str op = ir_index_field code, starts, i, 0
+        str a = ir_index_field code, starts, i, 1
+        if [str.eq op, 'label'] [ block = block add 1 ]
+        if [ir_ssa_result_op op] [
+            if [ir_value_is_temp a] [ ir_names_add defs, a, block ]
+        ]
+        sys.free op
+        sys.free a
+        i = i add 1
+    ]
+    = defs
+]
+
+fn ir_ssa_def_block [ptr IrNameTable defs, str value] int [
+    ptr IrNameNode node = ir_names_find defs, value
+    if [not node] [ = 0 sub 1 ]
+    = node.block
+]
+
+fn ir_ssa_validate_phi_value [ptr IrNameTable defs, ptr int dom, int block_count, int pred_block, str value] int [
+    if [not ir_value_is_temp value] [ = 1 ]
+    int def_block = ir_ssa_def_block defs, value
+    if [def_block lt 0] [
+        ir_validation_error 'phi uses undefined temporary value'
+        = 0
+    ]
+
+    # A value defined inside predecessor P is available on P's outgoing edge.
+    # Otherwise its defining block must dominate P.
+    if [def_block eq pred_block] [ = 1 ]
+    if [ir_dom_dominates dom, block_count, def_block, pred_block] [ = 1 ]
+    ir_validation_error 'phi incoming value does not dominate predecessor edge'
+    = 0
+]
+
+fn ir_ssa_validate_phi_edges_and_values [str code, ptr int starts, int record_count, ptr int edges, ptr int dom, int block_count, ptr IrNameTable defs] int [
+    ptr IrNameTable labels = ir_dom_index_labels code, starts, record_count
+    int block = 0
+    int i = 0
+    while [i lt record_count and g_fatal_error eq 0] [
+        str op = ir_index_field code, starts, i, 0
+        str c = ir_index_field code, starts, i, 3
+        str e = ir_index_field code, starts, i, 5
+        if [str.eq op, 'label'] [ block = block add 1 ]
+
+        if [str.eq op, 'phi'] [
+            int count = ir_parse_count_text c
+            int p = 0
+            while [p lt count and g_fatal_error eq 0] [
+                str pair = ir_list_item e, p
+                str value = ir_pair_left pair
+                str pred = ir_pair_right pair
+                int pred_block = ir_dom_find_label labels, pred
+                if [pred_block lt 0] [
+                    ir_validation_error 'phi predecessor block is missing'
+                ]
+                else [
+                    int edge_slot = ir_dom_slot pred_block, block, block_count
+                    if [edges[edge_slot] eq 0] [
+                        ir_validation_error 'phi predecessor is not a CFG edge'
+                    ]
+                    else [ ir_ssa_validate_phi_value defs, dom, block_count, pred_block, value ]
+                ]
+                sys.free pair
+                sys.free value
+                sys.free pred
+                p = p add 1
+            ]
+        ]
+
+        sys.free op
+        sys.free c
+        sys.free e
+        i = i add 1
+    ]
+    ir_names_free labels
+    = g_fatal_error eq 0
+]
+
+fn ir_ssa_has_phi [str code, ptr int starts, int record_count] bool [
+    int i = 0
+    while [i lt record_count] [
+        str op = ir_index_field code, starts, i, 0
+        bool phi = str.eq op, 'phi'
+        sys.free op
+        if [phi] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn ir_validate_ssa_dominance [str code] int [
+    int record_count = ir_index_record_count code
+    int index_slots = record_count add 1
+    ptr int starts = sys.alloc index_slots
+    ir_index_fill code, record_count, starts
+
+    # Only phi inputs are checked here, so skip dominance without any.
+    if [not [ir_ssa_has_phi code, starts, record_count]] [
+        ir_index_free starts
+        = 1
+    ]
+
+    int block_count = ir_dom_block_count code, starts, record_count
+    int matrix_size = block_count mul block_count
+    ptr int edges = sys.alloc matrix_size
+    ptr int dom = sys.alloc matrix_size
+    ir_dom_build_edges code, starts, record_count, block_count, edges
+    ir_dom_compute edges, block_count, dom
+    ptr IrNameTable defs = ir_ssa_collect_defs code, starts, record_count
+
+    int ok = ir_ssa_validate_phi_edges_and_values code, starts, record_count, edges, dom, block_count, defs
+
+    ir_index_free starts
+    sys.free edges
+    sys.free dom
+    ir_names_free defs
+    = ok
+]

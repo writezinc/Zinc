@@ -1,0 +1,321 @@
+# Unit-only enums have an int representation. Tags are constants.
+bool g_has_declarations = false
+str g_enum_names = ''
+str g_enum_tags = ''
+
+# A payload enum uses a tag and one typed field per data-bearing variant.
+# All backends therefore share the existing aggregate copy and return ABI.
+str g_payload_enums = ''
+str g_enum_layout = ''
+str g_generic_counts = ''
+str g_generic_names = ''
+# Newlines inserted between copies resume the declaration's original line.
+str g_generic_lines = ''
+bool g_generic_expanded = false
+
+fn payload_enum [str name] int [
+    if [not str.len g_payload_enums] [ = 0 ]
+    = str.len map_get g_payload_enums, name
+]
+
+fn payload_value [str name] str [
+    str tag = enum_constant name
+    str field = str.concat '__case', tag
+    str typ = struct_field_type name, field
+    str address = ir_stack_alloc name
+    str tag_address = ir_field_addr name, address, '0'
+    ir_store 'int', tag, tag_address
+    str value = ''
+    if [str.len typ] [
+        if [not str.eq g_kind, 'lb'] [
+            fatal 'enum variant requires a payload in brackets'
+            = '0'
+        ]
+        next_tok 0
+        value = parse_expr 0
+        value = checked_cast value, g_expr_type, typ
+        expect_kind 'rb'
+    ] else [
+        if [str.eq g_kind, 'lb'] [ fatal 'enum variant has no payload' ]
+    ]
+    int index = 1
+    str current = struct_field_name name, index
+    while [str.len current] [
+        str member_type = struct_field_type name, current
+        str dest = ir_field_addr name, address, int.str index
+        str data = ir_default_value member_type
+        if [str.eq current, field] [ data = value ]
+        ir_store member_type, data, dest
+        index = index add 1
+        current = struct_field_name name, index
+    ]
+    g_expr_addr = address
+    g_expr_type = name
+    = ir_load name, address
+]
+
+# Match exact parameter types against the generated functions. Parse each
+# argument once, even when there are several candidate specializations.
+fn inferred_call [str name, int count] str [
+    str args = ''
+    int argc = 0
+    while [starts_expr 0 and not g_fatal_error] [
+        str value = parse_expr 6
+        str typ = g_expr_type
+        value = materialize_array_value value, typ, g_expr_addr
+        args = ir_args_add args, argc, typ, value
+        argc = argc add 1
+        if [not str.eq g_kind, 'comma'] [ break ]
+        next_tok 0
+    ]
+    str selected = ''
+    str prefix = str.concat name, '#'
+    int i = 0
+    while [i lt count] [
+        str key = str.concat prefix, int.str i
+        str candidate = map_get g_generic_names, key
+        bool fits = str.eq [call_argc_text candidate], [int.str argc]
+        int j = 0
+        while [fits and j lt argc] [
+            str expected = builtin_param candidate, j
+            fits = str.eq expected, ir_arg_type args, j
+            j = j add 1
+        ]
+        if [fits] [
+            if [str.len selected] [
+                fatal_prev str.concat 'ambiguous generic call, use a specialized name: ', name
+                = '0'
+            ]
+            selected = candidate
+        ]
+        i = i add 1
+    ]
+    if [not str.len selected] [
+        fatal_prev str.concat 'no matching generic specialization: ', name
+        = '0'
+    ]
+    str ret = builtin_ret selected
+    str out = ir_call ret, selected, args, argc
+    g_expr_type = ret
+    g_expr_addr = ''
+    if [is_aggregate_type ret] [
+        str addr = ir_stack_alloc ret
+        store_typed_value addr, ret, out
+        g_expr_addr = addr
+    ]
+    = out
+]
+
+
+fn enum_type [str name] int [
+    if [not str.len g_enum_names] [ = 0 ]
+    if [not str.eq g_tok_file, g_module_entry_path] [ = 0 ]
+    = str.len map_get g_enum_names, name
+]
+
+fn enum_constant [str name] str [
+    expect_kind 'dot'
+    str key = str.concat [str.concat name, '.'], g_text
+    str tag = map_get g_enum_tags, key
+    if [not str.eq g_kind, 'id' or not str.len tag] [
+        fatal str.concat 'unknown enum member: ', key
+        = '0'
+    ]
+    next_tok 0
+    = tag
+]
+
+fn collect_enum [] int [
+    next_tok 0
+    str name = g_text
+    if [not str.eq g_kind, 'id' or is_builtin_type_name name or is_builtin_namespace name] [
+        = fatal 'expected a new enum name'
+    ]
+    if [enum_type name or payload_enum name] [ = fatal str.concat 'duplicate enum: ', name ]
+    g_enum_layout = ''
+    str fields = ''
+    next_tok 0
+    expect_kind 'lb'
+    skip_nl 0
+    int tag = 0
+    while [not g_fatal_error and not str.eq g_kind, 'rb'] [
+        if [not str.eq g_kind, 'id'] [ = fatal 'expected enum member' ]
+        str key = str.concat [str.concat name, '.'], g_text
+        if [str.len map_get g_enum_tags, key] [ = fatal str.concat 'duplicate enum member: ', key ]
+        g_enum_tags = map_put g_enum_tags, key, int.str tag
+        next_tok 0
+        if [str.eq g_kind, 'lb'] [
+            next_tok 0
+            if [not str.eq g_kind, 'id'] [ = fatal 'expected a named enum payload type' ]
+            fields = str.concat fields, ' '
+            fields = str.concat fields, g_text
+            fields = str.concat fields, ' __case'
+            fields = str.concat fields, int.str tag
+            next_tok 0
+            expect_kind 'rb'
+        ]
+        tag = tag add 1
+        if [str.eq g_kind, 'rb'] [ break ]
+        if [str.eq g_kind, 'comma'] [ next_tok 0 ]
+        else [ if [not str.eq g_kind, 'nl'] [ = fatal 'expected comma or newline between enum members' ] ]
+        skip_nl 0
+    ]
+    if [not tag] [ = fatal 'enum requires at least one member' ]
+    if [str.len fields] [
+        g_payload_enums = map_put g_payload_enums, name, '1'
+        g_enum_layout = str.concat 'struct ', name
+        g_enum_layout = str.concat g_enum_layout, ' [ int __tag'
+        g_enum_layout = str.concat g_enum_layout, fields
+        g_enum_layout = str.concat g_enum_layout, ' ]'
+    ] else [ g_enum_names = map_put g_enum_names, name, 'int' ]
+    = expect_kind 'rb'
+]
+
+# Each specialization goes through the ordinary function scanner and type
+# checker. Substitute only whole identifier tokens, preserving literal text.
+fn expand_generic [int base] str [
+    int start_line = g_tok_line
+    next_tok 0
+    str param = g_text
+    if [not str.eq g_kind, 'id' or is_builtin_type_name param] [
+        fatal 'generic expects a type parameter'
+        = ''
+    ]
+    next_tok 0
+    expect_kind 'lb'
+    str types = ''
+    int count = 0
+    while [not g_fatal_error] [
+        if [not str.eq g_kind, 'id' or str.eq g_text, 'ptr' or str.eq g_text, 'arr'] [
+            fatal 'generic expects a list of named types'
+            = ''
+        ]
+        if [str.len map_get types, g_text] [
+            fatal str.concat 'duplicate specialization: ', g_text
+            = ''
+        ]
+        types = map_put types, g_text, '1'
+        types = map_put types, [int.str count], g_text
+        count = count add 1
+        next_tok 0
+        if [not str.eq g_kind, 'comma'] [ break ]
+        next_tok 0
+    ]
+    expect_kind 'rb'
+    expect_id 'fn'
+    if [not str.eq g_kind, 'id' or str.eq g_text, param] [
+        fatal 'expected generic function name'
+        = ''
+    ]
+    str name = g_text
+    if [str.len map_get g_generic_counts, name] [
+        fatal str.concat 'duplicate generic function: ', name
+        = ''
+    ]
+    g_generic_counts = map_put g_generic_counts, name, int.str count
+    int pos = g_tok_end
+    next_tok 0
+    if [not str.eq g_kind, 'lb'] [
+        fatal 'expected generic parameter list'
+        = ''
+    ]
+    ptr str bodies = sys.alloc count
+    if [not bodies] [
+        fatal 'cannot allocate specializations'
+        = ''
+    ]
+    int i = 0
+    while [i lt count] [
+        str key = str.concat [str.concat name, '#'], int.str i
+        str concrete = str.concat [str.concat name, '_'], map_get types, int.str i
+        g_generic_names = map_put g_generic_names, key, concrete
+        bodies[i] = str.concat 'fn ', concrete
+        i = i add 1
+    ]
+    int depth = 0
+    int groups = 0
+    bool used = false
+    while [not g_fatal_error and not str.eq g_kind, 'eof'] [
+        if [str.eq g_kind, 'lb'] [ depth = depth add 1 ]
+        if [str.eq g_kind, 'rb'] [
+            depth = depth sub 1
+            if [depth eq 0] [ groups = groups add 1 ]
+        ]
+        if [str.eq g_kind, 'id' and str.eq g_text, param] [
+            used = true
+            str span = source_span g_src_bytes, pos, g_tok_start
+            i = 0
+            while [i lt count] [
+                str part = str.concat bodies[i], span
+                bodies[i] = str.concat part, map_get types, int.str i
+                sys.free part
+                i = i add 1
+            ]
+            pos = g_tok_end
+        ]
+        if [groups eq 2] [ break ]
+        if [depth eq 0 and str.eq g_kind, 'nl'] [ break ]
+        next_tok 0
+    ]
+    if [groups ne 2] [ fatal 'incomplete generic function' ]
+    if [not used] [ fatal 'unused generic type parameter' ]
+    str tail = source_span g_src_bytes, pos, g_tok_end
+    str result = ''
+    i = 0
+    while [i lt count] [
+        result = str.concat result, bodies[i]
+        result = str.concat result, tail
+        i = i add 1
+        if [i lt count] [
+            str position = int.str [base add str.len result]
+            g_generic_lines = map_put g_generic_lines, position, int.str start_line
+            result = str.concat result, '\n'
+        ]
+    ]
+    sys.free bodies
+    next_tok 0
+    = result
+]
+
+fn expand_declarations [str source] str [
+    g_enum_names = ''
+    g_enum_tags = ''
+    g_payload_enums = ''
+    g_generic_counts = ''
+    g_generic_names = ''
+    g_generic_expanded = false
+    g_generic_lines = ''
+    if [not g_has_declarations] [ = source ]
+    reset source
+    int pos = 0
+    int depth = 0
+    str output = ''
+    bool line = true
+    while [not g_fatal_error and not str.eq g_kind, 'eof'] [
+        if [line and depth eq 0 and str.eq g_kind, 'id' and [str.eq g_text, 'enum' or str.eq g_text, 'generic']] [
+            if [not str.eq g_tok_file, g_module_entry_path] [
+                fatal 'enum and generic declarations currently require the entry file'
+                break
+            ]
+            output = str.concat output, source_span g_src_bytes, pos, g_tok_start
+            int start = g_tok_line
+            if [str.eq g_text, 'enum'] [
+                collect_enum []
+                output = str.concat output, g_enum_layout
+                while [start lt g_tok_line] [
+                    output = str.concat output, '\n'
+                    start = start add 1
+                ]
+            ] else [ output = str.concat output, expand_generic str.len output ]
+            if [not str.eq g_kind, 'nl' and not str.eq g_kind, 'eof' and not g_fatal_error] [ fatal 'expected end of declaration' ]
+            pos = g_tok_start
+            continue
+        ]
+        line = str.eq g_kind, 'nl'
+        if [str.eq g_kind, 'lb'] [ depth = depth add 1 ]
+        if [str.eq g_kind, 'rb'] [ depth = depth sub 1 ]
+        next_tok 0
+    ]
+    g_generic_expanded = str.len g_generic_lines ne 0
+    = str.concat output, source_span g_src_bytes, pos, bytes.len g_src_bytes
+]

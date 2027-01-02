@@ -1,0 +1,26 @@
+fn chain [int x] int [
+    = x add 6 add 4 sub 5
+]
+
+fn branch [int x] int [
+    int saved = x add 2
+    if [saved gt 10] [ = saved add [chain saved] ]
+    = saved
+]
+
+# Three overlapping intermediate values plus pressure beyond the pool.
+fn overlap [int a, int b, int c, int d] int [
+    = [a add 1] mul [[b add 2] mul [[c add 3] sub [d add 4]]]
+]
+
+fn across_call [int a, int b, int c, int d] int [
+    = [a add 1] mul [[b add 2] mul [[c add 3] sub [chain d]]]
+]
+
+fn main [] int [
+    if [across_call 1, 1, 10, 1 ne 42] [ = 4 ]
+    if [overlap 1, 1, 9, 1 ne 42] [ = 3 ]
+    if [branch 4 ne 6] [ = 1 ]
+    if [branch 13 ne 35] [ = 2 ]
+    = chain 37
+]

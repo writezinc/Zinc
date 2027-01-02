@@ -1,0 +1,7 @@
+use io
+fn main [] int [
+    arr int 2 a = [1, 2]
+    int i = 7
+    io.print a[i]
+    = 0
+]

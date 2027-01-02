@@ -1,0 +1,20 @@
+fn scale_and_shift [float input] float [
+    float scaled = input mul 1.5
+    = scaled add 2.0
+]
+
+fn main [] int [
+    float result = scale_and_shift 2.0
+    if [result ne 5.0] [ = 1 ]
+
+    float total = 0.0
+    int i = 0
+    while [i lt 4] [
+        total = total add 0.5
+        i = i add 1
+    ]
+    if [total ne 2.0] [ = 2 ]
+    float negative = 0.125 sub 1.0
+    io.print 'WASI float: [result] [total] [negative]'
+    = 0
+]

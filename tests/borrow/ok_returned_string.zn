@@ -1,0 +1,9 @@
+fn label [int n] str [
+    str text = str.concat 'n', int.str n
+    = text
+]
+fn main [] int [
+    str a = label 1
+    sys.free a
+    = 0
+]

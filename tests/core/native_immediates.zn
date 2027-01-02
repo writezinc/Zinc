@@ -1,0 +1,16 @@
+# Exercise both sides of the signed imm8 cutoffs with nonconstant inputs.
+fn arithmetic [int x] int [
+    if [x add 127 ne 128 or x add 128 ne 129] [ = 1 ]
+    if [x add [0 sub 128] ne [0 sub 127] or x add [0 sub 129] ne [0 sub 128]] [ = 2 ]
+    if [x sub 127 ne [0 sub 126] or x sub 128 ne [0 sub 127]] [ = 3 ]
+    if [x mul [0 sub 128] ne [0 sub 128] or x mul 128 ne 128] [ = 4 ]
+    if [x bor 128 ne 129 or x bxor 255 ne 254] [ = 5 ]
+    if [[x shl 8] band 511 ne 256 or [x shl 31] shr 31 ne [0 sub 1]] [ = 6 ]
+    if [x gt 127 or x ge 128 or x lt [0 sub 128] or x le [0 sub 129]] [ = 7 ]
+    if [x div 2 ne 0 or x mod 2 ne 1] [ = 8 ]
+    = 42
+]
+
+fn main [int argc, ptr str argv] int [
+    = arithmetic argc
+]

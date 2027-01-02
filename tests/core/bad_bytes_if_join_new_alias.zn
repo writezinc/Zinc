@@ -1,0 +1,13 @@
+fn main [int argc, ptr str argv] int [
+    bytes data = bytes.alloc 1
+    bytes other = bytes.from_str 'a'
+    if [argc gt 1] [
+        bytes.free data
+    ] else [
+        bytes.free data
+    ]
+    bytes alias = data
+    bytes second_alias = alias
+    int size = bytes.len other
+    = bytes.at second_alias, [size sub 1]
+]

@@ -1,0 +1,25 @@
+# expect: put under another block
+# The callee puts one argument under the other, which is under the first.
+struct Node [
+    # sbc:own
+    str name
+    # sbc:own
+    ptr Node next
+]
+fn mk [] ptr Node [
+    ptr Node n = sys.alloc 1
+    n.name = str.slice 'abc', 0, 3
+    = n
+]
+fn link [ptr Node under, ptr Node item] int [
+    under.next = item
+    = 0
+]
+fn second [ptr Node n] ptr Node [ = n.next ]
+fn main [] int [
+    ptr Node x = mk []
+    x.next = mk []
+    link [second x], x
+    io.print x.name
+    = 0
+]

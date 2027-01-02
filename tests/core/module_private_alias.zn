@@ -1,0 +1,5 @@
+use './modules/math.zn' as math
+
+fn main [] int [
+    = math.private_value []
+]

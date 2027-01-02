@@ -1,0 +1,705 @@
+# Everything that can stand in a level: what each kind looks like and does, the live
+# things, and the player's belongings.
+use './num.zn' as num
+use './gfx.zn' as gfx
+use './level.zn' as level
+
+# ---- Kinds --------------------------------------------------------------------------------
+# Frames are letters, one per step: 'AABB' shows frame A twice, then B twice.
+pub struct Kind [
+    pub int id
+    pub int spr
+    pub float radius
+    pub float height
+    pub int health
+    pub float speed
+    pub int solid
+    pub int shootable
+    pub int item
+    pub int monster
+    pub int flies
+    pub int hangs
+    pub int bright
+    pub int shadow
+    pub int missile
+    pub int damage
+    pub int pain
+    pub int mass
+    pub str idle
+    pub int idle_tics
+    pub str walk
+    pub int walk_tics
+    pub str hit
+    pub int hit_tics
+    # Bit n set: attack step n does the damage.
+    pub int fire
+    pub int attack
+    pub str hurt
+    pub str die
+    pub int die_tics
+    pub str gib
+    pub int vanishes
+    pub str see_sound
+    pub str hit_sound
+    pub str die_sound
+]
+
+pub ptr Kind kinds = null
+pub int kind_count = 0
+
+# Attacks
+pub int by_bullet = 1
+pub int by_imp = 2
+pub int by_bite = 3
+pub int by_charge = 4
+pub int by_caco = 5
+pub int by_baron = 6
+pub int by_rocket = 7
+pub int by_fist = 8
+pub int by_flames = 9
+pub int by_plasma = 10
+pub int by_souls = 11
+pub int by_curse = 12
+pub int by_shells = 13
+
+# Missiles and effects have no number in map files, so they get ones out of the way.
+pub int m_imp = 9001
+pub int m_caco = 9002
+pub int m_baron = 9003
+pub int m_rocket = 9004
+pub int m_plasma = 9005
+pub int m_bfg = 9006
+pub int m_tracer = 9007
+pub int m_flame = 9008
+pub int m_arach = 9009
+pub int e_puff = 9020
+pub int e_blood = 9021
+pub int e_fog = 9022
+pub int e_burst = 9023
+
+fn base [int id, str spr, float radius, float height, str idle, int tics] int [
+    int k = kind_count
+    kind_count = kind_count add 1
+    kinds[k].id = id
+    kinds[k].spr = gfx.sprite_id spr
+    kinds[k].radius = radius
+    kinds[k].height = height
+    kinds[k].health = 1000
+    kinds[k].speed = 0.0
+    kinds[k].solid = 0
+    kinds[k].shootable = 0
+    kinds[k].item = 0
+    kinds[k].monster = 0
+    kinds[k].flies = 0
+    kinds[k].hangs = 0
+    kinds[k].bright = 0
+    kinds[k].shadow = 0
+    kinds[k].missile = 0
+    kinds[k].damage = 0
+    kinds[k].pain = 0
+    kinds[k].mass = 100
+    kinds[k].idle = idle
+    kinds[k].idle_tics = tics
+    kinds[k].walk = ''
+    kinds[k].walk_tics = 4
+    kinds[k].hit = ''
+    kinds[k].hit_tics = 8
+    kinds[k].fire = 0
+    kinds[k].attack = 0
+    kinds[k].hurt = ''
+    kinds[k].die = ''
+    kinds[k].die_tics = 5
+    kinds[k].gib = ''
+    kinds[k].vanishes = 0
+    kinds[k].see_sound = ''
+    kinds[k].hit_sound = ''
+    kinds[k].die_sound = ''
+    = k
+]
+
+fn monster [int id, str spr, float radius, float height, int health, float speed, int pain, str walk, int tics] int [
+    int k = base id, spr, radius, height, 'AB', 10
+    kinds[k].monster = 1
+    kinds[k].solid = 1
+    kinds[k].shootable = 1
+    kinds[k].health = health
+    kinds[k].speed = speed
+    kinds[k].pain = pain
+    kinds[k].walk = walk
+    kinds[k].walk_tics = tics
+    = k
+]
+
+fn fights [int k, int how, str frames, int tics, int fire] int [
+    kinds[k].attack = how
+    kinds[k].hit = frames
+    kinds[k].hit_tics = tics
+    kinds[k].fire = fire
+    = 0
+]
+
+fn dies [int k, str hurt, str die, int tics, str gib] int [
+    kinds[k].hurt = hurt
+    kinds[k].die = die
+    kinds[k].die_tics = tics
+    kinds[k].gib = gib
+    = 0
+]
+
+fn voice [int k, str see, str hit, str die] int [
+    kinds[k].see_sound = see
+    kinds[k].hit_sound = hit
+    kinds[k].die_sound = die
+    = 0
+]
+
+fn item [int id, str spr, str frames, int bright] int [
+    int k = base id, spr, 20.0, 16.0, frames, 6
+    kinds[k].item = 1
+    kinds[k].bright = bright
+    = k
+]
+
+fn decor [int id, str spr, float radius, float height, str frames, int bright] int [
+    int k = base id, spr, 20.0, 16.0, frames, 6
+    kinds[k].bright = bright
+    if [radius gt 0.0] [
+        kinds[k].solid = 1
+        kinds[k].radius = radius
+        kinds[k].height = height
+    ]
+    = k
+]
+
+fn hanging [int id, str spr, float height, int solid, str frames] int [
+    int k = base id, spr, 16.0, height, frames, 8
+    kinds[k].hangs = 1
+    kinds[k].solid = solid
+    = k
+]
+
+fn missile [int id, str spr, float speed, int damage, str fly, str die_spr, str die, int tics, str see, str boom] int [
+    int k = base id, spr, 6.0, 8.0, fly, 4
+    kinds[k].missile = 1
+    kinds[k].speed = speed
+    kinds[k].damage = damage
+    kinds[k].bright = 1
+    kinds[k].die = die
+    kinds[k].die_tics = tics
+    kinds[k].vanishes = 1
+    # The burst can use another sprite; `mass` is free on a missile and holds it.
+    kinds[k].mass = gfx.sprite_id die_spr
+    voice k, see, '', boom
+    = k
+]
+
+fn effect [int id, str spr, str frames, int tics, int bright] int [
+    int k = base id, spr, 4.0, 4.0, '', 4
+    kinds[k].die = frames
+    kinds[k].die_tics = tics
+    kinds[k].vanishes = 1
+    kinds[k].bright = bright
+    = k
+]
+
+pub fn define [] int [
+    kinds = sys.alloc 200
+    kind_count = 0
+    int k = base 1, 'PLAY', 16.0, 56.0, 'A', 0
+    kinds[k].solid = 1
+    kinds[k].shootable = 1
+    kinds[k].health = 100
+    kinds[k].walk = 'ABCD'
+    dies k, 'G', 'HIJKLMN', 10, 'OPQRSTUVW'
+    voice k, '', '', 'DSPLDETH'
+
+    # Former humans
+    k = monster 3004, 'POSS', 20.0, 56.0, 20, 8.0, 200, 'AABBCCDD', 4
+    fights k, by_bullet, 'EFE', 9, 2
+    dies k, 'G', 'HIJKL', 5, 'MNOPQRSTU'
+    voice k, 'DSPOSIT1', 'DSPISTOL', 'DSPODTH1'
+    kinds[k].damage = 1
+    k = monster 9, 'SPOS', 20.0, 56.0, 30, 8.0, 170, 'AABBCCDD', 3
+    fights k, by_bullet, 'EFE', 10, 2
+    dies k, 'G', 'HIJKL', 5, 'MNOPQRSTU'
+    voice k, 'DSPOSIT2', 'DSSHOTGN', 'DSPODTH2'
+    kinds[k].damage = 3
+    k = monster 65, 'CPOS', 20.0, 56.0, 70, 8.0, 170, 'AABBCCDD', 3
+    fights k, by_bullet, 'EEFEFEFE', 4, 84
+    dies k, 'G', 'HIJKLMN', 5, 'OPQRST'
+    voice k, 'DSPOSIT2', 'DSSHOTGN', 'DSPODTH2'
+    kinds[k].damage = 1
+    k = monster 84, 'SSWV', 20.0, 56.0, 50, 8.0, 170, 'AABBCCDD', 3
+    fights k, by_bullet, 'EFGFG', 6, 20
+    dies k, 'H', 'IJKLM', 5, 'NOPQRSTUV'
+    voice k, 'DSSSSIT', 'DSSHOTGN', 'DSSSDTH'
+    kinds[k].damage = 1
+
+    # Demons
+    k = monster 3001, 'TROO', 20.0, 56.0, 60, 8.0, 200, 'AABBCCDD', 3
+    fights k, by_imp, 'EFG', 7, 4
+    dies k, 'H', 'IJKLM', 7, 'NOPQRSTU'
+    voice k, 'DSBGSIT1', '', 'DSBGDTH1'
+    k = monster 3002, 'SARG', 30.0, 56.0, 150, 10.0, 180, 'AABBCCDD', 2
+    fights k, by_bite, 'EFG', 8, 4
+    dies k, 'H', 'IJKLMN', 6, ''
+    voice k, 'DSSGTSIT', 'DSSGTATK', 'DSSGTDTH'
+    kinds[k].mass = 400
+    k = monster 58, 'SARG', 30.0, 56.0, 150, 10.0, 180, 'AABBCCDD', 2
+    fights k, by_bite, 'EFG', 8, 4
+    dies k, 'H', 'IJKLMN', 6, ''
+    voice k, 'DSSGTSIT', 'DSSGTATK', 'DSSGTDTH'
+    kinds[k].mass = 400
+    kinds[k].shadow = 1
+    k = monster 3006, 'SKUL', 16.0, 56.0, 100, 8.0, 256, 'AABB', 3
+    fights k, by_charge, 'CDCDCDCDCD', 5, 2
+    dies k, 'E', 'FGHIJK', 6, ''
+    voice k, '', 'DSSKLATK', 'DSFIRXPL'
+    kinds[k].flies = 1
+    kinds[k].bright = 1
+    kinds[k].vanishes = 1
+    kinds[k].mass = 50
+    k = monster 3005, 'HEAD', 31.0, 56.0, 400, 8.0, 128, 'A', 3
+    kinds[k].idle = 'A'
+    fights k, by_caco, 'BCD', 5, 4
+    dies k, 'E', 'GHIJKL', 8, ''
+    voice k, 'DSCACSIT', '', 'DSCACDTH'
+    kinds[k].flies = 1
+    kinds[k].mass = 400
+    k = monster 3003, 'BOSS', 24.0, 64.0, 1000, 8.0, 50, 'AABBCCDD', 3
+    fights k, by_baron, 'EFG', 8, 4
+    dies k, 'H', 'IJKLMNO', 8, ''
+    voice k, 'DSBRSSIT', '', 'DSBRSDTH'
+    kinds[k].mass = 1000
+    k = monster 69, 'BOS2', 24.0, 64.0, 500, 8.0, 50, 'AABBCCDD', 3
+    fights k, by_baron, 'EFG', 8, 4
+    dies k, 'H', 'IJKLMNO', 8, ''
+    voice k, 'DSKNTSIT', '', 'DSKNTDTH'
+    kinds[k].mass = 1000
+    k = monster 66, 'SKEL', 20.0, 56.0, 300, 10.0, 100, 'AABBCCDDEEFF', 2
+    fights k, by_fist, 'JJK', 8, 2
+    dies k, 'L', 'LMNOPQ', 7, ''
+    voice k, 'DSSKESIT', '', 'DSSKEDTH'
+    kinds[k].mass = 500
+    k = monster 67, 'FATT', 48.0, 64.0, 600, 8.0, 80, 'AABBCCDDEEFF', 4
+    fights k, by_flames, 'GGHIHIHIG', 9, 84
+    dies k, 'J', 'KLMNOPQRST', 6, ''
+    voice k, 'DSMANSIT', '', 'DSMANDTH'
+    kinds[k].mass = 1000
+    k = monster 68, 'BSPI', 64.0, 64.0, 500, 12.0, 128, 'AABBCCDDEEFF', 3
+    fights k, by_plasma, 'AGHGHGHGH', 5, 170
+    dies k, 'I', 'JKLMNOP', 7, ''
+    voice k, 'DSBSPSIT', '', 'DSBSPDTH'
+    kinds[k].mass = 600
+    k = monster 71, 'PAIN', 31.0, 56.0, 400, 8.0, 128, 'AABBCC', 3
+    kinds[k].idle = 'A'
+    fights k, by_souls, 'DEF', 5, 4
+    dies k, 'G', 'HIJKLM', 8, ''
+    voice k, 'DSPESIT', '', 'DSPEDTH'
+    kinds[k].flies = 1
+    kinds[k].vanishes = 1
+    kinds[k].mass = 400
+    k = monster 64, 'VILE', 20.0, 56.0, 700, 15.0, 10, 'AABBCCDDEEFF', 2
+    fights k, by_curse, 'GGHIJKLMNOP', 7, 512
+    dies k, 'Q', 'QRSTUVWXYZ', 7, ''
+    voice k, 'DSVILSIT', 'DSVILATK', 'DSVILDTH'
+    kinds[k].mass = 500
+    k = monster 16, 'CYBR', 40.0, 110.0, 4000, 16.0, 20, 'AABBCCDD', 3
+    fights k, by_rocket, 'EFEFEF', 10, 42
+    dies k, 'G', 'HIJKLMNOP', 10, ''
+    voice k, 'DSCYBSIT', '', 'DSCYBDTH'
+    kinds[k].mass = 1000
+    k = monster 7, 'SPID', 128.0, 100.0, 3000, 12.0, 40, 'AABBCCDDEEFF', 3
+    fights k, by_shells, 'AGHGHGHGH', 4, 170
+    dies k, 'I', 'JKLMNOPQRS', 10, ''
+    voice k, 'DSSPISIT', 'DSSHOTGN', 'DSSPIDTH'
+    kinds[k].damage = 3
+    kinds[k].mass = 1000
+
+    # Missiles and effects
+    missile m_imp, 'BAL1', 10.0, 3, 'AB', 'BAL1', 'CDE', 6, 'DSFIRSHT', 'DSFIRXPL'
+    missile m_caco, 'BAL2', 10.0, 5, 'AB', 'BAL2', 'CDE', 6, 'DSFIRSHT', 'DSFIRXPL'
+    missile m_baron, 'BAL7', 15.0, 8, 'AB', 'BAL7', 'CDE', 6, 'DSFIRSHT', 'DSFIRXPL'
+    missile m_rocket, 'MISL', 20.0, 20, 'A', 'MISL', 'BCD', 6, 'DSRLAUNC', 'DSBAREXP'
+    k = missile m_plasma, 'PLSS', 25.0, 5, 'AB', 'PLSE', 'ABCDE', 4, 'DSPLASMA', 'DSFIRXPL'
+    k = missile m_bfg, 'BFS1', 25.0, 100, 'AB', 'BFE1', 'ABCDEF', 8, '', 'DSRXPLOD'
+    kinds[k].radius = 13.0
+    k = missile m_tracer, 'FATB', 10.0, 10, 'AB', 'FBXP', 'ABC', 7, 'DSSKEATK', 'DSBAREXP'
+    kinds[k].radius = 11.0
+    missile m_flame, 'MANF', 20.0, 8, 'AB', 'MISL', 'BCD', 6, 'DSFIRSHT', 'DSFIRXPL'
+    missile m_arach, 'APLS', 25.0, 5, 'AB', 'APBX', 'ABCDE', 5, 'DSPLASMA', 'DSFIRXPL'
+    effect e_puff, 'PUFF', 'ABCD', 4, 1
+    effect e_blood, 'BLUD', 'CBA', 8, 0
+    effect e_fog, 'TFOG', 'ABABCDEFGHIJ', 6, 1
+    effect e_burst, 'BFE2', 'ABCD', 8, 1
+
+    # Things to pick up
+    item 2011, 'STIM', 'A', 0
+    item 2012, 'MEDI', 'A', 0
+    item 2014, 'BON1', 'ABCDCB', 0
+    item 2015, 'BON2', 'ABCDCB', 0
+    item 2018, 'ARM1', 'AB', 0
+    item 2019, 'ARM2', 'AB', 0
+    item 2013, 'SOUL', 'ABCDCB', 1
+    item 83, 'MEGA', 'ABCD', 1
+    item 2022, 'PINV', 'ABCD', 1
+    item 2023, 'PSTR', 'A', 1
+    item 2024, 'PINS', 'ABCD', 1
+    item 2025, 'SUIT', 'A', 1
+    item 2026, 'PMAP', 'ABCDCB', 1
+    item 2045, 'PVIS', 'AB', 1
+    item 5, 'BKEY', 'AB', 0
+    item 40, 'BSKU', 'AB', 0
+    item 13, 'RKEY', 'AB', 0
+    item 38, 'RSKU', 'AB', 0
+    item 6, 'YKEY', 'AB', 0
+    item 39, 'YSKU', 'AB', 0
+    item 2007, 'CLIP', 'A', 0
+    item 2048, 'AMMO', 'A', 0
+    item 2008, 'SHEL', 'A', 0
+    item 2049, 'SBOX', 'A', 0
+    item 2010, 'ROCK', 'A', 0
+    item 2046, 'BROK', 'A', 0
+    item 2047, 'CELL', 'A', 0
+    item 17, 'CELP', 'A', 0
+    item 8, 'BPAK', 'A', 0
+    item 2001, 'SHOT', 'A', 0
+    item 82, 'SGN2', 'A', 0
+    item 2002, 'MGUN', 'A', 0
+    item 2003, 'LAUN', 'A', 0
+    item 2004, 'PLAS', 'A', 0
+    item 2005, 'CSAW', 'A', 0
+    item 2006, 'BFUG', 'A', 0
+
+    # Scenery
+    k = decor 2035, 'BAR1', 10.0, 42.0, 'AB', 0
+    kinds[k].shootable = 1
+    kinds[k].health = 20
+    kinds[k].die = 'ABCDE'
+    kinds[k].die_tics = 6
+    kinds[k].vanishes = 1
+    kinds[k].mass = gfx.sprite_id 'BEXP'
+    voice k, '', '', 'DSBAREXP'
+    decor 2028, 'COLU', 16.0, 48.0, 'A', 1
+    decor 34, 'CAND', 0.0, 0.0, 'A', 1
+    decor 35, 'CBRA', 16.0, 60.0, 'A', 1
+    decor 44, 'TBLU', 16.0, 96.0, 'ABCD', 1
+    decor 45, 'TGRN', 16.0, 96.0, 'ABCD', 1
+    decor 46, 'TRED', 16.0, 96.0, 'ABCD', 1
+    decor 55, 'SMBT', 16.0, 64.0, 'ABCD', 1
+    decor 56, 'SMGT', 16.0, 64.0, 'ABCD', 1
+    decor 57, 'SMRT', 16.0, 64.0, 'ABCD', 1
+    decor 48, 'ELEC', 16.0, 128.0, 'A', 0
+    decor 30, 'COL1', 16.0, 64.0, 'A', 0
+    decor 31, 'COL2', 16.0, 48.0, 'A', 0
+    decor 32, 'COL3', 16.0, 64.0, 'A', 0
+    decor 33, 'COL4', 16.0, 48.0, 'A', 0
+    decor 36, 'COL5', 16.0, 48.0, 'AAABBB', 0
+    decor 37, 'COL6', 16.0, 48.0, 'A', 0
+    decor 41, 'CEYE', 16.0, 54.0, 'ABCB', 1
+    decor 42, 'FSKU', 16.0, 26.0, 'ABC', 1
+    decor 43, 'TRE1', 16.0, 64.0, 'A', 0
+    decor 47, 'SMIT', 16.0, 48.0, 'A', 0
+    decor 54, 'TRE2', 32.0, 128.0, 'A', 0
+    decor 70, 'FCAN', 16.0, 32.0, 'ABC', 1
+    decor 85, 'TLMP', 16.0, 80.0, 'ABCD', 1
+    decor 86, 'TLP2', 16.0, 60.0, 'ABCD', 1
+    decor 25, 'POL1', 16.0, 64.0, 'A', 0
+    decor 26, 'POL6', 16.0, 64.0, 'AB', 0
+    decor 27, 'POL4', 16.0, 56.0, 'A', 0
+    decor 28, 'POL2', 16.0, 64.0, 'A', 0
+    decor 29, 'POL3', 16.0, 42.0, 'AB', 1
+    decor 88, 'BBRN', 16.0, 16.0, 'A', 0
+    decor 10, 'PLAY', 0.0, 0.0, 'W', 0
+    decor 12, 'PLAY', 0.0, 0.0, 'W', 0
+    decor 15, 'PLAY', 0.0, 0.0, 'N', 0
+    decor 18, 'POSS', 0.0, 0.0, 'L', 0
+    decor 19, 'SPOS', 0.0, 0.0, 'L', 0
+    decor 20, 'TROO', 0.0, 0.0, 'M', 0
+    decor 21, 'SARG', 0.0, 0.0, 'N', 0
+    decor 22, 'HEAD', 0.0, 0.0, 'L', 0
+    decor 24, 'POL5', 0.0, 0.0, 'A', 0
+    decor 79, 'POB1', 0.0, 0.0, 'A', 0
+    decor 80, 'POB2', 0.0, 0.0, 'A', 0
+    decor 81, 'BRS1', 0.0, 0.0, 'A', 0
+    hanging 72, 'KEEN', 72.0, 1, 'A'
+    hanging 49, 'GOR1', 68.0, 1, 'ABCB'
+    hanging 63, 'GOR1', 68.0, 0, 'ABCB'
+    hanging 50, 'GOR2', 84.0, 1, 'A'
+    hanging 59, 'GOR2', 84.0, 0, 'A'
+    hanging 51, 'GOR3', 84.0, 1, 'A'
+    hanging 61, 'GOR3', 84.0, 0, 'A'
+    hanging 52, 'GOR4', 68.0, 1, 'A'
+    hanging 60, 'GOR4', 68.0, 0, 'A'
+    hanging 53, 'GOR5', 52.0, 1, 'A'
+    hanging 62, 'GOR5', 52.0, 0, 'A'
+    hanging 73, 'HDB1', 88.0, 1, 'A'
+    hanging 74, 'HDB2', 88.0, 1, 'A'
+    hanging 75, 'HDB3', 64.0, 1, 'A'
+    hanging 76, 'HDB4', 64.0, 1, 'A'
+    hanging 77, 'HDB5', 64.0, 1, 'A'
+    hanging 78, 'HDB6', 64.0, 1, 'A'
+    = 0
+]
+
+pub fn kind_of [int id] int [
+    int i = 0
+    while [i lt kind_count] [
+        if [kinds[i].id eq id] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+# ---- Live things --------------------------------------------------------------------------
+pub int s_idle = 0
+pub int s_walk = 1
+pub int s_attack = 2
+pub int s_pain = 3
+pub int s_dying = 4
+pub int s_dead = 5
+
+pub struct Thing [
+    # -1 when the slot is free.
+    pub int kind
+    pub float x
+    pub float y
+    pub float z
+    pub float vx
+    pub float vy
+    pub float vz
+    pub float angle
+    # Where it was a tic ago, so drawing can fall between tics.
+    pub float px
+    pub float py
+    pub float pz
+    pub float radius
+    pub float height
+    pub float floor
+    pub float ceil
+    pub float drop
+    pub int sector
+    pub int health
+    pub int state
+    pub int step
+    pub int tics
+    pub int solid
+    pub int shootable
+    pub int gibbed
+    pub int target
+    pub int dir
+    pub int moves
+    pub int wait
+    pub int grudge
+    pub int just_hit
+    pub int just_shot
+    pub int charging
+    pub int deaf
+    pub int dropped
+    pub int counts
+]
+
+pub ptr Thing all = null
+pub int room = 4096
+# Slots in use are below `used`. Slot 0 is never a thing, so 0 can mean nobody.
+pub int used = 1
+pub int player = 0
+pub int overflowed = 0
+
+pub fn clear [] int [
+    if [not all] [ all = sys.alloc room ]
+    int i = 0
+    while [i lt room] [
+        all[i].kind = 0 sub 1
+        i = i add 1
+    ]
+    used = 1
+    player = 0
+    = 0
+]
+
+pub fn is_kind [int t, int id] int [
+    if [all[t].kind lt 0] [ = 0 ]
+    if [kinds[all[t].kind].id eq id] [ = 1 ]
+    = 0
+]
+
+# The frame letters for what a thing is doing now.
+pub fn frames [int t] str [
+    int k = all[t].kind
+    int s = all[t].state
+    if [s eq s_walk] [ = kinds[k].walk ]
+    if [s eq s_attack] [ = kinds[k].hit ]
+    if [s eq s_pain] [ = kinds[k].hurt ]
+    if [s ge s_dying] [
+        if [all[t].gibbed] [ = kinds[k].gib ]
+        = kinds[k].die
+    ]
+    = kinds[k].idle
+]
+
+pub fn state_tics [int t] int [
+    int k = all[t].kind
+    int s = all[t].state
+    if [s eq s_walk] [ = kinds[k].walk_tics ]
+    if [s eq s_attack] [ = kinds[k].hit_tics ]
+    if [s eq s_pain] [ = 6 ]
+    if [s eq s_dying] [ = kinds[k].die_tics ]
+    if [s eq s_dead] [ = 1000000000 ]
+    = kinds[k].idle_tics
+]
+
+pub fn set_state [int t, int s] int [
+    all[t].state = s
+    all[t].step = 0
+    all[t].tics = state_tics t
+    = 0
+]
+
+pub fn frame [int t] int [
+    str f = frames t
+    int n = str.len f
+    if [n eq 0] [ = 0 ]
+    int i = all[t].step
+    if [all[t].state eq s_dead or i ge n] [ i = n sub 1 ]
+    int c = str.at f, i
+    # Frames after Z are [, \ and ].
+    = c sub 65
+]
+
+pub fn sprite [int t] int [
+    int k = all[t].kind
+    if [all[t].state ge s_dying and not kinds[k].monster and kinds[k].vanishes and kinds[k].mass ne 100] [ = kinds[k].mass ]
+    = kinds[k].spr
+]
+
+pub fn spawn [int id, float x, float y, float z] int [
+    int k = kind_of id
+    if [k lt 0] [ = 0 ]
+    int t = 1
+    while [t lt used and all[t].kind ge 0] [ t = t add 1 ]
+    if [t ge room] [
+        overflowed = 1
+        = 0
+    ]
+    if [t eq used] [ used = used add 1 ]
+    all[t].kind = k
+    all[t].x = x
+    all[t].y = y
+    all[t].z = z
+    all[t].px = x
+    all[t].py = y
+    all[t].pz = z
+    all[t].vx = 0.0
+    all[t].vy = 0.0
+    all[t].vz = 0.0
+    all[t].angle = 0.0
+    all[t].radius = kinds[k].radius
+    all[t].height = kinds[k].height
+    int s = level.sector_at x, y
+    all[t].sector = s
+    all[t].floor = level.sectors[s].floor
+    all[t].ceil = level.sectors[s].ceil
+    all[t].drop = level.sectors[s].floor
+    all[t].health = kinds[k].health
+    all[t].solid = kinds[k].solid
+    all[t].shootable = kinds[k].shootable
+    all[t].gibbed = 0
+    all[t].target = 0
+    all[t].dir = 8
+    all[t].moves = 0
+    all[t].wait = 8
+    all[t].grudge = 0
+    all[t].just_hit = 0
+    all[t].just_shot = 0
+    all[t].charging = 0
+    all[t].deaf = 0
+    all[t].dropped = 0
+    all[t].counts = 0
+    if [str.len kinds[k].idle eq 0] [ set_state t, s_dying ]
+    else [ set_state t, s_idle ]
+    = t
+]
+
+# Free a slot and forget it wherever it was a target.
+pub fn remove [int t] int [
+    all[t].kind = 0 sub 1
+    int i = 1
+    while [i lt used] [
+        if [all[i].target eq t] [ all[i].target = 0 ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# ---- The player's belongings ----------------------------------------------------------------
+pub int armor = 0
+pub int armor_kind = 0
+# Bullets, shells, cells, rockets.
+pub arr int 4 ammo = [50, 0, 0, 0]
+pub arr int 4 most = [200, 50, 300, 50]
+pub int backpack = 0
+# Fist, pistol, shotgun, chaingun, rocket launcher, plasma rifle, BFG, chainsaw, super shotgun.
+pub arr int 9 owned = [1, 1, 0, 0, 0, 0, 0, 0, 0]
+# Blue, yellow and red: 1 a card, 2 a skull.
+pub arr int 3 keys = [0, 0, 0]
+pub int invulnerable = 0
+pub int invisible = 0
+pub int suited = 0
+pub int strong = 0
+pub int bright_eyes = 0
+pub int has_map = 0
+pub int god = 0
+pub int ghost = 0
+pub int hurt_flash = 0
+pub int gain_flash = 0
+pub int killer = 0
+pub int skill = 3
+
+pub int kills = 0
+pub int kill_total = 0
+pub int items = 0
+pub int item_total = 0
+pub int secrets = 0
+pub int secret_total = 0
+
+pub str message = ''
+pub int message_tics = 0
+
+pub fn say [str text] int [
+    message = text
+    message_tics = 140
+    = 0
+]
+
+# ---- Sounds ---------------------------------------------------------------------------------
+# The core only notes which sounds started; the program around it plays them.
+pub struct Noise [
+    pub str name
+    pub float x
+    pub float y
+    pub int near
+]
+pub ptr Noise noises = null
+pub int noise_count = 0
+
+pub fn sound_at [str name, float x, float y] int [
+    if [str.len name eq 0] [ = 0 ]
+    if [not noises] [ noises = sys.alloc 64 ]
+    if [noise_count ge 64] [ = 0 ]
+    noises[noise_count].name = name
+    noises[noise_count].x = x
+    noises[noise_count].y = y
+    noises[noise_count].near = 0
+    noise_count = noise_count add 1
+    = 0
+]
+
+pub fn sound [int t, str name] int [
+    int before = noise_count
+    # Menus make sounds before there is any level.
+    if [t le 0] [ sound_at name, 0.0, 0.0 ]
+    else [ sound_at name, all[t].x, all[t].y ]
+    if [t eq player and noise_count gt before] [ noises[before].near = 1 ]
+    = 0
+]

@@ -1,0 +1,6 @@
+use './modules/counter_a.zn'
+use './modules/counter_b.zn'
+
+fn main [] int [
+    = value
+]

@@ -1,0 +1,14 @@
+# sbc:handle
+extern fn fopen [str path, str mode] ptr char
+extern fn fclose [ptr char file] int
+
+fn main [] int [
+    str path = str.concat '/dev/', 'null'
+    ptr char file = fopen path, 'r'
+    sys.free path
+    if [file] [
+        # sbc:trust
+        fclose file
+    ]
+    = 0
+]
